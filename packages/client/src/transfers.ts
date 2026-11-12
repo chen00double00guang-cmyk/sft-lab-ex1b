@@ -1,10 +1,12 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { LIMITS } from '../../domain/src/limits.js';
 import { EMPTY_SHA256, MessageType, ProtocolError, normalizeName, validateG2Event, validateG2Response,
-  type Frame, type G2Response, type TransferLease, type UploadTaskSnapshot } from '../../protocol/src/index.js';
+  type Frame, type G2Response, type TransferLease, type TransferFile, type DownloadTaskSnapshot, type UploadTaskSnapshot } from '../../protocol/src/index.js';
 import type { HashPool } from '../../storage/src/hash-pool.js';
-import type { SourceFile } from '../../storage/src/client-files.js';
+import type { SourceFile, DownloadBinding, DownloadSelection } from '../../storage/src/client-files.js';
 import { RemoteError, type AuthenticatedTransferChannel, type TransferSession } from './session.js';
+import { DownloadManager, type DownloadHandle, type DownloadOptions, type DownloadProgress } from './download-manager.js';
+export type { DownloadHandle, DownloadOptions, DownloadProgress, DownloadResult, DownloadPhase } from './download-manager.js';
 
 export class ClientTransferError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'ClientTransferError'; }
@@ -33,6 +35,7 @@ export interface UploadHandle {
 }
 export interface TransferClientOptions {
   readonly onProgress?: (progress: UploadProgress) => void;
+  readonly onDownloadProgress?: (progress: DownloadProgress) => void;
   readonly pollMs?: number;
   readonly progressTimeoutMs?: number;
   readonly finalTimeoutMs?: number;
@@ -75,9 +78,9 @@ function numberOption(value: number | undefined, fallback: number, minimum: numb
 }
 
 /**
- * Upload-only P0 coordinator for the trusted utility process. Admitted uploads
+ * P0 transfer coordinator for the trusted utility process. Admitted uploads
  * own and close SourceFile; rejected admissions leave ownership with the caller.
- * HashPool is shared and remains caller-owned. Four active uploads and twenty
+ * HashPool is shared and remains caller-owned. Four active transfers and twenty
  * queued selections are supported, with no claim of aggregate rate limiting.
  * No whole-file buffer, password, renderer path or resumable data is retained.
  */
@@ -87,6 +90,7 @@ export class TransferClient {
   private readonly retired = new Map<string, string>();
   private readonly queue: Job[] = [];
   private readonly detach: () => void;
+  private readonly downloads: DownloadManager;
   private readonly pollMs: number;
   private readonly progressTimeoutMs: number;
   private readonly finalTimeoutMs: number;
@@ -98,11 +102,16 @@ export class TransferClient {
     this.pollMs = numberOption(options.pollMs, 1_000, 1_000, 10_000);
     this.progressTimeoutMs = numberOption(options.progressTimeoutMs, 60_000, 1, 60_000);
     this.finalTimeoutMs = numberOption(options.finalTimeoutMs, 330_000, 1, 600_000);
-    this.detach = session.attachTransferHandler(frame => this.receive(frame));
+    this.downloads = new DownloadManager(session, { pollMs: this.pollMs, progressTimeoutMs: this.progressTimeoutMs,
+      finalTimeoutMs: this.finalTimeoutMs, otherActive: () => this.active, otherQueued: () => this.queue.length,
+      hasOtherRoute: id => this.routes.has(id) || this.retired.has(id),
+      schedule: () => this.pump(), ...(options.onDownloadProgress ? { onProgress: options.onDownloadProgress } : {}) });
+    this.detach = session.attachTransferHandler(frame => this.receive(frame), frame => this.downloads.request(frame));
   }
 
   stats(): { active: number; queued: number; routes: number; prefixDigests: number; closed: boolean } {
-    return { active: this.active, queued: this.queue.length, routes: this.routes.size,
+    const downloads = this.downloads.stats();
+    return { active: this.active + downloads.active, queued: this.queue.length + downloads.queued, routes: this.routes.size + downloads.routes,
       prefixDigests: [...this.jobs.values()].reduce((sum, job) => sum + job.prefixes.size, 0), closed: this.closing };
   }
 
@@ -114,8 +123,9 @@ export class TransferClient {
       || !identifier(dirId) || !options?.hashPool || typeof options.hashPool.hash !== 'function') problem('TRANSFER_BAD_INPUT');
     const operationId = options.clientOperationId ?? randomUUID();
     if (!identifier(operationId)) problem('TRANSFER_BAD_INPUT');
-    if (this.jobs.has(operationId)) problem('TRANSFER_DUPLICATE');
-    if (this.active >= activeLimit && this.queue.length >= queueLimit) problem('TRANSFER_QUEUE_FULL');
+    if (this.jobs.has(operationId) || this.downloads.hasOperation(operationId)) problem('TRANSFER_DUPLICATE');
+    const downloads = this.downloads.stats();
+    if (this.active + downloads.active >= activeLimit && this.queue.length + downloads.queued >= queueLimit) problem('TRANSFER_QUEUE_FULL');
     const normalized = normalizeName(name), channel = this.session.acquireTransferChannel();
     if (channel.signal.aborted) problem('CONNECTION_CLOSED');
     let resolve!: (task: UploadTaskSnapshot) => void, reject!: (error: ClientTransferError) => void;
@@ -139,13 +149,23 @@ export class TransferClient {
       snapshot: () => this.progress(job), cancel: () => this.cancelJob(job), status: () => this.query(job) });
   }
 
-  cancel(clientOperationId: string): Promise<UploadProgress> {
-    const job = this.jobs.get(clientOperationId);
-    return job ? this.cancelJob(job) : Promise.reject(new ClientTransferError('TASK_NOT_FOUND'));
+  download(file: TransferFile, selection: DownloadSelection, options: DownloadOptions): DownloadHandle {
+    if (this.closing) problem('TRANSFER_CLOSED');
+    if (options.clientOperationId && this.jobs.has(options.clientOperationId)) problem('TRANSFER_DUPLICATE');
+    return this.downloads.download(file, selection, options);
   }
-  status(clientOperationId: string): Promise<UploadTaskSnapshot> {
+  recoverDownloadReceipt(selection: DownloadSelection, binding: DownloadBinding, options: Omit<DownloadOptions, 'clientOperationId'>): DownloadHandle {
+    if (this.closing) problem('TRANSFER_CLOSED');
+    if (this.jobs.has(binding.clientOperationId)) problem('TRANSFER_DUPLICATE');
+    return this.downloads.recover(selection, binding, options);
+  }
+  cancel(clientOperationId: string): Promise<UploadProgress | DownloadProgress> {
     const job = this.jobs.get(clientOperationId);
-    return job ? this.query(job) : Promise.reject(new ClientTransferError('TASK_NOT_FOUND'));
+    return job ? this.cancelJob(job) : this.downloads.cancel(clientOperationId);
+  }
+  status(clientOperationId: string): Promise<UploadTaskSnapshot | DownloadTaskSnapshot> {
+    const job = this.jobs.get(clientOperationId);
+    return job ? this.query(job) : this.downloads.status(clientOperationId);
   }
   private progress(job: Job): UploadProgress {
     return Object.freeze({ clientOperationId: job.operationId, transferId: job.task?.transferId ?? null,
@@ -170,12 +190,14 @@ export class TransferClient {
     if (job.task && terminal.has(job.task.state)) problem(job.task.error?.code ?? (job.task.state === 'CANCELLED' ? 'TRANSFER_CANCELLED' : 'TRANSFER_FAILED'));
   }
   private pump(): void {
-    while (!this.closing && this.active < activeLimit && this.queue.length) {
+    if (this.closing) return;
+    while (this.active + this.downloads.stats().active < activeLimit && this.queue.length) {
       const job = this.queue.shift()!;
       if (job.settling || job.settled) continue;
       job.active = true; this.active++;
       void this.execute(job);
     }
+    this.downloads.pump();
   }
   private async execute(job: Job): Promise<void> {
     let failure: ClientTransferError | undefined;
@@ -228,7 +250,7 @@ export class TransferClient {
       const { task, lease } = response.metadata;
       if (job.task && job.task.transferId !== task.transferId) invalid('Changed idempotent upload identity');
       const occupied = this.routes.get(task.transferId);
-      if (occupied && occupied !== job) invalid('Duplicate active transfer identity');
+      if ((occupied && occupied !== job) || this.downloads.hasRoute(task.transferId)) invalid('Duplicate active transfer identity');
       if (lease && (lease.connectionId !== job.channel.connectionId || lease.startOffset !== '0'
         || (job.lease && lease.leaseEpoch !== job.lease.leaseEpoch))) invalid('Unsupported or foreign upload lease');
       // Registration and explicit lease assignment are synchronous: a WINDOW
@@ -317,7 +339,8 @@ export class TransferClient {
     return pending;
   }
 
-  private receive(frame: Frame): void {
+  private receive(frame: Frame): void | Promise<void> {
+    if (this.downloads.owns(frame)) return this.downloads.receive(frame);
     const message = validateG2Event(frame, 'server'), id = taskId(frame), job = this.routes.get(id);
     if (!job) {
       const connection = this.retired.get(id);
@@ -437,7 +460,7 @@ export class TransferClient {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
     this.closePromise = (async () => {
-      await Promise.all([...this.jobs.values()].map(job => this.cancelJob(job)));
+      await Promise.all([this.downloads.close(), ...[...this.jobs.values()].map(job => this.cancelJob(job))]);
       this.detach(); this.retired.clear();
     })();
     return this.closePromise;
