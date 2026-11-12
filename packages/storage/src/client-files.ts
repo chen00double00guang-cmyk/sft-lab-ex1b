@@ -9,7 +9,7 @@ import type { FileIdentity } from './server-files.js';
 
 export type LocalFileErrorCode = 'LOCAL_BAD_INPUT' | 'LOCAL_UNSAFE' | 'LOCAL_CHANGED' | 'LOCAL_NOT_FOUND'
   | 'LOCAL_CONFLICT' | 'LOCAL_IO' | 'LOCAL_CLOSED' | 'LOCAL_CANCELLED' | 'LOCAL_BUSY' | 'LOCAL_ABORTED'
-  | 'LOCAL_HASH_MISMATCH' | 'LOCAL_SIZE_MISMATCH' | 'LOCAL_RECOVERY_REQUIRED' | 'DISK_FULL';
+  | 'LOCAL_HASH_MISMATCH' | 'LOCAL_SIZE_MISMATCH' | 'LOCAL_RECOVERY_REQUIRED' | 'LOCAL_EXPIRED' | 'DISK_FULL';
 /** Public errors never include a selected local path or a native error message. */
 export class LocalFileError extends Error {
   constructor(readonly code: LocalFileErrorCode) { super(code); this.name = 'LocalFileError'; }
@@ -50,6 +50,15 @@ export interface DownloadResetIntent {
   readonly targetOffset: number;
   readonly targetPrefixSha256: string;
 }
+export interface DownloadLeaseReset {
+  readonly resumeOperationId: string;
+  readonly oldLeaseEpoch: string;
+  readonly newLeaseEpoch: string;
+  readonly targetOffset: number;
+  readonly targetPrefixSha256: string;
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+}
 export type LocalDownloadState = 'RECEIVING' | 'SUSPENDED' | 'RESETTING' | 'COMMITTING' | 'LOCAL_COMMITTED' | 'CANCELLED';
 export interface LocalDownloadSnapshot {
   readonly state: LocalDownloadState;
@@ -83,6 +92,22 @@ interface Manifest {
   resetIntent: DownloadResetIntent | null;
 }
 interface Directory { path: string; file: FileHandle; identity: NativeFileIdentity; private: boolean }
+interface DownloadOwner { key: string; token: symbol; closeUncertain: boolean }
+const downloadOwners = new Map<string, DownloadOwner>();
+function claimDownload(parent: NativeFileIdentity, transferId: string): DownloadOwner {
+  const key = `${parent.dev}:${parent.ino}:${transferId}`, current = downloadOwners.get(key);
+  if (current) fail(current.closeUncertain ? 'LOCAL_RECOVERY_REQUIRED' : 'LOCAL_BUSY');
+  const owner = { key, token: Symbol(), closeUncertain: false }; downloadOwners.set(key, owner); return owner;
+}
+function releaseDownload(owner: DownloadOwner): void {
+  if (!owner.closeUncertain && downloadOwners.get(owner.key)?.token === owner.token) downloadOwners.delete(owner.key);
+}
+async function closeDownloadHandles(owner: DownloadOwner | undefined, handles: (FileHandle | undefined)[]): Promise<void> {
+  const results = await Promise.allSettled(handles.map(handle => handle?.close()));
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed?.status === 'rejected') { if (owner) owner.closeUncertain = true; throw failed.reason; }
+  if (owner) releaseDownload(owner);
+}
 const chunkBytes = 64 * 1024;
 const maxQueued = 16;
 const manifestLimit = 16 * 1024;
@@ -163,13 +188,16 @@ async function checkDirectory(directory: Directory): Promise<void> {
   }
   if (await fs.realpath(directory.path) !== directory.path) fail('LOCAL_UNSAFE');
 }
-async function openDirectory(path: string, expected?: NativeFileIdentity, privateDirectory = false): Promise<Directory> {
+async function openDirectory(path: string, expected?: NativeFileIdentity, privateDirectory = false, owner?: DownloadOwner): Promise<Directory> {
   const file = await fs.open(path, readFlags | constants.O_DIRECTORY);
   try {
     const stat = await file.stat({ bigint: true });
     const directory = { path, file, identity: expected ?? inode(stat), private: privateDirectory };
     await checkDirectory(directory); return directory;
-  } catch (error) { await file.close(); throw error; }
+  } catch (error) {
+    try { await file.close(); } catch (closeError) { if (owner) owner.closeUncertain = true; throw closeError; }
+    throw error;
+  }
 }
 async function scanState(file: FileHandle, options: { size?: number; signal?: AbortSignal } = {}): Promise<LocalHashResult & { hash: Hash }> {
   aborted(options.signal);
@@ -278,10 +306,11 @@ export class SourceFile {
       if (!options || !safeSize(options.offset) || options.offset > this.size
         || typeof options.expectedSha256 !== 'string' || !hashPattern.test(options.expectedSha256)
         || (options.signal !== undefined && !(options.signal instanceof AbortSignal))) fail('LOCAL_BAD_INPUT');
-      aborted(options.signal); await this.verifyUnchanged();
-      const result = await scanState(this.file, { size: options.offset, ...(options.signal ? { signal: options.signal } : {}) });
-      await this.verifyUnchanged(); aborted(options.signal);
-      if (result.sha256 !== options.expectedSha256) fail('LOCAL_HASH_MISMATCH');
+      const { offset, expectedSha256, signal } = options;
+      aborted(signal); await this.verifyUnchanged();
+      const result = await scanState(this.file, { size: offset, ...(signal ? { signal } : {}) });
+      await this.verifyUnchanged(); aborted(signal);
+      if (result.sha256 !== expectedSha256) fail('LOCAL_HASH_MISMATCH');
       return { hash: result.hash, sha256: result.sha256, identity: result.identity };
     } catch (error) { throw translate(error); }
   }
@@ -320,6 +349,7 @@ function exactKeys(value: unknown, keys: readonly string[]): boolean {
 function timestamp(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
+function cappedTimeAdd(value: number, duration: number): number { return value + Math.min(duration, Number.MAX_SAFE_INTEGER - value); }
 function epoch(value: unknown): value is string {
   return typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= 0xffffffffffffffffn;
 }
@@ -382,14 +412,14 @@ function parseManifest(bytes: Uint8Array, selection: DownloadSelection, expected
 }
 
 /**
- * Single download writer with a bounded FIFO. Each data buffer is borrowed until
- * its write promise settles; callers must not mutate it. Sixteen admitted jobs
+ * Single download writer with a bounded FIFO. Each data buffer is copied at
+ * admission. Sixteen admitted jobs
  * hold at most 1 MiB of DATA, with separate reserved cancel/close barriers.
  *
  * All files are inside a private, same-volume task directory. COMMITTING and a
  * stable receipt are durable before link publication. An existing destination
  * is never overwritten. Cancellation never unlinks the destination, even after
- * a post-link sync failure. This module does not resume RECEIVING data (G4).
+ * a post-link sync failure. Recovery opens with a closed DATA admission gate.
  * Indexing/expiry and eventual removal of committed task metadata belong to the
  * app-private task registry; until then the part is just a second hard link.
  */
@@ -401,7 +431,15 @@ export class LocalDownload {
   private cancellationRequested = false;
   private cancelPending: Promise<LocalDownloadSnapshot> | undefined;
   private closePending: Promise<void> | undefined;
+  private handleClosePending: Promise<void> | undefined;
+  private suspendPending: Promise<LocalDownloadSnapshot> | undefined;
+  private acceptingData = true;
+  private recoveryInstance = false;
+  private resetRequested = false;
+  private expired = false;
+  private clock: () => number = Date.now;
   private faulted = false;
+  private transitionUnpersisted = false;
   /** A visible mutation may not have become durable. Only close/reopen can resolve it. */
   private persistenceFaulted = false;
   private rolling: Hash = createHash('sha256');
@@ -409,7 +447,8 @@ export class LocalDownload {
   private hasher: LocalFileHasher = defaultHasher;
   private manifestIdentity: NativeFileIdentity | undefined;
   private constructor(private readonly selection: DownloadSelection, private readonly parent: Directory,
-    private readonly workspace: Directory, private readonly part: FileHandle, private record: Manifest) {}
+    private readonly workspace: Directory, private readonly part: FileHandle, private record: Manifest,
+    private readonly owner: DownloadOwner) {}
 
   /** After close(): remove only authenticated terminal workspace entries, never the destination.
    * A missing/empty workspace is an idempotent cleanup retry. Unknown entries and unfinished
@@ -417,13 +456,15 @@ export class LocalDownload {
    */
   static async cleanupTerminal(selection: DownloadSelection, expected: DownloadBinding): Promise<void> {
     let parent: Directory | undefined, workspace: Directory | undefined;
+    let owner: DownloadOwner | undefined;
     try {
       const destinationPath = checkPath(selection.destinationPath); checkName(basename(destinationPath));
       if (!isIdentity(selection.parentIdentity)) fail('LOCAL_BAD_INPUT');
       const binding = validateBinding(expected), trusted = { destinationPath, parentIdentity: { ...selection.parentIdentity } };
-      parent = await openDirectory(dirname(destinationPath), trusted.parentIdentity);
+      owner = claimDownload(trusted.parentIdentity, binding.transferId);
+      parent = await openDirectory(dirname(destinationPath), trusted.parentIdentity, false, owner);
       const workspacePath = join(parent.path, `.sft-${binding.transferId}`);
-      try { workspace = await openDirectory(workspacePath, undefined, true); }
+      try { workspace = await openDirectory(workspacePath, undefined, true, owner); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
         await parent.file.sync(); return;
@@ -466,28 +507,35 @@ export class LocalDownload {
       await checkDirectory(parent); await checkDirectory(workspace);
       await fs.rmdir(workspacePath); await parent.file.sync();
     } catch (error) { throw translate(error); }
-    finally { await Promise.allSettled([workspace?.file.close(), parent?.file.close()]); }
+    finally {
+      await closeDownloadHandles(owner, [workspace?.file, parent?.file]).catch((error: unknown) => Promise.reject(translate(error)));
+    }
   }
 
   static async create(options: DownloadSelection & { binding: DownloadBinding; expiresAtMs?: number;
-    resumeContext?: DownloadResumeContext; hash?: LocalFileHasher }): Promise<LocalDownload> {
+    resumeContext?: DownloadResumeContext; hash?: LocalFileHasher; clock?: () => number }): Promise<LocalDownload> {
     let parent: Directory | undefined, workspace: Directory | undefined, part: FileHandle | undefined;
+    let owner: DownloadOwner | undefined;
     try {
       const destinationPath = checkPath(options.destinationPath); checkName(basename(destinationPath));
       if (!isIdentity(options.parentIdentity)) fail('LOCAL_BAD_INPUT');
       const binding = validateBinding(options.binding), suppliedContext = options.resumeContext, hasher = options.hash ?? defaultHasher;
-      if (typeof hasher !== 'function' || (suppliedContext !== undefined && (!exactKeys(suppliedContext, ['leaseEpoch', 'createdAtMs', 'expiresAtMs'])
+      const clock = options.clock ?? Date.now;
+      if (typeof clock !== 'function' || typeof hasher !== 'function' || (suppliedContext !== undefined && (!exactKeys(suppliedContext, ['leaseEpoch', 'createdAtMs', 'expiresAtMs'])
         || !epoch(suppliedContext.leaseEpoch) || !timestamp(suppliedContext.expiresAtMs)
         || !validLifetime(suppliedContext.createdAtMs, suppliedContext.createdAtMs, suppliedContext.expiresAtMs)
         || (options.expiresAtMs !== undefined && options.expiresAtMs !== suppliedContext.expiresAtMs)))) fail('LOCAL_BAD_INPUT');
       const context = suppliedContext === undefined ? undefined : Object.freeze({ ...suppliedContext });
-      const expiresAtMs = context?.expiresAtMs ?? options.expiresAtMs ?? Date.now() + dayMs;
+      const now = clock(); if (!timestamp(now)) fail('LOCAL_BAD_INPUT');
+      const expiresAtMs = context?.expiresAtMs ?? options.expiresAtMs ?? now + dayMs;
       if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0) fail('LOCAL_BAD_INPUT');
+      if (expiresAtMs <= now) fail('LOCAL_EXPIRED');
       const selection = { destinationPath, parentIdentity: Object.freeze({ ...options.parentIdentity }) };
-      parent = await openDirectory(dirname(destinationPath), selection.parentIdentity);
+      owner = claimDownload(selection.parentIdentity, binding.transferId);
+      parent = await openDirectory(dirname(destinationPath), selection.parentIdentity, false, owner);
       const workspacePath = join(parent.path, `.sft-${binding.transferId}`);
       await fs.mkdir(workspacePath, { mode: 0o700 });
-      workspace = await openDirectory(workspacePath, undefined, true);
+      workspace = await openDirectory(workspacePath, undefined, true, owner);
       if (workspace.identity.dev !== parent.identity.dev) fail('LOCAL_UNSAFE');
       await workspace.file.sync(); await parent.file.sync();
       part = await fs.open(join(workspacePath, 'content.part'), newFlags, 0o600);
@@ -499,12 +547,12 @@ export class LocalDownload {
         durableOffset: 0, durablePrefixSha256: emptyHash, receiptId: null, receiptAcknowledged: false, expiresAtMs,
         leaseEpoch: context?.leaseEpoch ?? null, createdAtMs: context?.createdAtMs ?? null,
         lastProgressAtMs: context?.createdAtMs ?? null, resetIntent: null };
-      const result = new LocalDownload(selection, parent, workspace, part, record);
+      const result = new LocalDownload(selection, parent, workspace, part, record, owner);
       result.observed = identity(stat);
-      result.hasher = hasher;
+      result.hasher = hasher; result.clock = clock; result.ensureNotExpired();
       await result.persist(record); return result;
     } catch (error) {
-      await Promise.allSettled([parent?.file.close(), workspace?.file.close(), part?.close()]);
+      await closeDownloadHandles(owner, [parent?.file, workspace?.file, part]).catch(() => undefined);
       // A failed initialization leaves only its exclusive task directory. The
       // task registry may inspect/clean it; never reuse or recursively erase it.
       throw translate(error);
@@ -515,14 +563,16 @@ export class LocalDownload {
   static async reopenCommitted(selection: DownloadSelection, expected: DownloadBinding,
     options: { hash?: LocalFileHasher } = {}): Promise<LocalDownload> {
     let parent: Directory | undefined, workspace: Directory | undefined, part: FileHandle | undefined;
+    let owner: DownloadOwner | undefined;
     try {
       const destinationPath = checkPath(selection.destinationPath); checkName(basename(destinationPath));
       if (!isIdentity(selection.parentIdentity)) fail('LOCAL_BAD_INPUT');
       const binding = validateBinding(expected), hasher = options.hash ?? defaultHasher;
       if (typeof hasher !== 'function') fail('LOCAL_BAD_INPUT');
       const trusted = { destinationPath, parentIdentity: Object.freeze({ ...selection.parentIdentity }) };
-      parent = await openDirectory(dirname(destinationPath), trusted.parentIdentity);
-      workspace = await openDirectory(join(parent.path, `.sft-${binding.transferId}`), undefined, true);
+      owner = claimDownload(trusted.parentIdentity, binding.transferId);
+      parent = await openDirectory(dirname(destinationPath), trusted.parentIdentity, false, owner);
+      workspace = await openDirectory(join(parent.path, `.sft-${binding.transferId}`), undefined, true, owner);
       if (workspace.identity.dev !== parent.identity.dev) fail('LOCAL_UNSAFE');
       const path = join(workspace.path, 'state.json'), stateFile = await fs.open(path, readFlags);
       let record: Manifest, stateIdentity: NativeFileIdentity;
@@ -540,16 +590,148 @@ export class LocalDownload {
       if (record.state !== 'COMMITTING' && record.state !== 'LOCAL_COMMITTED') fail('LOCAL_RECOVERY_REQUIRED');
       part = await fs.open(join(workspace.path, 'content.part'), readFlags);
       await checkNamedFile(join(workspace.path, 'content.part'), part, record.partIdentity, true);
-      const result = new LocalDownload(trusted, parent, workspace, part, record);
+      const result = new LocalDownload(trusted, parent, workspace, part, record, owner);
       result.manifestIdentity = stateIdentity;
       result.hasher = hasher;
       if (!await result.existingFinal()) fail('LOCAL_RECOVERY_REQUIRED');
       await result.finishExisting(result.hasher);
       return result;
     } catch (error) {
-      await Promise.allSettled([parent?.file.close(), workspace?.file.close(), part?.close()]);
+      await closeDownloadHandles(owner, [parent?.file, workspace?.file, part]).catch(() => undefined);
       throw translate(error);
     }
+  }
+
+  /** Reopen authenticated data evidence with admission closed; only a fresh verified lease may enable DATA. */
+  static async openRecovery(selection: DownloadSelection, expected: DownloadBinding,
+    options: { hash?: LocalFileHasher; clock?: () => number; signal?: AbortSignal } = {}): Promise<LocalDownload> {
+    let parent: Directory | undefined, workspace: Directory | undefined, part: FileHandle | undefined;
+    let owner: DownloadOwner | undefined;
+    try {
+      const destinationPath = checkPath(selection.destinationPath); checkName(basename(destinationPath));
+      if (!isIdentity(selection.parentIdentity)) fail('LOCAL_BAD_INPUT');
+      const binding = validateBinding(expected), hasher = options.hash ?? defaultHasher, clock = options.clock ?? Date.now, signal = options.signal;
+      if (typeof hasher !== 'function' || typeof clock !== 'function' || (signal !== undefined && !(signal instanceof AbortSignal))) fail('LOCAL_BAD_INPUT');
+      aborted(signal); if (!timestamp(clock())) fail('LOCAL_BAD_INPUT');
+      const trusted = { destinationPath, parentIdentity: Object.freeze({ ...selection.parentIdentity }) };
+      owner = claimDownload(trusted.parentIdentity, binding.transferId);
+      parent = await openDirectory(dirname(destinationPath), trusted.parentIdentity, false, owner);
+      workspace = await openDirectory(join(parent.path, `.sft-${binding.transferId}`), undefined, true, owner);
+      if (workspace.identity.dev !== parent.identity.dev) fail('LOCAL_UNSAFE');
+      const path = join(workspace.path, 'state.json'), stateFile = await fs.open(path, readFlags);
+      let record: Manifest, stateIdentity: NativeFileIdentity;
+      try {
+        const before = await checkNamedFile(path, stateFile, undefined, true);
+        if (before.size > BigInt(manifestLimit) || before.nlink !== 1n) fail('LOCAL_UNSAFE');
+        const bytes = Buffer.alloc(Number(before.size)); let offset = 0;
+        while (offset < bytes.length) {
+          aborted(signal);
+          const { bytesRead } = await stateFile.read(bytes, offset, bytes.length - offset, offset);
+          if (bytesRead <= 0 || bytesRead > bytes.length - offset) fail('LOCAL_CHANGED'); offset += bytesRead;
+        }
+        unchanged(before, await checkNamedFile(path, stateFile, inode(before), true));
+        record = parseManifest(bytes, trusted, binding); stateIdentity = inode(before);
+      } finally { await stateFile.close(); }
+      if (!['RECEIVING', 'SUSPENDED', 'RESETTING'].includes(record.state) || record.leaseEpoch === null) fail('LOCAL_RECOVERY_REQUIRED');
+      part = await fs.open(join(workspace.path, 'content.part'), writableFlags);
+      const result = new LocalDownload(trusted, parent, workspace, part, record, owner);
+      result.manifestIdentity = stateIdentity; result.hasher = hasher; result.clock = clock;
+      result.acceptingData = false; result.recoveryInstance = true;
+      result.ensureNotExpired(); aborted(signal);
+      if (record.state === 'RESETTING') await result.completeReset('SUSPENDED', signal);
+      else await result.verifyPrefix(record.durableOffset, record.durablePrefixSha256, signal);
+      result.ensureNotExpired(); aborted(signal);
+      return result;
+    } catch (error) {
+      await closeDownloadHandles(owner, [parent?.file, workspace?.file, part]).catch(() => undefined);
+      throw translate(error);
+    }
+  }
+
+  resetForLease(context: DownloadLeaseReset, options: { signal?: AbortSignal } = {}): Promise<LocalDownloadSnapshot> {
+    if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
+    if (this.closing || this.closed) return Promise.reject(new LocalFileError('LOCAL_CLOSED'));
+    if (!this.recoveryInstance || this.resetRequested || this.acceptingData || !['RECEIVING', 'SUSPENDED'].includes(this.record.state)) {
+      return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
+    }
+    let captured: DownloadLeaseReset, signal: AbortSignal | undefined;
+    try {
+      if (!exactKeys(context, ['resumeOperationId', 'oldLeaseEpoch', 'newLeaseEpoch', 'targetOffset', 'targetPrefixSha256', 'createdAtMs', 'expiresAtMs'])) fail('LOCAL_BAD_INPUT');
+      captured = Object.freeze({ ...context }); signal = options.signal;
+      if (!isUuid(captured.resumeOperationId) || !epoch(captured.oldLeaseEpoch) || !epoch(captured.newLeaseEpoch)
+        || captured.oldLeaseEpoch !== this.record.leaseEpoch || BigInt(captured.newLeaseEpoch) <= BigInt(captured.oldLeaseEpoch)
+        || !safeSize(captured.targetOffset) || captured.targetOffset > this.record.durableOffset
+        || typeof captured.targetPrefixSha256 !== 'string' || !hashPattern.test(captured.targetPrefixSha256)
+        || (captured.targetOffset === 0 && captured.targetPrefixSha256 !== emptyHash)
+        || (captured.targetOffset === this.record.durableOffset && captured.targetPrefixSha256 !== this.record.durablePrefixSha256)
+        || captured.createdAtMs !== this.record.createdAtMs || !timestamp(captured.expiresAtMs)
+        || captured.expiresAtMs <= captured.createdAtMs || captured.expiresAtMs - captured.createdAtMs > 7 * dayMs
+        || captured.expiresAtMs <= this.record.lastProgressAtMs! || (signal !== undefined && !(signal instanceof AbortSignal))) fail('LOCAL_BAD_INPUT');
+      aborted(signal); if (captured.expiresAtMs <= this.ensureNotExpired()) fail('LOCAL_EXPIRED');
+    } catch (error) { return Promise.reject(translate(error)); }
+    this.resetRequested = true;
+    return this.run(async () => {
+      try {
+        this.resetAdmissionAllowed();
+        this.ensureNotExpired(); aborted(signal);
+        // Always prove the complete original checkpoint before accepting a smaller remote point.
+        await this.verifyPrefix(this.record.durableOffset, this.record.durablePrefixSha256, signal);
+        await this.verifyPrefix(captured.targetOffset, captured.targetPrefixSha256, signal);
+        const now = this.ensureNotExpired(); if (captured.expiresAtMs <= now) fail('LOCAL_EXPIRED'); aborted(signal);
+        const intent: DownloadResetIntent = { resumeOperationId: captured.resumeOperationId,
+          oldLeaseEpoch: captured.oldLeaseEpoch, newLeaseEpoch: captured.newLeaseEpoch,
+          oldDurableOffset: this.record.durableOffset, oldDurablePrefixSha256: this.record.durablePrefixSha256,
+          targetOffset: captured.targetOffset, targetPrefixSha256: captured.targetPrefixSha256 };
+        await this.persist({ ...this.record, state: 'RESETTING', expiresAtMs: Math.min(this.record.expiresAtMs, captured.expiresAtMs), resetIntent: intent });
+        await this.completeReset('RECEIVING', signal);
+        this.ensureNotExpired(); aborted(signal); this.resetAdmissionAllowed();
+        this.acceptingData = true; return this.snapshot();
+      } catch (error) { this.persistenceFaulted = true; this.acceptingData = false; throw error; }
+    });
+  }
+
+  private resetAdmissionAllowed(): void {
+    if (this.closing || this.closed) fail('LOCAL_CLOSED');
+    if (this.cancellationRequested) fail('LOCAL_CANCELLED');
+  }
+
+  private async verifyPrefix(offset: number, expectedSha256: string, signal?: AbortSignal): Promise<LocalHashResult & { hash: Hash }> {
+    this.ensureNotExpired(); aborted(signal);
+    const before = await this.checkedPart(true, false);
+    await this.ensureDestinationAbsent();
+    if (Number(before.size) < offset || Number(before.size) > this.record.binding.size) fail('LOCAL_SIZE_MISMATCH');
+    const result = await scanState(this.part, { size: offset, ...(signal ? { signal } : {}) });
+    unchanged(before, await this.checkedPart(true, false)); await this.ensureDestinationAbsent(); this.ensureNotExpired(); aborted(signal);
+    if (result.sha256 !== expectedSha256) fail('LOCAL_HASH_MISMATCH');
+    return result;
+  }
+  private async ensureDestinationAbsent(): Promise<void> {
+    try { await fs.lstat(this.selection.destinationPath); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    fail('LOCAL_CONFLICT');
+  }
+
+  private async completeReset(state: 'RECEIVING' | 'SUSPENDED', signal?: AbortSignal): Promise<void> {
+    const intent = this.record.resetIntent;
+    if (this.record.state !== 'RESETTING' || intent === null) fail('LOCAL_RECOVERY_REQUIRED');
+    // A persisted intent authorizes a shorter file: never compare against its old durable offset here.
+    const verified = await this.verifyPrefix(intent.targetOffset, intent.targetPrefixSha256, signal);
+    this.ensureNotExpired(); aborted(signal);
+    const before = await this.checkedPart(true, false);
+    if (!sameIdentity(verified.identity, identity(before))) fail('LOCAL_CHANGED');
+    if (Number(before.size) < intent.targetOffset) fail('LOCAL_SIZE_MISMATCH');
+    await this.ensureDestinationAbsent(); this.ensureNotExpired(); aborted(signal);
+    await this.part.truncate(intent.targetOffset);
+    this.ensureNotExpired(); aborted(signal);
+    await this.part.sync();
+    const rebuilt = await this.verifyPrefix(intent.targetOffset, intent.targetPrefixSha256, signal);
+    const after = await this.checkedPart(true, false);
+    if (Number(after.size) !== intent.targetOffset || !sameIdentity(rebuilt.identity, identity(after))) fail('LOCAL_CHANGED');
+    this.ensureNotExpired(); aborted(signal);
+    await this.persist({ ...this.record, state, leaseEpoch: intent.newLeaseEpoch, receivedBytes: intent.targetOffset,
+      durableOffset: intent.targetOffset, durablePrefixSha256: intent.targetPrefixSha256, resetIntent: null });
+    this.ensureNotExpired(); aborted(signal);
+    this.rolling = rebuilt.hash; this.observed = identity(after);
   }
 
   snapshot(): LocalDownloadSnapshot {
@@ -584,14 +766,44 @@ export class LocalDownload {
   private receiving(): void {
     if (this.record.state === 'CANCELLED') fail('LOCAL_CANCELLED');
     if (this.record.state !== 'RECEIVING' || this.faulted) fail('LOCAL_RECOVERY_REQUIRED');
+    this.ensureNotExpired();
+  }
+  private ensureNotExpired(): number {
+    const now = this.clock(); if (!timestamp(now)) fail('LOCAL_BAD_INPUT');
+    if (this.expired || now >= this.record.expiresAtMs) { this.expired = true; fail('LOCAL_EXPIRED'); }
+    return now;
+  }
+  private checkpointRecord(state: 'RECEIVING' | 'SUSPENDED'): Manifest {
+    const now = this.ensureNotExpired();
+    const next = { ...this.record, state, durableOffset: this.record.receivedBytes,
+      durablePrefixSha256: this.rolling.copy().digest('hex') };
+    if (next.durableOffset > this.record.durableOffset && next.createdAtMs !== null && next.lastProgressAtMs !== null) {
+      next.lastProgressAtMs = Math.max(now, next.lastProgressAtMs);
+      next.expiresAtMs = Math.min(cappedTimeAdd(next.createdAtMs, 7 * dayMs), cappedTimeAdd(next.lastProgressAtMs, dayMs));
+    }
+    return next;
+  }
+  private async saveCheckpoint(state: 'RECEIVING' | 'SUSPENDED'): Promise<LocalDownloadSnapshot> {
+    this.receiving();
+    const before = await this.checkedPart(true);
+    if (Number(before.size) !== this.record.receivedBytes) { this.faulted = true; fail('LOCAL_CHANGED'); }
+    await this.part.sync(); unchanged(before, await this.checkedPart(true));
+    await this.persist(this.checkpointRecord(state));
+    try { this.ensureNotExpired(); }
+    catch (error) { this.persistenceFaulted = true; throw error; }
+    return this.snapshot();
   }
 
   /** Admitted synchronously so FINISH cannot overtake queued DATA. */
   write(offset: number, bytes: Uint8Array): Promise<number> {
     if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
     if (this.cancellationRequested) return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
+    if (!this.acceptingData) return Promise.reject(new LocalFileError(this.closing || this.closed ? 'LOCAL_CLOSED' : 'LOCAL_RECOVERY_REQUIRED'));
+    if (this.closing || this.closed) return Promise.reject(new LocalFileError('LOCAL_CLOSED'));
+    if (this.queued >= maxQueued) return Promise.reject(new LocalFileError('LOCAL_BUSY'));
     if (!safeSize(offset) || !(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > chunkBytes
       || offset + bytes.byteLength > this.record.binding.size) return Promise.reject(new LocalFileError('LOCAL_BAD_INPUT'));
+    const payload = Buffer.from(bytes);
     return this.run(async () => {
       this.receiving();
       if (offset !== this.record.receivedBytes) fail('LOCAL_BAD_INPUT');
@@ -599,54 +811,71 @@ export class LocalDownload {
         const before = await this.checkedPart(true);
         if (Number(before.size) !== offset) fail('LOCAL_CHANGED');
         let written = 0;
-        while (written < bytes.byteLength) {
-          const length = bytes.byteLength - written;
-          const { bytesWritten } = await this.part.write(bytes, written, length, offset + written);
+        while (written < payload.byteLength) {
+          const length = payload.byteLength - written;
+          const { bytesWritten } = await this.part.write(payload, written, length, offset + written);
           if (!Number.isInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > length) fail('LOCAL_IO');
           written += bytesWritten;
         }
         const after = await this.checkedPart(true, false);
         if (Number(after.size) !== offset + written) fail('LOCAL_CHANGED');
+        this.ensureNotExpired();
         this.observed = identity(after);
-        this.rolling.update(bytes); this.record.receivedBytes += written; return this.record.receivedBytes;
+        this.rolling.update(payload); this.record.receivedBytes += written; return this.record.receivedBytes;
       } catch (error) { this.faulted = true; throw error; }
-    });
+    }).finally(() => { payload.fill(0); });
   }
 
   checkpoint(): Promise<LocalDownloadSnapshot> {
     if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
     if (this.cancellationRequested) return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
-    return this.run(async () => {
-      this.receiving();
-      const before = await this.checkedPart(true);
-      if (Number(before.size) !== this.record.receivedBytes) { this.faulted = true; fail('LOCAL_CHANGED'); }
-      await this.part.sync(); unchanged(before, await this.checkedPart(true));
-      await this.persist({ ...this.record, durableOffset: this.record.receivedBytes,
-        durablePrefixSha256: this.rolling.copy().digest('hex') });
-      return this.snapshot();
-    });
+    if (!this.acceptingData) return Promise.reject(new LocalFileError(this.closing || this.closed ? 'LOCAL_CLOSED' : 'LOCAL_RECOVERY_REQUIRED'));
+    return this.run(() => this.saveCheckpoint('RECEIVING'));
+  }
+
+  /** Fence admission immediately, then drain admitted operations before saving and closing. */
+  suspend(): Promise<LocalDownloadSnapshot> {
+    if (this.suspendPending) return this.suspendPending;
+    if (this.closing || this.closed) return Promise.reject(new LocalFileError('LOCAL_CLOSED'));
+    this.acceptingData = false; this.closing = true;
+    this.suspendPending = this.run(async () => {
+      try {
+        if (this.persistenceFaulted || this.faulted || this.transitionUnpersisted) fail('LOCAL_RECOVERY_REQUIRED');
+        if (['COMMITTING', 'LOCAL_COMMITTED', 'CANCELLED'].includes(this.record.state)) return this.snapshot();
+        if (this.recoveryInstance && !this.resetRequested) fail('LOCAL_RECOVERY_REQUIRED');
+        if (this.record.leaseEpoch === null) fail('LOCAL_RECOVERY_REQUIRED');
+        return await this.saveCheckpoint('SUSPENDED');
+      } finally { await this.closeHandles(); }
+    }, true, true);
+    return this.suspendPending;
   }
 
   publish(options: { hash?: LocalFileHasher } = {}): Promise<ReceiptProof> {
     if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
     if (this.cancellationRequested && this.record.state !== 'LOCAL_COMMITTED') return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
+    if (!this.acceptingData && this.record.state !== 'LOCAL_COMMITTED') return Promise.reject(new LocalFileError(this.closing || this.closed ? 'LOCAL_CLOSED' : 'LOCAL_RECOVERY_REQUIRED'));
+    const suppliedHasher = options.hash;
+    if (suppliedHasher !== undefined && typeof suppliedHasher !== 'function') return Promise.reject(new LocalFileError('LOCAL_BAD_INPUT'));
     return this.run(async () => {
       if (this.record.state === 'LOCAL_COMMITTED') return proof(this.record)!;
       if (this.record.state === 'CANCELLED') fail('LOCAL_CANCELLED');
       if (this.faulted) fail('LOCAL_RECOVERY_REQUIRED');
+      this.ensureNotExpired();
       if (this.record.receivedBytes !== this.record.binding.size) fail('LOCAL_SIZE_MISMATCH');
-      this.hasher = options.hash ?? this.hasher;
+      this.hasher = suppliedHasher ?? this.hasher;
       const hasher = this.hasher;
       if (this.record.state === 'COMMITTING' && await this.existingFinal()) return this.finishExisting(hasher);
       const before = await this.checkedPart(true);
       await this.verifyContent(before, hasher);
       await this.part.sync(); unchanged(before, await this.checkedPart(true));
+      this.ensureNotExpired();
       // Keep the in-memory terminal barrier and receipt even if intent fsync
       // fails. A retry must never return to data reception or mint a new ID.
-      this.record.state = 'COMMITTING'; this.record.receiptId ??= randomUUID();
+      this.transitionUnpersisted = true; this.record.state = 'COMMITTING'; this.record.receiptId ??= randomUUID();
       await this.persist({ ...this.record, durableOffset: this.record.binding.size,
         durablePrefixSha256: this.record.binding.sha256 });
       unchanged(before, await this.checkedPart(true));
+      this.ensureNotExpired();
       try { await fs.link(join(this.workspace.path, 'content.part'), this.selection.destinationPath); }
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !await this.existingFinal()) throw error;
@@ -675,7 +904,7 @@ export class LocalDownload {
       if (this.record.state === 'COMMITTING' && await this.existingFinal()) {
         await this.finishExisting(this.hasher); return this.snapshot();
       }
-      this.record.state = 'CANCELLED';
+      this.transitionUnpersisted = true; this.record.state = 'CANCELLED';
       await this.persist({ ...this.record, receiptAcknowledged: false });
       const partPath = join(this.workspace.path, 'content.part');
       let present = true;
@@ -704,14 +933,18 @@ export class LocalDownload {
 
   close(): Promise<void> {
     if (this.closePending) return this.closePending;
-    this.closing = true;
-    this.closePending = this.run(async () => {
-      this.closed = true;
-      const results = await Promise.allSettled([this.part.close(), this.workspace.file.close(), this.parent.file.close()]);
-      const error = results.find(result => result.status === 'rejected');
-      if (error?.status === 'rejected') throw error.reason;
-    }, true, true);
+    this.acceptingData = false; this.closing = true;
+    this.closePending = this.suspendPending
+      ? this.suspendPending.then(() => this.closeHandles(), () => this.closeHandles())
+      : this.run(() => this.closeHandles(), true, true);
     return this.closePending;
+  }
+  private closeHandles(): Promise<void> {
+    if (this.handleClosePending) return this.handleClosePending;
+    this.closed = true; this.acceptingData = false;
+    this.handleClosePending = closeDownloadHandles(this.owner, [this.part, this.workspace.file, this.parent.file])
+      .catch((error: unknown) => { this.persistenceFaulted = true; throw translate(error); });
+    return this.handleClosePending;
   }
 
   private async verifyContent(before: BigIntStats, hasher: LocalFileHasher): Promise<void> {
@@ -781,10 +1014,12 @@ export class LocalDownload {
         await checkNamedFile(path, temporary, this.manifestIdentity, true);
         await this.workspace.file.sync();
       } finally {
-        try { await temporary.close(); }
+        try {
+          await temporary.close().catch((error: unknown) => { this.persistenceFaulted = true; return Promise.reject(error); });
+        }
         finally { bytes.fill(0); await fs.unlink(temporaryPath).catch(() => undefined); }
       }
-      this.record = next;
+      this.record = next; this.transitionUnpersisted = false;
     } catch (error) { if (visible) this.persistenceFaulted = true; throw error; }
   }
 }

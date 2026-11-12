@@ -51,7 +51,7 @@ interface FixtureOptions {
   autoSend?: boolean; autoFinish?: boolean; receiptFails?: boolean; dropReceiptReply?: boolean;
   wrongFinish?: boolean; corruptData?: boolean; beforeCredit?: boolean; preparing?: boolean;
   file?: TransferFile; task?: DownloadTaskSnapshot; userId?: string; serverIdentity?: string; client?: TransferClientOptions;
-  holdBegin?: boolean; maxPayloadBytes?: number; requestTimeoutMs?: number;
+  holdBegin?: boolean; holdStatus?: boolean; maxPayloadBytes?: number; requestTimeoutMs?: number;
 }
 class Fixture implements TransferSession {
   readonly connectionId = randomUUID(); readonly userId: string;
@@ -107,7 +107,9 @@ class Fixture implements TransferSession {
       return;
     }
     assert(this.task);
-    if (request.type === MessageType.TASK_STATUS) await wire.respond(frame, { ...createSuccessMetadata(), task: this.task });
+    if (request.type === MessageType.TASK_STATUS) {
+      if (!this.options.holdStatus) await wire.respond(frame, { ...createSuccessMetadata(), task: this.task });
+    }
     else if (request.type === MessageType.CANCEL) {
       if (this.task.state !== 'COMPLETED') this.update({ state: 'CANCELLED' });
       await wire.respond(frame, { ...createSuccessMetadata(), task: this.task });
@@ -181,7 +183,9 @@ async function until(condition: () => boolean, timeoutMs = 3000): Promise<void> 
 test('empty and multi-window binary downloads publish exact bytes and confirm a durable receipt', async () => {
   for (const size of [0, 2 * 1024 * 1024 + 73]) {
     const bytes = Buffer.alloc(size); for (let index = 0; index < size; index++) bytes[index] = index % 251;
-    const fixture = new Fixture(bytes), target = await selection(); fixture.peer.callbackDelay = 1;
+    // Normal multi-window transfer uses the production control deadline; the
+    // dedicated timeout test below retains a short, deterministic deadline.
+    const fixture = new Fixture(bytes, { requestTimeoutMs: 10_000 }), target = await selection(); fixture.peer.callbackDelay = 1;
     const handle = download(fixture, target), result = await handle.done;
     assert.equal(result.receiptAcknowledged, true); assert.equal(result.task.state, 'COMPLETED');
     assert.equal(handle.snapshot().phase, 'COMPLETED'); assert.equal(handle.snapshot().durableOffset, size);
@@ -209,6 +213,32 @@ test('negotiated 4 KiB burst downloads backpressure slow local writes across mul
   assert.deepEqual(await readFile(target.destinationPath), bytes);
   assert.equal(handle.snapshot().durableOffset, bytes.length); assert.equal(fixture.wire.stats().closed, false);
   assert.equal(fixture.client.stats().active, 0);
+});
+
+test('status timeout fences cleanup from in-flight DATA and retains the original failure code', { timeout: 10_000 }, async t => {
+  const fixture = new Fixture(Buffer.alloc(128 * 1024, 0x3a), { autoSend: false, autoFinish: false, holdStatus: true, requestTimeoutMs: 100 });
+  const target = await selection(), originalCancel = LocalDownload.prototype.cancel, originalWrite = LocalDownload.prototype.write;
+  let entered!: () => void, release!: () => void, writes = 0;
+  const ready = new Promise<void>(resolve => { entered = resolve; }), gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(() => release());
+  t.mock.method(LocalDownload.prototype, 'cancel', async function (this: LocalDownload) {
+    const cancellation = originalCancel.call(this); entered(); await gate; return cancellation;
+  });
+  t.mock.method(LocalDownload.prototype, 'write', function (this: LocalDownload, offset: number, bytes: Uint8Array) {
+    writes++; return originalWrite.call(this, offset, bytes);
+  });
+  const handle = download(fixture, target);
+  try {
+    await ready;
+    assert(fixture.requests.includes(MessageType.TASK_STATUS));
+    await fixture.pump(); await until(() => handle.snapshot().receivedBytes === fixture.content.length);
+    release(); await assert.rejects(handle.done, { code: 'REQUEST_TIMEOUT' });
+    assert.equal(writes, 0); assert.equal(handle.snapshot().phase, 'FAILED');
+    assert.equal(fixture.task?.state, 'CANCELLED'); assert.equal(fixture.wire.signal.aborted, false);
+    assert.equal(fixture.checkpoints.length, 0); assert.equal(fixture.windows.length, 1);
+    assert.deepEqual(fixture.client.stats(), { active: 0, queued: 0, routes: 0, prefixDigests: 0, closed: false });
+    await assert.rejects(access(target.destinationPath));
+  } finally { release(); }
 });
 
 for (const reason of ['cancel', 'write-failure'] as const) {

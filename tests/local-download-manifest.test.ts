@@ -31,9 +31,9 @@ async function fixture(t: TestContext) {
     const workspace = join(parent, `.sft-${binding.transferId}`), statePath = join(workspace, 'state.json');
     return { selection, binding, workspace, statePath, partPath: join(workspace, 'content.part') };
   }
-  async function create(bytes: Buffer, resumeContext?: DownloadResumeContext) {
+  async function create(bytes: Buffer, resumeContext?: DownloadResumeContext, clock?: () => number) {
     const entry = options(bytes);
-    const local = keep(await LocalDownload.create({ ...entry.selection, binding: entry.binding, ...(resumeContext ? { resumeContext } : {}) }));
+    const local = keep(await LocalDownload.create({ ...entry.selection, binding: entry.binding, ...(resumeContext ? { resumeContext } : {}), ...(clock ? { clock } : {}) }));
     return { ...entry, local };
   }
   async function saved(bytes: Buffer, resumeContext?: DownloadResumeContext) {
@@ -66,27 +66,31 @@ test('new manifests write v2 with fixed binding and explicit unknown P0 context'
   for (const field of newFields) assert.equal(checkpoint[field], null);
 });
 
-test('initial resume context uses the server creation time and does not extend expiry on checkpoint or publication', async t => {
+test('initial resume context uses server creation, only real checkpoint progress extends expiry and saved receipts survive expiry', async t => {
   const f = await fixture(t), bytes = Buffer.from('bounded lifetime');
-  const context = { leaseEpoch: '18446744073709551615', createdAtMs: 1000, expiresAtMs: 1000 + day };
-  const entry = await f.create(bytes, context);
+  let now = Date.now();
+  const context = { leaseEpoch: '18446744073709551615', createdAtMs: now, expiresAtMs: now + day };
+  const entry = await f.create(bytes, context, () => now);
   assert.equal(entry.local.snapshot().createdAtMs, context.createdAtMs);
   assert.equal(entry.local.snapshot().lastProgressAtMs, context.createdAtMs);
   assert.equal(entry.local.snapshot().leaseEpoch, context.leaseEpoch);
-  await entry.local.write(0, bytes); await entry.local.checkpoint(); const receipt = await entry.local.publish();
+  now += 1000; await entry.local.checkpoint(); assert.equal(entry.local.snapshot().expiresAtMs, context.expiresAtMs);
+  await entry.local.write(0, bytes); await entry.local.checkpoint(); const progressAt = now;
+  now += 1000; const receipt = await entry.local.publish();
   const record = await read(entry.statePath);
-  assert.equal(record.createdAtMs, context.createdAtMs); assert.equal(record.lastProgressAtMs, context.createdAtMs);
-  assert.equal(record.expiresAtMs, context.expiresAtMs); assert.equal(record.resetIntent, null);
+  assert.equal(record.createdAtMs, context.createdAtMs); assert.equal(record.lastProgressAtMs, progressAt);
+  assert.equal(record.expiresAtMs, progressAt + day); assert.equal(record.resetIntent, null);
   await entry.local.close();
+  await write(entry.statePath, { ...record, createdAtMs: 1000, lastProgressAtMs: 2000, expiresAtMs: 2000 + day });
   const reopened = f.keep(await LocalDownload.reopenCommitted(entry.selection, entry.binding));
   assert.deepEqual(reopened.snapshot().receipt, receipt); // Expired reception does not erase a saved file or its receipt.
   await reopened.markReceiptAcknowledged(receipt.receiptId);
-  assert.equal((await read(entry.statePath)).expiresAtMs, context.expiresAtMs);
+  assert.equal((await read(entry.statePath)).expiresAtMs, 2000 + day);
 });
 
 test('create and receipt recovery capture caller-owned context and hash configuration before asynchronous work', async t => {
   const f = await fixture(t), bytes = Buffer.from('immutable initialization inputs'), entry = f.options(bytes);
-  const resumeContext = { leaseEpoch: '2', createdAtMs: 1000, expiresAtMs: 1000 + day }, expectedContext = { ...resumeContext };
+  const now = Date.now(), resumeContext = { leaseEpoch: '2', createdAtMs: now, expiresAtMs: now + day }, expectedContext = { ...resumeContext };
   let hashCalls = 0;
   const originalHasher: LocalFileHasher = async file => {
     hashCalls++;
@@ -204,7 +208,7 @@ test('v2 lifetime context is either fully unknown or valid, and the absolute sev
 });
 
 test('RESETTING schemas require a coherent durable intent and tolerate skipped epochs without executing a reset', async t => {
-  const f = await fixture(t), bytes = Buffer.from('old checkpoint and tail'), context = { leaseEpoch: '2', createdAtMs: 1000, expiresAtMs: 1000 + day };
+  const f = await fixture(t), bytes = Buffer.from('old checkpoint and tail'), now = Date.now(), context = { leaseEpoch: '2', createdAtMs: now, expiresAtMs: now + day };
   const entry = await f.create(bytes, context); await entry.local.write(0, bytes); await entry.local.checkpoint(); await entry.local.close();
   const original = await read(entry.statePath);
   const intent = { resumeOperationId: randomUUID(), oldLeaseEpoch: '2', newLeaseEpoch: '5', oldDurableOffset: bytes.length,

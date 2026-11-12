@@ -218,6 +218,7 @@ const descriptions: Record<string, string> = {
   LOCAL_CONFLICT: "保存位置已有同名文件，请另选名称或位置。",
   LOCAL_NOT_COMMITTED: "尚未核实已保存文件，无法补发回执；请检查本地结果后从头重试。",
   LOCAL_RECOVERY_REQUIRED: "本地任务尚未满足安全清理条件，文件和任务记录已保留，请先核实本地结果。",
+  LOCAL_EXPIRED: "本地未完成任务已超过保留期限，不能继续传输；请核实任务结果后重新下载。",
   TASK_INDEX_UNSAFE: "本地任务索引校验失败，下载已暂停。请保留现有文件并检查应用数据目录。",
   TASK_INDEX_FULL: "本地待处理任务记录已达上限，请先处理恢复或清理任务。",
   TASK_INDEX_UNAVAILABLE: "无法保存本地任务记录，下载已暂停。请检查磁盘和访问权限。",

@@ -24,7 +24,7 @@ interface Record {
 }
 const terminal = (phase: DownloadTaskView["phase"]): boolean => ["COMPLETED", "LOCAL_COMMITTED", "CANCELLED", "FAILED", "RECOVERY_REQUIRED"].includes(phase);
 const invalidLocalEvidence = new Set(["LOCAL_CHANGED", "LOCAL_UNSAFE", "LOCAL_HASH_MISMATCH", "LOCAL_SIZE_MISMATCH",
-  "LOCAL_RECOVERY_REQUIRED", "LOCAL_NOT_COMMITTED", "LOCAL_BAD_INPUT", "LOCAL_NOT_FOUND", "LOCAL_IO", "LOCAL_CONFLICT",
+  "LOCAL_RECOVERY_REQUIRED", "LOCAL_NOT_COMMITTED", "LOCAL_BAD_INPUT", "LOCAL_NOT_FOUND", "LOCAL_IO", "LOCAL_CONFLICT", "LOCAL_EXPIRED",
   "HASH_FILE_CHANGED", "HASH_MISMATCH"]);
 function failure(code: string): Error & { code: string } { return Object.assign(new Error(code), { code }); }
 

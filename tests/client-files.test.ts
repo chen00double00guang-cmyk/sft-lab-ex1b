@@ -142,6 +142,8 @@ test('download creation binds private files to an ordinary chosen directory and 
   assert.deepEqual(state.binding, binding); assert.deepEqual(state.parentIdentity, selection.parentIdentity);
   assert.equal(state.destinationName, 'result.bin'); assert.equal(state.state, 'RECEIVING');
   assert(!JSON.stringify(local.snapshot()).includes(setup.parent));
+  await assert.rejects(LocalDownload.create({ ...selection, binding }), { code: 'LOCAL_BUSY' });
+  await local.close();
   await assert.rejects(LocalDownload.create({ ...selection, binding }), { code: 'LOCAL_CONFLICT' });
   await assert.rejects(LocalDownload.create({ ...selection, binding: { ...binding, transferId: randomUUID() },
     parentIdentity: { ...selection.parentIdentity, ino: '0' } }), { code: 'LOCAL_CHANGED' });

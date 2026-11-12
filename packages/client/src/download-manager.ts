@@ -216,6 +216,10 @@ export class DownloadManager {
       await this.confirm(job);
     } catch (error) {
       failure = job.cancelRequested && !job.failure ? new DownloadError('TRANSFER_CANCELLED') : safe(error);
+      // Fence incoming DATA/checkpoints before draining and cancelling the local
+      // writer. Late in-credit frames must not replace the original failure.
+      // Explicit cancellation already has its own synchronous admission fence.
+      if (failure.code !== 'TRANSFER_CANCELLED') job.failure ??= failure;
       this.clearCheckpointTimer(job); await this.drain(job);
       if (job.local && !job.receipt) {
         try {
