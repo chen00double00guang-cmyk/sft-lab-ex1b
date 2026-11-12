@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { AdmissionController, canonicalAddress, TokenBucket } from '../apps/server/src/admission.js';
+import type { ResourceOverrides } from '../packages/domain/src/resources.js';
 
 test('handshake admission counts TLS-incomplete sockets and releases permits exactly once', () => {
   let now = 0;
@@ -64,3 +65,35 @@ test('token bucket never borrows future credit, exceeds burst, or refills on bac
   now = 400; assert(bucket.take());
   now = 100000; assert(!bucket.take(11)); assert(bucket.take(10)); assert(!bucket.take());
 });
+
+for (const key of ['maxConnections', 'maxUnauthenticatedConnections', 'maxAddressConnections', 'maxAddressUnauthenticatedConnections'] as const) {
+  test(`tightened ${key}=2 rejects L+1 and releases its permit`, () => {
+    const resources: ResourceOverrides = { [key]: 2 };
+    const admission = new AdmissionController({ now: () => 0, resources });
+    const addressScoped = key.startsWith('maxAddress');
+    const authenticated = key === 'maxConnections' || key === 'maxAddressConnections';
+    const first = admission.acquire('127.0.0.1'); if (authenticated) admission.promote(first);
+    const second = admission.acquire(addressScoped ? '127.0.0.1' : '127.0.0.2'); if (authenticated) admission.promote(second);
+    assert.throws(() => admission.acquire(addressScoped ? '::ffff:7f00:1' : '127.0.0.3'), { code: 'SERVER_BUSY' });
+    assert.equal(admission.stats().connected, 2);
+    admission.release(first);
+    const replacement = admission.acquire('127.0.0.1');
+    admission.release(second); admission.release(replacement);
+    assert.equal(admission.stats().connected, 0); assert.equal(admission.stats().unauthenticated, 0);
+  });
+}
+
+for (const scope of ['global', 'address'] as const) {
+  test(`tightened ${scope} connection rate/burst rejects L+1 and refills only elapsed credit`, () => {
+    let now = 0;
+    const resources = scope === 'global' ? { connectionRate: 1, connectionBurst: 2 } : { addressConnectionRate: 1, addressConnectionBurst: 2 };
+    const admission = new AdmissionController({ now: () => now, resources });
+    admission.release(admission.acquire('127.0.0.1'));
+    admission.release(admission.acquire(scope === 'global' ? '127.0.0.2' : '::ffff:7f00:1'));
+    const address = scope === 'global' ? '127.0.0.3' : '127.0.0.1';
+    assert.throws(() => admission.acquire(address), { code: 'RATE_LIMITED' });
+    now = 999; assert.throws(() => admission.acquire(address), { code: 'RATE_LIMITED' });
+    now = 1000; admission.release(admission.acquire(address));
+    assert.throws(() => admission.acquire(address), { code: 'RATE_LIMITED' });
+  });
+}

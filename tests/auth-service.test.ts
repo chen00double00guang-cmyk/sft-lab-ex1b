@@ -13,6 +13,7 @@ import type { AuthServiceOptions } from '../apps/server/src/auth/service.js';
 import { DatabaseClient } from '../apps/server/src/db/client.js';
 import type { DbCommand, DbCommands, PasswordCredential } from '../apps/server/src/db/types.js';
 import { PasswordError, PasswordService, createDummyCredential } from '../packages/security/src/index.js';
+import { resolveResources } from '../packages/domain/src/resources.js';
 
 let root: string;
 let workerUrl: URL;
@@ -84,6 +85,24 @@ function register(service: AuthService, options: { signal?: AbortSignal; deadlin
 function outcome<T>(promise: Promise<T>): Promise<{ value: T; error?: never } | { error: AuthError; value?: never }> {
   return promise.then(value => ({ value }), (error: unknown) => ({ error: error as AuthError }));
 }
+
+test('tightened database connection and user session budgets serialize L+1 logins and permit reuse', async context => {
+  const resources = resolveResources({ maxConnections: 3, maxUserConnections: 1 });
+  const { service } = await fixture(context, { passwords: { verify: async () => true } }, database => ({
+    call: database.call.bind(database), resources,
+  }));
+  const ids = Array.from({ length: 3 }, () => register(service));
+  assert.throws(() => register(service), { code: 'SERVER_BUSY' });
+  const results = await Promise.all(ids.slice(0, 2).map(id => outcome(service.loginPassword(id, { username: 'alice', password }))));
+  assert.equal(results.filter(result => result.value).length, 1);
+  assert.deepEqual(results.filter(result => result.error).map(result => result.error?.code), ['SESSION_LIMIT']);
+  const winner = ids[results.findIndex(result => result.value)]!;
+  service.disconnect(winner);
+  const replacement = register(service);
+  assert.equal(service.stats().connections, 3);
+  assert.equal((await service.loginPassword(replacement, { username: 'alice', password })).username, 'alice');
+  assert.equal(service.stats().authenticated, 1);
+});
 
 test('real DB and scrypt authenticate only valid enabled users and audit uniform failures', async context => {
   const { service, database, user, filename } = await fixture(context);

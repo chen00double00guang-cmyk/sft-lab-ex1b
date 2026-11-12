@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { LIMITS } from '../../../../packages/domain/src/limits.js';
+import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/domain/src/resources.js';
 import { createErrorMetadata, createSuccessMetadata, type ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
 import { EMPTY_SHA256, normalizeName, type DownloadTaskSnapshot, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import { CatalogStore } from './catalog.js';
@@ -55,7 +56,8 @@ function snapshot(row: TaskRow): TaskSnapshot {
 export class TaskStore {
   private readonly cursorKey = randomBytes(32);
   constructor(private readonly db: Database.Database, private readonly catalog: CatalogStore,
-    private readonly audit: (event: string, userId: string | null, code: string) => void) {}
+    private readonly audit: (event: string, userId: string | null, code: string) => void,
+    private readonly resources: Readonly<ResourceLimits> = DEFAULT_RESOURCES) {}
 
   private actor(data: Record<string, unknown>): Actor {
     const userId = identifier(data.userId), expectedAuthVersion = integer(data.expectedAuthVersion, 1, Number.MAX_SAFE_INTEGER);
@@ -140,8 +142,9 @@ export class TaskStore {
       SUM(CASE WHEN connection_id IS NOT NULL AND state NOT IN (${terminalSql},'AWAITING_RECEIPT') THEN 1 ELSE 0 END) AS active,
       SUM(CASE WHEN user_id=? AND connection_id IS NOT NULL AND state NOT IN (${terminalSql},'AWAITING_RECEIPT') THEN 1 ELSE 0 END) AS userActive
       FROM transfers`).get(actor.userId, actor.userId) as { unfinished: number | null; userUnfinished: number | null; active: number | null; userActive: number | null };
-    if ((counts.active ?? 0) >= LIMITS.maxActiveTasks || (counts.userActive ?? 0) >= LIMITS.maxUserActiveTasks
-      || (counts.unfinished ?? 0) >= 200 || (counts.userUnfinished ?? 0) >= 20) throw new DatabaseError('TASK_LIMIT');
+    if ((counts.active ?? 0) >= this.resources.maxActiveTasks || (counts.userActive ?? 0) >= this.resources.maxUserActiveTasks
+      || (counts.unfinished ?? 0) >= this.resources.maxUnfinishedTasks
+      || (counts.userUnfinished ?? 0) >= this.resources.maxUserUnfinishedTasks) throw new DatabaseError('TASK_LIMIT');
   }
 
   begin(input: unknown, direction: 'upload' | 'download'): TaskBeginResult {
@@ -168,6 +171,9 @@ export class TaskStore {
       } else {
         this.catalog.authorize({ userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion,
           resourceKind: 'directory', resourceId: requested.dirId, action: 'WRITE' });
+        // Lowering the new-upload budget does not invalidate prior idempotent
+        // operations, commit evidence, or already published downloadable files.
+        if (requested.size > this.resources.maxFileBytes) throw new DatabaseError('FILE_TOO_LARGE');
         const conflict = this.db.prepare(`SELECT 1 FROM directories WHERE parent_id=? AND name_key=?
           UNION ALL SELECT 1 FROM files WHERE dir_id=? AND name_key=? AND status='AVAILABLE'
           UNION ALL SELECT 1 FROM name_reservations WHERE dir_id=? AND name_key=? LIMIT 1`)
@@ -175,7 +181,7 @@ export class TaskStore {
         if (conflict) throw new DatabaseError('NAME_CONFLICT');
         const used = this.usage({ userId: actor.userId });
         if (BigInt(used.usedBytes) + BigInt(used.reservedBytes) + BigInt(requested.size) > BigInt(actor.quotaBytes)) throw new DatabaseError('QUOTA_EXCEEDED');
-        if (BigInt(used.serviceCommittedBytes) + BigInt(used.serviceReservedBytes) + BigInt(used.serviceCleanupBytes) + BigInt(requested.size) > BigInt(LIMITS.dataBudgetBytes)) throw new DatabaseError('STORAGE_BUDGET_EXCEEDED');
+        if (BigInt(used.serviceCommittedBytes) + BigInt(used.serviceReservedBytes) + BigInt(used.serviceCleanupBytes) + BigInt(requested.size) > BigInt(this.resources.dataBudgetBytes)) throw new DatabaseError('STORAGE_BUDGET_EXCEEDED');
       }
       this.admission(actor);
       const id = randomUUID(), now = Date.now();

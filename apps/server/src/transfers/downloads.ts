@@ -26,7 +26,6 @@ export interface DownloadCoordinatorOptions {
   database: DatabaseClient; files: ServerFiles; hashes: HashPool; credit: CreditLedger;
   log?(event: string, code: string): void;
 }
-const chunkBytes = 64 * 1024;
 function downloadTask(task: TaskSnapshot): DownloadTaskSnapshot {
   if (task.direction !== 'download') throw new DatabaseError('BAD_STATE');
   return task;
@@ -46,11 +45,13 @@ export class DownloadCoordinator {
   private readonly hashes: HashPool;
   private readonly credit: CreditLedger;
   private readonly log: (event: string, code: string) => void;
+  private readonly chunkBytes: number;
   private closing = false;
   private checking = false;
   private closePromise: Promise<void> | null = null;
   constructor(options: DownloadCoordinatorOptions) {
     this.db = options.database; this.files = options.files; this.hashes = options.hashes;
+    this.chunkBytes = Math.min(64 * 1024, this.db.resources.maxPayloadBytes);
     this.credit = options.credit; this.log = options.log ?? (() => {});
   }
   owns(transferId: string): boolean { return this.downloads.has(transferId) || this.retired.has(transferId); }
@@ -185,8 +186,8 @@ export class DownloadCoordinator {
     value.pumping = this.track(this.pump(value).finally(() => {
       value.pumping = null;
       if (value.stopping || value.task.state === 'AWAITING_RECEIPT') this.retire(value);
-      else if (value.sent < Number(value.task.size) && value.sent + Math.min(chunkBytes, Number(value.task.size) - value.sent) <= value.limit
-        && value.admitted && this.credit.available(value.task.transferId) >= Math.min(chunkBytes, Number(value.task.size) - value.sent)) this.kick(value);
+      else if (value.sent < Number(value.task.size) && value.sent + Math.min(this.chunkBytes, Number(value.task.size) - value.sent) <= value.limit
+        && value.admitted && this.credit.available(value.task.transferId) >= Math.min(this.chunkBytes, Number(value.task.size) - value.sent)) this.kick(value);
     }));
   }
   private async current(value: Download): Promise<void> {
@@ -200,7 +201,7 @@ export class DownloadCoordinator {
   private async pump(value: Download): Promise<void> {
     try {
       while (!value.stopping && value.sent < Number(value.task.size)) {
-        const count = Math.min(chunkBytes, Number(value.task.size) - value.sent);
+        const count = Math.min(this.chunkBytes, Number(value.task.size) - value.sent);
         if (value.sent + count > value.limit || !value.admitted || !this.credit.reserve(value.task.transferId, count)) return;
         // Recheck on every chunk, bounding post-revocation reads to at most 64 KiB.
         await this.current(value);

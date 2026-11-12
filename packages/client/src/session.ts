@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { connectVerifiedTls, type VerifiedTlsConnectionOptions } from '../../security/src/index.js';
-import { MessageType, ProtocolError, createErrorMetadata, createSuccessMetadata, validateG1Request, validateG1Response, validateG2Response, type AuthPasswordResponseMetadata, type ErrorMetadata, type Frame, type JsonObject, type ListRequestMetadata, type ListResponseMetadata } from '../../protocol/src/index.js';
+import { MAX_PAYLOAD_BYTES, MessageType, ProtocolError, createErrorMetadata, createSuccessMetadata, validateG1Request, validateG1Response, validateG2Response, type AuthPasswordResponseMetadata, type ErrorMetadata, type Frame, type JsonObject, type ListRequestMetadata, type ListResponseMetadata } from '../../protocol/src/index.js';
 import { WireConnection, type FrameOptions, type RequestOptions } from '../../transport/src/connection.js';
 import { Heartbeat } from '../../transport/src/heartbeat.js';
 
@@ -23,6 +23,8 @@ export interface AuthenticatedTransferChannel {
   readonly userId: string;
   /** Verified TLS leaf and endpoint binding. Required for persistent download receipts. */
   readonly serverIdentity?: string;
+  /** HELLO's verified effective DATA ceiling; omitted legacy channels use 64 KiB. */
+  readonly maxPayloadBytes?: number;
   readonly signal: AbortSignal;
   request(type: TransferRequestType, metadata: JsonObject, options?: RequestOptions): Promise<Frame>;
   event(type: TransferEventType, metadata: JsonObject, options: FrameOptions & { payload?: Uint8Array }): Promise<void>;
@@ -32,6 +34,14 @@ export interface AuthenticatedTransferChannel {
 export interface TransferSession {
   acquireTransferChannel(): AuthenticatedTransferChannel;
   attachTransferHandler(handler: (frame: Frame) => void | Promise<void>, onRequest?: (frame: Frame) => void | Promise<void>): () => void;
+}
+
+export function transferPayloadBytes(channel: AuthenticatedTransferChannel): number {
+  const bytes = channel.maxPayloadBytes ?? MAX_PAYLOAD_BYTES;
+  if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > MAX_PAYLOAD_BYTES) {
+    throw new ProtocolError('BAD_FRAME', 'Invalid negotiated DATA ceiling');
+  }
+  return bytes;
 }
 
 export class RemoteError extends Error {
@@ -51,6 +61,7 @@ export class SessionClient {
   private controller: AbortController | null = null;
   private generation = 0;
   private serverIdentity: string | null = null;
+  private maxPayloadBytes: number = MAX_PAYLOAD_BYTES;
   private transferHandler: ((frame: Frame) => void | Promise<void>) | null = null;
   private transferRequestHandler: ((frame: Frame) => void | Promise<void>) | null = null;
   private value: Omit<SessionSnapshot, 'heartbeat'> = { state: 'disconnected', connectionId: null, user: null, roots: [], code: null };
@@ -100,6 +111,7 @@ export class SessionClient {
           if (generation !== this.generation) return;
           this.heartbeat?.stop(); this.heartbeat = null; this.wire = null; this.controller?.abort();
           this.serverIdentity = null;
+          this.maxPayloadBytes = MAX_PAYLOAD_BYTES;
           this.value = { state: 'disconnected', connectionId: null, user: null, roots: [], code };
           this.publish();
         },
@@ -110,6 +122,7 @@ export class SessionClient {
       if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
       if (response.type !== MessageType.HELLO || !response.metadata.capabilities.includes('password')) throw Object.assign(new Error('Unsupported server capabilities'), { code: 'BAD_FRAME' });
       if (generation !== this.generation || this.wire !== wire || wire.stats().closed) throw Object.assign(new Error('Connection ended'), { code: 'CONNECTION_CLOSED' });
+      this.maxPayloadBytes = response.metadata.limits.payloadBytes;
       this.value = { state: 'awaiting-auth', connectionId: response.metadata.connectionId, user: null, roots: [], code: null };
       this.heartbeat = new Heartbeat(wire, 'server');
       this.publish();
@@ -199,7 +212,7 @@ export class SessionClient {
       throw Object.assign(new Error('Login required'), { code: 'AUTH_REQUIRED' });
     }
     check();
-    return Object.freeze({ connectionId, userId, signal: wire.signal,
+    return Object.freeze({ connectionId, userId, signal: wire.signal, maxPayloadBytes: this.maxPayloadBytes,
       ...(this.serverIdentity ? { serverIdentity: this.serverIdentity } : {}),
       request: (type: TransferRequestType, metadata: JsonObject, options: RequestOptions = {}) => {
         try {
@@ -245,6 +258,7 @@ export class SessionClient {
     this.heartbeat?.stop(); this.heartbeat = null;
     this.wire?.close(code); this.wire = null;
     this.serverIdentity = null;
+    this.maxPayloadBytes = MAX_PAYLOAD_BYTES;
     this.value = { state: 'disconnected', connectionId: null, user: null, roots: [], code };
     this.publish();
   }

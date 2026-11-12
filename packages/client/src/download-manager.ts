@@ -6,7 +6,7 @@ import { EMPTY_SHA256, MessageType, ProtocolError, createErrorMetadata, createSu
   type G2Response, type ReceiptProof, type TransferFile, type TransferLease } from '../../protocol/src/index.js';
 import { LocalDownload, type DownloadBinding, type DownloadSelection, type LocalFileHasher } from '../../storage/src/client-files.js';
 import type { HashPool } from '../../storage/src/hash-pool.js';
-import { RemoteError, type AuthenticatedTransferChannel, type TransferSession } from './session.js';
+import { RemoteError, transferPayloadBytes, type AuthenticatedTransferChannel, type TransferSession } from './session.js';
 
 export type DownloadPhase = 'QUEUED' | 'PREPARING' | 'TRANSFERRING' | 'VERIFYING' | 'COMMITTING'
   | 'CANCELLING' | 'LOCAL_COMMITTED' | 'COMPLETED' | 'CANCELLED' | 'FAILED';
@@ -44,7 +44,7 @@ interface Job {
   receipt: ReceiptProof | null; acknowledged: boolean; finishSeen: boolean; publishing: boolean;
   failure: DownloadError | null; cancelRequested: boolean; remotePossible: boolean; preserveRemote: boolean;
   active: boolean; settling: boolean; settled: boolean; nextPollAt: number; lastProgressAt: number;
-  writes: Set<Promise<unknown>>; checkpoint: Promise<void> | null; checkpointTimer: ReturnType<typeof setTimeout> | null;
+  writes: Set<Promise<unknown>>; writeTail: Promise<void>; checkpoint: Promise<void> | null; checkpointTimer: ReturnType<typeof setTimeout> | null;
   statusPending: Promise<DownloadTaskSnapshot> | null; wake: (() => void) | null;
   done: Promise<DownloadResult>; resolve(value: DownloadResult): void; reject(error: DownloadError): void;
   disconnect(): void;
@@ -126,7 +126,7 @@ export class DownloadManager {
       task: null, lease: null, local: null, phase: 'QUEUED', code: null, received: 0, written: 0, durable: 0, limit: 0,
       receipt: null, acknowledged: false, finishSeen: false, publishing: false, failure: null, cancelRequested: false,
       remotePossible: false, preserveRemote: binding !== null, active: false, settling: false, settled: false,
-      nextPollAt: performance.now() + this.options.pollMs, lastProgressAt: performance.now(), writes: new Set(),
+      nextPollAt: performance.now() + this.options.pollMs, lastProgressAt: performance.now(), writes: new Set(), writeTail: Promise.resolve(),
       checkpoint: null, checkpointTimer: null, statusPending: null, wake: null, done, resolve, reject,
       disconnect: () => {
         if (!job.finishSeen && !job.receipt && !job.recovery) job.failure ??= new DownloadError('CONNECTION_CLOSED');
@@ -301,10 +301,17 @@ export class DownloadManager {
       || !job.local || job.finishSeen || job.channel.signal.aborted) invalid('Unexpected download data or lease');
     const offset = Number(message.header.offset), end = offset + message.payload.byteLength;
     if (offset !== job.received || end > job.size || end > job.limit
-      || message.payload.byteLength !== Math.min(64 * 1024, job.size - offset)) invalid('Download exceeded offset, chunk boundary or credit');
+      || message.payload.byteLength !== Math.min(transferPayloadBytes(job.channel), job.size - offset)) invalid('Download exceeded offset, chunk boundary or credit');
     job.received = end;
     if (job.cancelRequested || job.failure) return;
-    const write = job.local.write(offset, message.payload);
+    // A byte window may contain hundreds of negotiated small DATA frames.
+    // Return each queued operation to the bounded wire handler pool, while
+    // submitting only one write at a time to the smaller local-storage queue.
+    const write = job.writeTail.then(() => {
+      if (job.failure) throw job.failure;
+      return job.local!.write(offset, message.payload);
+    });
+    job.writeTail = write.then(() => undefined, () => undefined);
     job.writes.add(write);
     return write.then(written => {
       job.written = written; job.lastProgressAt = performance.now(); this.publish(job); this.wake(job);

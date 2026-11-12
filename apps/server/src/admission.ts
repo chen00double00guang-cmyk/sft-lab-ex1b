@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import { resolveResources, type ResourceLimits, type ResourceOverrides } from '../../../packages/domain/src/resources.js';
 
 export class AdmissionError extends Error {
   constructor(readonly code: 'SERVER_BUSY' | 'RATE_LIMITED') { super(code); }
@@ -53,10 +54,12 @@ export class AdmissionController {
   private unauthenticated = 0;
   private draining = false;
   private readonly now: () => number;
+  private readonly resources: Readonly<ResourceLimits>;
 
-  constructor(options: { now?: () => number } = {}) {
+  constructor(options: { now?: () => number; resources?: ResourceOverrides } = {}) {
     this.now = options.now ?? (() => performance.now());
-    this.globalRate = new TokenBucket(20, 40, this.now);
+    this.resources = resolveResources(options.resources);
+    this.globalRate = new TokenBucket(this.resources.connectionRate, this.resources.connectionBurst, this.now);
   }
 
   acquire(remoteAddress: string): string {
@@ -68,12 +71,16 @@ export class AdmissionController {
     let budget = this.addresses.get(address);
     if (!budget) {
       if (this.addresses.size >= 4096) throw new AdmissionError('SERVER_BUSY');
-      budget = { bucket: new TokenBucket(5, 10, this.now), expiresAt: now + 60_000, connected: 0, unauthenticated: 0 };
+      budget = { bucket: new TokenBucket(this.resources.addressConnectionRate, this.resources.addressConnectionBurst, this.now),
+        expiresAt: now + 60_000, connected: 0, unauthenticated: 0 };
       this.addresses.set(address, budget);
     }
     budget.expiresAt = now + 60_000;
     if (!budget.bucket.take()) throw new AdmissionError('RATE_LIMITED');
-    if (this.connections.size >= 64 || this.unauthenticated >= 16 || budget.connected >= 32 || budget.unauthenticated >= 8) throw new AdmissionError('SERVER_BUSY');
+    if (this.connections.size >= this.resources.maxConnections || this.unauthenticated >= this.resources.maxUnauthenticatedConnections
+      || budget.connected >= this.resources.maxAddressConnections || budget.unauthenticated >= this.resources.maxAddressUnauthenticatedConnections) {
+      throw new AdmissionError('SERVER_BUSY');
+    }
     const token = randomUUID();
     this.connections.set(token, { address, authenticated: false });
     this.unauthenticated++; budget.connected++; budget.unauthenticated++;

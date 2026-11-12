@@ -1,5 +1,6 @@
 import { Worker } from 'node:worker_threads';
 import { DatabaseError, type DbCommand, type DbCommands } from './types.js';
+import { resolveResources, type ResourceLimits, type ResourceOverrides } from '../../../../packages/domain/src/resources.js';
 
 interface Pending {
   resolve: (value: unknown) => void;
@@ -10,6 +11,7 @@ const criticalCommands = new Set<DbCommand>(['users.setEnabled', 'users.setPassw
 
 /** Only this transport crosses the main-thread/database-Worker boundary. */
 export class DatabaseClient {
+  readonly resources: Readonly<ResourceLimits>;
   private readonly worker: Worker;
   private readonly pending = new Map<number, Pending>();
   private readonly ready: Promise<void>;
@@ -23,14 +25,15 @@ export class DatabaseClient {
   private rejectReady!: (error: Error) => void;
   private readonly readyTimer: ReturnType<typeof setTimeout>;
 
-  constructor(databasePath: string, private readonly options: { workerUrl?: URL; timeoutMs?: number; ordinaryLimit?: number; criticalLimit?: number } = {}) {
+  constructor(databasePath: string, private readonly options: { workerUrl?: URL; timeoutMs?: number; ordinaryLimit?: number; criticalLimit?: number; resources?: ResourceOverrides } = {}) {
+    this.resources = resolveResources(options.resources);
     for (const [value, max] of [[options.timeoutMs ?? 10000, 60000], [options.ordinaryLimit ?? 128, 128], [options.criticalLimit ?? 32, 32]] as const) {
       if (!Number.isInteger(value) || value < 1 || value > max) throw new DatabaseError('DB_BAD_CONFIG');
     }
     this.ready = new Promise((resolve, reject) => { this.resolveReady = resolve; this.rejectReady = reject; });
     // A constructor failure must not become an unhandled rejection before the first call.
     void this.ready.catch(() => undefined);
-    this.worker = new Worker(options.workerUrl ?? new URL('./database-worker.js', import.meta.url), { workerData: { path: databasePath } });
+    this.worker = new Worker(options.workerUrl ?? new URL('./database-worker.js', import.meta.url), { workerData: { path: databasePath, resources: this.resources } });
     this.readyTimer = setTimeout(() => this.fail('DB_START_TIMEOUT'), options.timeoutMs ?? 10000);
     this.worker.on('message', value => this.receive(value));
     this.worker.on('error', () => this.fail('DB_WORKER_FAILED'));

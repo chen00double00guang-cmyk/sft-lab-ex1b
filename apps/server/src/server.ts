@@ -3,8 +3,9 @@ import type { Socket } from 'node:net';
 import { AuthService, AuthError } from './auth/service.js';
 import { DatabaseClient } from './db/client.js';
 import { DatabaseError } from './db/types.js';
-import { AdmissionController, TokenBucket } from './admission.js';
+import { AdmissionController, AdmissionError, TokenBucket } from './admission.js';
 import { TransferCoordinator } from './transfers/coordinator.js';
+import { validateServerListener, type ServerConfig } from '../../../packages/config/src/config.js';
 import { createServerTlsOptions, PasswordService, type ServerIdentity } from '../../../packages/security/src/index.js';
 import { WireConnection } from '../../../packages/transport/src/connection.js';
 import { Heartbeat } from '../../../packages/transport/src/heartbeat.js';
@@ -12,14 +13,15 @@ import { MessageType, ProtocolError, G1_DEFAULT_LIMITS, G1_HEARTBEAT, createSucc
 
 interface Peer {
   id: string; raw: Socket; wire: WireConnection | null; hello: boolean;
-  controller: AbortController; heartbeat: Heartbeat | null; requests: TokenBucket;
+  controller: AbortController; heartbeat: Heartbeat | null; requests: TokenBucket; flowEvents: TokenBucket;
   closed: Promise<void>;
   handshakeTimer: ReturnType<typeof setTimeout>;
 }
 export interface ServerOptions {
   identity: ServerIdentity;
   database: DatabaseClient;
-  host?: '127.0.0.1' | '::1';
+  host?: ServerConfig['host'];
+  listenScope?: 'container';
   port?: number;
   dataDir?: string;
   hashWorkerUrl?: URL;
@@ -42,7 +44,7 @@ const publicErrors: Record<string, string> = {
 export class SftServer {
   readonly auth: AuthService;
   private readonly passwords = new PasswordService();
-  private readonly admission = new AdmissionController();
+  private readonly admission: AdmissionController;
   private readonly peers = new Map<string, Peer>();
   private readonly socketKeys = new Map<string, string>();
   private readonly server: tls.Server;
@@ -53,6 +55,8 @@ export class SftServer {
   private transfers: TransferCoordinator | null = null;
 
   constructor(private readonly options: ServerOptions) {
+    validateServerListener(options.host ?? '127.0.0.1', options.listenScope);
+    this.admission = new AdmissionController({ resources: options.database.resources });
     this.auth = new AuthService({ database: options.database, passwords: this.passwords,
       onInvalidated: (id, code) => this.peers.get(id)?.wire?.close(code) });
     this.server = tls.createServer(createServerTlsOptions(options.identity));
@@ -92,7 +96,7 @@ export class SftServer {
   private accept(raw: Socket): void {
     let id: string;
     try { id = this.admission.acquire(raw.remoteAddress ?? ''); }
-    catch { raw.destroy(); this.log('ADMISSION_REJECTED', 'SERVER_BUSY'); return; }
+    catch (error) { raw.destroy(); this.log('ADMISSION_REJECTED', error instanceof AdmissionError ? error.code : 'SERVER_BUSY'); return; }
     raw.setKeepAlive(true, 30_000);
     raw.setNoDelay(true);
     const key = `${raw.remoteAddress}:${raw.remotePort}`;
@@ -101,7 +105,10 @@ export class SftServer {
     // Absolute admission deadline: trickling bytes cannot extend the TLS budget.
     const handshakeTimer = setTimeout(() => raw.destroy(), 10_000);
     handshakeTimer.unref();
-    const peer: Peer = { id, raw, wire: null, hello: false, controller: new AbortController(), heartbeat: null, requests: new TokenBucket(20, 40), closed, handshakeTimer };
+    const resources = this.options.database.resources;
+    const peer: Peer = { id, raw, wire: null, hello: false, controller: new AbortController(), heartbeat: null,
+      requests: new TokenBucket(resources.controlRequestRate, resources.controlRequestBurst),
+      flowEvents: new TokenBucket(resources.flowEventRate, resources.flowEventBurst), closed, handshakeTimer };
     this.peers.set(id, peer); this.socketKeys.set(key, id);
     raw.on('error', () => {});
     raw.once('close', () => {
@@ -122,8 +129,14 @@ export class SftServer {
     try { this.auth.register({ connectionId: peer.id, remoteAddress: socket.remoteAddress!, deadlineMs: performance.now() + 30_000, signal: peer.controller.signal }); }
     catch { socket.destroy(); return; }
     peer.wire = new WireConnection(socket, 'server', {
+      maxInboundMetadataBytes: this.options.database.resources.maxInboundMetadataBytes,
+      maxInboundPayloadBytes: this.options.database.resources.maxPayloadBytes,
       onRequest: frame => this.request(peer, frame),
       onEvent: frame => {
+        // Flow-control events have a separate budget: DATA throughput does not
+        // consume it, and rejected events never reach database/transfer work.
+        if ((frame.header.type === MessageType.CHECKPOINT || frame.header.type === MessageType.WINDOW)
+          && !peer.flowEvents.take()) { peer.wire?.close('RATE_LIMITED'); return; }
         if (!peer.hello || !this.transfers || !peer.wire) throw new ProtocolError('BAD_FRAME', 'Unexpected client event');
         return this.transfers.event({ connectionId: peer.id, wire: peer.wire, principal: () => this.auth.principal(peer.id) }, frame);
       },
@@ -150,7 +163,9 @@ export class SftServer {
         if (peer.hello) throw new AuthError('INVALID_INPUT');
         peer.hello = true;
         await wire.respond(frame, { ...successMetadata('连接已建立。'), version: 1, connectionId: peer.id,
-          capabilities: ['password', 'directory_listing', ...(this.transfers ? ['file_transfer'] : [])], limits: { ...G1_DEFAULT_LIMITS }, heartbeat: { ...G1_HEARTBEAT } });
+          capabilities: ['password', 'directory_listing', ...(this.transfers ? ['file_transfer'] : [])],
+          limits: { ...G1_DEFAULT_LIMITS, metadataBytes: this.options.database.resources.maxInboundMetadataBytes,
+            payloadBytes: this.options.database.resources.maxPayloadBytes }, heartbeat: { ...G1_HEARTBEAT } });
         if (!wire.stats().closed) peer.heartbeat = new Heartbeat(wire, 'client');
       } else {
         if (!peer.hello) { await wire.respond(frame, this.error('BAD_STATE'), { type: MessageType.ERROR }); return; }
@@ -164,7 +179,8 @@ export class SftServer {
             const { roots } = await this.options.database.call('catalog.roots', { userId: principal.userId, expectedAuthVersion: principal.authVersion });
             if (!this.auth.principal(peer.id) || wire.stats().closed) throw new AuthError('CONNECTION_CLOSED');
             this.admission.promote(peer.id);
-            await wire.respond(frame, { ...successMetadata('登录成功。'), user: { userId: principal.userId, username: principal.username }, roots, session: { authMethod: 'password', maxConnections: 2 } });
+            await wire.respond(frame, { ...successMetadata('登录成功。'), user: { userId: principal.userId, username: principal.username }, roots,
+              session: { authMethod: 'password', maxConnections: this.options.database.resources.maxUserConnections } });
             this.log('AUTHENTICATED', 'OK', peer.id);
           } finally { password.fill(0); }
         } else if (message.type === MessageType.LOGOUT) {

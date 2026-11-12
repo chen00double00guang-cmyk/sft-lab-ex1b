@@ -89,6 +89,36 @@ function decodeWrites(socket: MemorySocket): Frame[] {
   return result;
 }
 
+test('tightened inbound lengths reject an L+1 header before allocating or dispatching its absent body', async () => {
+  for (const field of ['metadata', 'payload'] as const) {
+    const [a, b] = pair(); let handled = 0;
+    const receiver = wire(b, 'server', { maxInboundMetadataBytes: 1024, maxInboundPayloadBytes: 4096,
+      onRequest: () => { handled++; }, onEvent: () => { handled++; } });
+    const header = Buffer.from(encodeFrame({
+      type: field === 'metadata' ? MessageType.HELLO : MessageType.DATA,
+      flags: field === 'metadata' ? FrameFlag.REQUEST : FrameFlag.EVENT,
+      requestId: field === 'metadata' ? 1n : 0n, metadata: {},
+      ...(field === 'payload' ? { transferId: new Uint8Array(16).fill(1), payload: new Uint8Array(1) } : {}),
+    }).parts[0]!);
+    header.writeUInt32BE(field === 'metadata' ? 1025 : 4097, field === 'metadata' ? 8 : 12);
+    a.write(header);
+    await until(() => receiver.stats().closed);
+    assert.equal(receiver.stats().code, 'LIMIT_EXCEEDED'); assert.equal(handled, 0);
+    assert(receiver.stats().peakRecvOwnBytes <= 96, 'No declared body is allocated from an over-limit fixed header');
+  }
+});
+
+test('tightened inbound ceilings accept L and do not shrink outbound response metadata', async () => {
+  const [a, b] = pair(); let data = 0;
+  const receiver = wire(b, 'server', { maxInboundMetadataBytes: 1024, maxInboundPayloadBytes: 4096,
+    onRequest: (frame, connection) => connection.respond(frame, { pad: 'r'.repeat(2048) }), onEvent: frame => { data += frame.payload.length; } });
+  const sender = wire(a, 'client');
+  const reply = await sender.request(MessageType.HELLO, { pad: 'm'.repeat(1014) });
+  assert.equal(reply.header.metadataLength, 2058);
+  await sender.event(MessageType.DATA, {}, { transferId: new Uint8Array(16).fill(1), payload: new Uint8Array(4096) });
+  await until(() => data === 4096); assert.equal(receiver.stats().closed, false);
+});
+
 test('transport matches bidirectional out-of-order responses through fragmented/coalesced input', { timeout: 3000 }, async () => {
   const [a, b] = pair();
   a.fragmentBytes = 1;

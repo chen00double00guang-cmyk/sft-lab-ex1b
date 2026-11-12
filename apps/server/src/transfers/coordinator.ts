@@ -2,7 +2,6 @@ import { statfs } from 'node:fs/promises';
 import { DatabaseClient } from '../db/client.js';
 import { DatabaseError, type TaskLeaseActor, type TaskRecoveryRecord, type UploadCommitIntent } from '../db/types.js';
 import { CreditLedger } from '../../../../packages/domain/src/credits.js';
-import { LIMITS } from '../../../../packages/domain/src/limits.js';
 import { MessageType, ProtocolError, createSuccessMetadata, validateG2Event, validateG2Request,
   type Frame, type TaskSnapshot, type UploadBeginRequestMetadata } from '../../../../packages/protocol/src/index.js';
 import { ServerFiles, StorageError } from '../../../../packages/storage/src/server-files.js';
@@ -26,7 +25,7 @@ interface RetiredUpload { connectionId: string; userId: string; leaseEpoch: stri
 /** One owner for leases, disk lifetime, publication and bounded upload credit. */
 export class TransferCoordinator {
   private readonly uploads = new Map<string, Upload>();
-  private readonly credit = new CreditLedger();
+  private readonly credit: CreditLedger;
   private readonly downloads: DownloadCoordinator;
   private readonly retired = new Map<string, RetiredUpload>();
   private readonly pending = new Set<Promise<void>>();
@@ -38,6 +37,8 @@ export class TransferCoordinator {
   private constructor(private readonly db: DatabaseClient, private readonly files: ServerFiles,
     private readonly dataDir: string, private readonly hashes: HashPool,
     private readonly log: (event: string, code: string) => void) {
+    this.credit = new CreditLedger({ activeTasks: db.resources.maxActiveTasks,
+      userTasks: Math.min(db.resources.maxActiveTasks, db.resources.maxUserActiveTasks) });
     this.downloads = new DownloadCoordinator({ database: db, files, hashes, credit: this.credit, log });
   }
 
@@ -176,7 +177,7 @@ export class TransferCoordinator {
       this.actor(peer);
       const usage = await this.db.call('tasks.usage', { userId: actor.userId });
       const disk = await statfs(this.dataDir, { bigint: true });
-      if (disk.bavail * disk.bsize < BigInt(LIMITS.diskReserveBytes) + BigInt(usage.serviceRemainingBytes)) throw new DatabaseError('DISK_FULL');
+      if (disk.bavail * disk.bsize < BigInt(this.db.resources.diskReserveBytes) + BigInt(usage.serviceRemainingBytes)) throw new DatabaseError('DISK_FULL');
       this.credit.admit(task.transferId, peer.connectionId, actor.userId);
       file = await this.files.createStaging(task.transferId);
       this.actor(peer);

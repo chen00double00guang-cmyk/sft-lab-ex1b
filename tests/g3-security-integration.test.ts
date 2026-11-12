@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { after, before, test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
+import Database from 'better-sqlite3';
 import { DatabaseClient } from '../apps/server/src/db/client.js';
 import type { CatalogDirectory, PublicUser } from '../apps/server/src/db/types.js';
 import { SftServer, type ServerOptions } from '../apps/server/src/server.js';
@@ -47,6 +48,7 @@ async function setup(t: TestContext) {
   const server = new SftServer({ identity: tls, database: db, dataDir, hashWorkerUrl, port: 0, log: entry => logs.push(entry) });
   const sessions: SessionClient[] = [], transfers: TransferClient[] = [];
   const progress: Array<((value: DownloadProgress) => void) | null> = Array.from({ length: userCount }, () => null);
+  const dataPauses: Array<ReturnType<typeof gate> | null> = Array.from({ length: userCount }, () => null);
   let barrier: ReturnType<typeof gate> | null = null, peakActive = 0, peakBytes = 0, overBudget = false;
   const release = (): void => { const current = barrier; barrier = null; current?.release(); };
   const sample = (): void => {
@@ -58,7 +60,8 @@ async function setup(t: TestContext) {
   };
   const timer = setInterval(sample, 5); timer.unref();
   t.after(async () => {
-    clearInterval(timer); release(); for (const session of sessions) session.disconnect();
+    clearInterval(timer); release(); for (const pause of dataPauses) pause?.release();
+    for (const session of sessions) session.disconnect();
     await Promise.allSettled(transfers.map(value => value.close())); await server.stop(); await hashes.close(); await db.close();
   });
   const users: Array<{ user: PublicUser; root: CatalogDirectory }> = [];
@@ -79,13 +82,19 @@ async function setup(t: TestContext) {
   for (let index = 0; index < userCount; index++) {
     const session = await connect(index);
     const transport: TransferSession = {
-      attachTransferHandler: (event, request) => session.attachTransferHandler(event, request),
+      attachTransferHandler: (event, request) => session.attachTransferHandler(frame => {
+        const pause = dataPauses[index];
+        if (pause && frame.header.type === MessageType.DATA && frame.header.offset > 0n) return pause.promise.then(() => event(frame));
+        return event(frame);
+      }, request),
       acquireTransferChannel: () => {
         const channel = session.acquireTransferChannel();
         return { ...channel, event: async (type, metadata, options) => {
           // Hold the first client DATA/WINDOW so all ten real server tasks can be observed together.
           // After release, every frame uses the real authenticated TLS transport unchanged.
           if (barrier && (type === MessageType.DATA || type === MessageType.WINDOW)) await barrier.promise;
+          const pause = dataPauses[index];
+          if (pause && type === MessageType.DATA && (options.offset ?? 0n) > 0n) await pause.promise;
           return channel.event(type, metadata, options);
         } };
       },
@@ -124,18 +133,24 @@ async function setup(t: TestContext) {
     sample(); assert.equal(server.stats().transfers?.users, userCount); assert.equal(server.stats().transfers?.connections, userCount);
     return { sources, targets, uploads, downloads, uploaded, downloaded };
   }
-  async function verifyWave(wave: Awaited<ReturnType<typeof startWave>>, rejectedDownload = -1): Promise<void> {
+  async function verifyWave(wave: Awaited<ReturnType<typeof startWave>>,
+    { rejectedDownload = -1, disabledUser = -1 }: { rejectedDownload?: number; disabledUser?: number } = {}): Promise<void> {
     const [uploaded, downloaded] = await Promise.all([wave.uploaded, wave.downloaded]);
     const allIds = new Set<string>();
     for (let index = 0; index < userCount; index++) {
       const client = clients[index]!, upload = uploaded[index]!, download = downloaded[index]!;
+      allIds.add(wave.uploads[index]!.snapshot().transferId!); allIds.add(wave.downloads[index]!.snapshot().transferId!);
+      if (index === disabledUser) {
+        assert.equal(upload.status, 'rejected'); assert.equal(download.status, 'rejected');
+        await assert.rejects(fs.access(wave.targets[index]!.destinationPath));
+        assert.equal(client.session.snapshot().state, 'disconnected'); continue;
+      }
       if (upload.status !== 'fulfilled') throw upload.reason;
       assert(upload.value.file); assert.equal(upload.value.state, 'COMPLETED');
       const object = join(dataDir, 'objects', upload.value.file.objectId.slice(0, 2), upload.value.file.objectId);
       const sourceHash = await diskDigest(wave.sources[index]!.path);
       assert.equal(await diskDigest(object), sourceHash); assert.equal(upload.value.file.sha256, sourceHash);
       assert.equal(Number((await fs.stat(object)).size), wave.sources[index]!.size);
-      allIds.add(upload.value.transferId); allIds.add(wave.downloads[index]!.snapshot().transferId!);
       if (index === rejectedDownload) {
         assert.equal(download.status, 'rejected'); await assert.rejects(fs.access(wave.targets[index]!.destinationPath));
       } else {
@@ -156,10 +171,15 @@ async function setup(t: TestContext) {
     assert.equal(allIds.size, 10);
     await until(() => server.stats().transfers?.activeTasks === 0 && server.stats().transfers?.downloads === 0 && server.stats().transfers?.uploads === 0);
     assert.equal(server.stats().transfers?.reservedBytes, 0); assert(peakActive >= 10); assert(peakBytes > 0); assert.equal(overBudget, false);
-    assert.equal(server.stats().admission.connected, userCount); assert.equal(server.stats().admission.unauthenticated, 0);
+    assert.equal(server.stats().admission.connected, userCount - (disabledUser < 0 ? 0 : 1));
+    assert.equal(server.stats().admission.unauthenticated, 0);
     assert(!JSON.stringify(logs).includes(password));
   }
-  return { db, server, logs, clients, seeds, directory, dataDir, connect, startWave, verifyWave, release, progress };
+  function pauseAfterFirstData(index: number): () => void {
+    assert.equal(dataPauses[index], null); const pause = gate(); dataPauses[index] = pause;
+    return () => { dataPauses[index] = null; pause.release(); };
+  }
+  return { db, server, logs, clients, seeds, directory, dataDir, connect, startWave, verifyWave, release, progress, pauseAfterFirstData };
 }
 
 function rejected(frame: Frame, expected = 'RESOURCE_NOT_FOUND') {
@@ -226,7 +246,7 @@ test('revoking one file READ during streaming stops that download while all uplo
     ] });
     void revoked.catch(() => {});
   };
-  const wave = await f.startWave(); f.release(); await f.verifyWave(wave, 0); assert(revoked); await revoked;
+  const wave = await f.startWave(); f.release(); await f.verifyWave(wave, { rejectedDownload: 0 }); assert(revoked); await revoked;
   assert(firstReceived >= 65536 && firstReceived < Number(f.seeds[0]!.size));
   const failed = await f.db.call('tasks.get', { userId: owner.user.userId, expectedAuthVersion: 1, transferId: wave.downloads[0]!.snapshot().transferId! });
   assert.equal(failed.state, 'FAILED'); assert.equal(failed.error?.code, 'ACCESS_DENIED');
@@ -237,3 +257,80 @@ test('revoking one file READ during streaming stops that download while all uplo
     { transferId: idBytes(failed.transferId) }), 'BAD_STATE');
   assert.equal(owner.session.snapshot().state, 'authenticated');
 });
+
+test('disabling a streaming account closes both sessions and fails both directions while four other owners complete; re-enable never revives old tasks',
+  { timeout: 45_000 }, async t => {
+    const f = await setup(t), owner = f.clients[0]!, second = await f.connect(0);
+    const sessionIds = [owner.session.snapshot().connectionId!, second.snapshot().connectionId!];
+    const healthyIds = f.clients.slice(1).map(client => client.session.snapshot().connectionId!);
+    assert.equal(f.server.stats().authentication.authenticated, userCount + 1);
+    const resume = f.pauseAfterFirstData(0), wave = await f.startWave();
+    const uploadId = wave.uploads[0]!.snapshot().transferId!, downloadId = wave.downloads[0]!.snapshot().transferId!;
+    const inspect = new Database(join(f.dataDir, 'metadata/metadata.db'), { readonly: true }); t.after(() => inspect.close());
+    type StoredTask = { id: string; direction: string; state: string; task_revision: string; connection_id: string | null;
+      durable_offset: number; cleanup_pending: number; error_json: string | null };
+    const stored = () => inspect.prepare(`SELECT id,direction,state,task_revision,connection_id,durable_offset,cleanup_pending,error_json
+      FROM transfers WHERE user_id=? AND id IN (?,?) ORDER BY direction`).all(owner.user.userId, uploadId, downloadId) as StoredTask[];
+    f.release();
+    // One real DATA frame passes each direction before the test holds later
+    // frames. The upload's persisted checkpoint proves server disk progress.
+    await until(() => wave.downloads[0]!.snapshot().receivedBytes === 65536
+      && stored().some(row => row.direction === 'upload' && row.durable_offset === 65536));
+    const before = stored(); assert.equal(before.length, 2);
+    assert(before.every(row => row.state === 'TRANSFERRING' && row.connection_id === sessionIds[0]));
+    assert.equal(wave.downloads[0]!.snapshot().localCommitted, false);
+    assert(f.clients.slice(1).every(client => client.session.snapshot().state === 'authenticated'));
+    const started = performance.now(), disabled = await f.server.auth.setEnabled(owner.user.userId, false);
+    assert.equal(disabled.enabled, false); assert.equal(disabled.authVersion, owner.user.authVersion + 1);
+    await until(() => owner.session.snapshot().state === 'disconnected' && second.snapshot().state === 'disconnected');
+    const sessionsClosedMs = performance.now() - started;
+    await until(() => stored().every(row => row.state === 'FAILED' && row.connection_id === null));
+    const failedBeforeEnable = stored();
+    assert(failedBeforeEnable.every(row => row.error_json !== null));
+    assert(sessionIds.every(connectionId => f.logs.some(log => log.event === 'CONNECTION_CLOSED'
+      && log.connectionId === connectionId && log.code === 'AUTH_FAILED')));
+    assert(!f.logs.some(log => log.event === 'CONNECTION_CLOSED' && healthyIds.includes(log.connectionId ?? '')));
+    await assert.rejects(f.db.call('tasks.get', { userId: owner.user.userId, expectedAuthVersion: owner.user.authVersion,
+      transferId: uploadId }), { code: 'AUTH_REQUIRED' });
+    resume(); await f.verifyWave(wave, { disabledUser: 0 });
+    assert.equal(f.server.stats().authentication.authenticated, userCount - 1);
+    await until(() => stored().every(row => row.cleanup_pending === 0));
+    await assert.rejects(fs.access(join(f.dataDir, 'staging', `${uploadId}.part`)));
+    const usage = await f.db.call('tasks.usage', { userId: owner.user.userId });
+    assert.equal(usage.reservedBytes, '0'); assert.equal(usage.serviceReservedBytes, '0'); assert.equal(usage.serviceCleanupBytes, '0');
+    const enabled = await f.server.auth.setEnabled(owner.user.userId, true);
+    assert.equal(enabled.enabled, true); assert.equal(enabled.authVersion, disabled.authVersion + 1);
+    const fresh = await f.connect(0), channel = fresh.acquireTransferChannel();
+    assert(!sessionIds.includes(channel.connectionId));
+    assert.deepEqual(stored().map(({ id, state, task_revision }) => ({ id, state, task_revision })),
+      failedBeforeEnable.map(({ id, state, task_revision }) => ({ id, state, task_revision })));
+    const original = wave.uploads[0]!.snapshot().task; assert(original);
+    const uploadReplay = validateG2Response(await channel.request(MessageType.UPLOAD_BEGIN,
+      { clientOperationId: wave.uploads[0]!.clientOperationId, dirId: owner.root.dirId, name: original.name,
+        size: original.size, sha256: original.sha256 }), 'server');
+    const downloadReplay = validateG2Response(await channel.request(MessageType.DOWNLOAD_BEGIN,
+      { clientOperationId: wave.downloads[0]!.snapshot().clientOperationId, fileId: f.seeds[0]!.fileId }), 'server');
+    for (const [reply, id] of [[uploadReplay, uploadId], [downloadReplay, downloadId]] as const) {
+      if (reply.type !== MessageType.UPLOAD_BEGIN && reply.type !== MessageType.DOWNLOAD_BEGIN) assert.fail('Expected original failed task');
+      assert.equal(reply.metadata.task.transferId, id); assert.equal(reply.metadata.task.state, 'FAILED'); assert.equal(reply.metadata.lease, null);
+    }
+    const file = f.seeds[0]!;
+    rejected(await channel.request(MessageType.RECEIPT,
+      { receiptId: randomUUID(), objectId: file.objectId, version: file.version, size: file.size, sha256: file.sha256 },
+      { transferId: idBytes(downloadId) }), 'BAD_STATE');
+    const page = await fresh.listDirectory({ dirId: owner.root.dirId });
+    assert.deepEqual(page.entries.map(entry => entry.kind === 'file' ? entry.file.name : ''), ['seed.bin']);
+    assert.equal(f.server.stats().transfers?.activeTasks, 0); assert.equal(f.server.stats().transfers?.reservedBytes, 0);
+    assert.equal(owner.session.snapshot().state, 'disconnected'); assert.equal(second.snapshot().state, 'disconnected');
+    await fresh.logout();
+    await until(() => f.server.stats().admission.connected === userCount - 1);
+    t.diagnostic(JSON.stringify({ scenario: 'account-disable-during-mixed-transfer', accounts: userCount, concurrentTasks: 10,
+      targetSessionsClosed: 2, uploadDurableBytesBeforeDisable: 65536, downloadReceivedBytesBeforeDisable: 65536,
+      sessionsClosedMs: Math.round(sessionsClosedMs * 100) / 100,
+      durableTerminalStatesBeforeReenable: failedBeforeEnable.map(row => ({ direction: row.direction, state: row.state,
+        code: (JSON.parse(row.error_json!) as { code: string }).code })),
+      unaffectedCompletedUploads: 4, unaffectedCompletedDownloads: 4, unchangedFailedTaskRevisions: true,
+      idempotentReplayReturnsFailedWithoutLease: true, oldReceiptRejected: true,
+      serverActiveTasks: 0, serverReservedBytes: 0, serviceCleanupBytes: usage.serviceCleanupBytes,
+      remainingAuthenticatedConnections: f.server.stats().authentication.authenticated }));
+  });

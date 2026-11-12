@@ -3,14 +3,17 @@ import { open } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { parseStrictJson } from '../../protocol/src/strict-json.js';
 import type { JsonObject } from '../../protocol/src/types.js';
+import { resolveResources, type ResourceLimits } from '../../domain/src/resources.js';
 
 export interface ServerConfig {
   readonly schemaVersion: 1;
-  readonly host: '127.0.0.1' | '::1';
+  readonly host: '127.0.0.1' | '::1' | '0.0.0.0';
+  readonly listenScope?: 'container';
   readonly port: number;
   readonly dataDir: string;
   readonly certFile: string;
   readonly keyFile: string;
+  readonly resources?: Readonly<ResourceLimits>;
 }
 
 export interface ClientProfile {
@@ -53,16 +56,23 @@ async function readConfig(filename: string): Promise<JsonObject> {
     const after = await file.stat();
     if (offset !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs
       || after.ctimeMs !== before.ctimeMs || (after.mode & 0o022) !== 0) throw new ConfigError('CONFIG_FILE_UNSAFE');
-    try { return parseStrictJson(bytes.subarray(0, offset), { maxBytes: maximumBytes, maxDepth: 2, maxNodes: 32 }); }
+    try { return parseStrictJson(bytes.subarray(0, offset), { maxBytes: maximumBytes, maxDepth: 3, maxNodes: 128 }); }
     catch { throw new ConfigError('CONFIG_INVALID'); }
   } finally { await file.close(); }
 }
 
-function fields(input: JsonObject, required: readonly string[]): void {
-  if (input.schemaVersion !== 1 || Object.keys(input).length !== required.length
-    || required.some(key => !Object.hasOwn(input, key)) || Object.keys(input).some(key => !required.includes(key))) {
+function fields(input: JsonObject, required: readonly string[], optional: readonly string[] = []): void {
+  if (input.schemaVersion !== 1
+    || required.some(key => !Object.hasOwn(input, key)) || Object.keys(input).some(key => !required.includes(key) && !optional.includes(key))) {
     throw new ConfigError('CONFIG_INVALID');
   }
+}
+
+/** Explicit operator intent only; actual isolation is enforced by deployment. */
+export function validateServerListener(host: unknown, listenScope: unknown): void {
+  if (host === '0.0.0.0' && listenScope === 'container') return;
+  if ((host === '127.0.0.1' || host === '::1') && listenScope === undefined) return;
+  throw new ConfigError('CONFIG_INVALID');
 }
 
 function port(value: unknown): number {
@@ -80,9 +90,15 @@ function absolutePath(configFile: string, value: unknown): string {
 /** Trusted process input only: do not expose filesystem paths to a renderer. */
 export async function loadServerConfig(filename: string): Promise<ServerConfig> {
   const input = await readConfig(filename);
-  fields(input, ['schemaVersion', 'host', 'port', 'dataDir', 'certFile', 'keyFile']);
-  if (input.host !== '127.0.0.1' && input.host !== '::1') throw new ConfigError('CONFIG_INVALID');
-  return Object.freeze({ schemaVersion: 1, host: input.host, port: port(input.port),
+  fields(input, ['schemaVersion', 'host', 'port', 'dataDir', 'certFile', 'keyFile'], ['listenScope', 'resources']);
+  validateServerListener(input.host, input.listenScope);
+  let resources: Readonly<ResourceLimits> | undefined;
+  if (Object.hasOwn(input, 'resources')) {
+    try { resources = resolveResources(input.resources); } catch { throw new ConfigError('CONFIG_INVALID'); }
+  }
+  return Object.freeze({ schemaVersion: 1, host: input.host as ServerConfig['host'], port: port(input.port),
+    ...(input.listenScope === 'container' ? { listenScope: 'container' as const } : {}),
+    ...(resources ? { resources } : {}),
     dataDir: absolutePath(filename, input.dataDir), certFile: absolutePath(filename, input.certFile), keyFile: absolutePath(filename, input.keyFile) });
 }
 

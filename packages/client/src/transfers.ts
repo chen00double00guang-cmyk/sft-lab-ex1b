@@ -4,7 +4,7 @@ import { EMPTY_SHA256, MessageType, ProtocolError, normalizeName, validateG2Even
   type Frame, type G2Response, type TransferLease, type TransferFile, type DownloadTaskSnapshot, type UploadTaskSnapshot } from '../../protocol/src/index.js';
 import type { HashPool } from '../../storage/src/hash-pool.js';
 import type { SourceFile, DownloadBinding, DownloadSelection } from '../../storage/src/client-files.js';
-import { RemoteError, type AuthenticatedTransferChannel, type TransferSession } from './session.js';
+import { RemoteError, transferPayloadBytes, type AuthenticatedTransferChannel, type TransferSession } from './session.js';
 import { DownloadManager, type DownloadHandle, type DownloadOptions, type DownloadProgress } from './download-manager.js';
 export type { DownloadHandle, DownloadOptions, DownloadProgress, DownloadResult, DownloadPhase } from './download-manager.js';
 
@@ -52,7 +52,6 @@ interface Job {
   done: Promise<UploadTaskSnapshot>; resolve(task: UploadTaskSnapshot): void; reject(error: ClientTransferError): void;
   onDisconnect(): void;
 }
-const blockBytes = 64 * 1024;
 const activeLimit = 4, queueLimit = 20, tombstoneLimit = 64;
 const terminal = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED']);
 function identifier(value: unknown): value is string {
@@ -266,12 +265,16 @@ export class TransferClient {
 
   private async send(job: Job): Promise<void> {
     this.check(job); job.phase = 'TRANSFERRING'; this.publish(job);
+    const blockBytes = transferPayloadBytes(job.channel);
+    // At the server's smallest supported 4 KiB payload, one 1 MiB window
+    // needs 256 digests. Even a lower foreign offer cannot grow this cache.
+    const prefixLimit = Math.min(256, Math.ceil(LIMITS.taskWindowBytes / blockBytes));
     while (job.sent < job.size) {
       this.check(job);
       const length = Math.min(blockBytes, job.size - job.sent);
-      // Fixed frame boundaries bound the unconfirmed prefix cache to 16
-      // digests in a 1 MiB window, even if a peer grants tiny credit increments.
-      if (job.sendLimit - job.sent < length) {
+      // Fixed negotiated boundaries and a separate count bound retain only
+      // checkpoint proofs for the current window, never whole-file data.
+      if (job.sendLimit - job.sent < length || job.prefixes.size >= prefixLimit) {
         await this.pollOrWait(job, job.lastProgressAt + this.progressTimeoutMs); continue;
       }
       const offset = job.sent;
@@ -281,7 +284,7 @@ export class TransferClient {
         job.rolling.update(bytes);
         const end = offset + length;
         job.prefixes.set(end, job.rolling.copy().digest('hex'));
-        if (job.prefixes.size > 16) invalid('Upload prefix budget exceeded');
+        if (job.prefixes.size > prefixLimit) invalid('Upload prefix budget exceeded');
         // A peer may acknowledge bytes before Node's write callback/drain
         // resolves. Admit the boundary before handing it to the socket.
         job.sent = end;

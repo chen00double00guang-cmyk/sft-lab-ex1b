@@ -1,7 +1,7 @@
 import type { Duplex } from 'node:stream';
 import { setImmediate as defer } from 'node:timers';
 import {
-  encodeFrame, FrameDecoder, FrameFlag, HEADER_BYTES, MAX_FRAME_BYTES,
+  encodeFrame, FrameDecoder, FrameFlag, HEADER_BYTES, MAX_FRAME_BYTES, MAX_METADATA_BYTES, MAX_PAYLOAD_BYTES,
   MessageType, ProtocolError, RequestLedger,
   type EncodedFrame, type EndpointRole, type Frame, type JsonObject,
 } from '../../protocol/src/index.js';
@@ -41,6 +41,9 @@ export interface WireConnectionOptions {
   readonly maxDataBytes?: number;
   readonly maxPendingRequests?: number;
   readonly readChunkBytes?: number;
+  /** Inbound-only header limits; outbound responses retain protocol ceilings. */
+  readonly maxInboundMetadataBytes?: number;
+  readonly maxInboundPayloadBytes?: number;
 }
 
 interface Budgets {
@@ -120,7 +123,7 @@ export class WireConnection {
   readonly signal: AbortSignal;
   private readonly controller = new AbortController();
   private readonly config: Budgets;
-  private decoder: FrameDecoder | null = new FrameDecoder();
+  private decoder: FrameDecoder | null;
   private ledger: RequestLedger | null;
   private readonly pending = new Map<bigint, PendingReply>();
   private readonly controls: WriteJob[] = [];
@@ -151,6 +154,10 @@ export class WireConnection {
 
   constructor(private readonly socket: Duplex, private readonly role: EndpointRole, private readonly options: WireConnectionOptions) {
     this.config = budgets(options);
+    this.decoder = new FrameDecoder({
+      maxBytes: limit(options.maxInboundMetadataBytes, MAX_METADATA_BYTES, MAX_METADATA_BYTES, 2),
+      maxPayloadBytes: limit(options.maxInboundPayloadBytes, MAX_PAYLOAD_BYTES, MAX_PAYLOAD_BYTES),
+    });
     if (socket.readableObjectMode || socket.writableObjectMode || socket.readableEncoding !== null || socket.destroyed) {
       throw new TransportError('INVALID_SOCKET');
     }

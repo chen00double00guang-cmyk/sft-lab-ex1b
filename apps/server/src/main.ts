@@ -9,7 +9,8 @@ import { loadServerIdentity } from '../../../packages/security/src/index.js';
 async function runService(configFile: string): Promise<void> {
   const config = await loadServerConfig(configFile);
   const identity = await loadServerIdentity(config);
-  const database = new DatabaseClient(join(config.dataDir, 'metadata', 'metadata.db'));
+  const database = new DatabaseClient(join(config.dataDir, 'metadata', 'metadata.db'),
+    config.resources ? { resources: config.resources } : {});
   const service = new SftServer({ ...config, identity, database,
     log: entry => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`) });
   let stopPromise: Promise<void> | null = null;

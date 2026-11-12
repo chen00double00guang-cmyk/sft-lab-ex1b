@@ -12,7 +12,7 @@ import { TransferClient, type DownloadHandle, type TransferClientOptions } from 
 import { SessionClient, type AuthenticatedTransferChannel, type TransferSession } from '../packages/client/src/session.js';
 import { EMPTY_SHA256, G1_DEFAULT_LIMITS, G1_HEARTBEAT, MessageType, createErrorMetadata, createSuccessMetadata, validateG2Event, validateG2Request,
   validateG2Response, type DownloadTaskSnapshot, type Frame, type TransferFile } from '../packages/protocol/src/index.js';
-import { type DownloadBinding, type DownloadSelection, SourceFile } from '../packages/storage/src/client-files.js';
+import { type DownloadBinding, type DownloadSelection, LocalDownload, LocalFileError, SourceFile } from '../packages/storage/src/client-files.js';
 import { HashPool } from '../packages/storage/src/hash-pool.js';
 import { WireConnection } from '../packages/transport/src/connection.js';
 import { createClientTrust, createServerTlsOptions } from '../packages/security/src/index.js';
@@ -51,7 +51,7 @@ interface FixtureOptions {
   autoSend?: boolean; autoFinish?: boolean; receiptFails?: boolean; dropReceiptReply?: boolean;
   wrongFinish?: boolean; corruptData?: boolean; beforeCredit?: boolean; preparing?: boolean;
   file?: TransferFile; task?: DownloadTaskSnapshot; userId?: string; serverIdentity?: string; client?: TransferClientOptions;
-  holdBegin?: boolean;
+  holdBegin?: boolean; maxPayloadBytes?: number; requestTimeoutMs?: number;
 }
 class Fixture implements TransferSession {
   readonly connectionId = randomUUID(); readonly userId: string;
@@ -68,15 +68,16 @@ class Fixture implements TransferSession {
     this.file = options.file ?? { fileId: randomUUID(), dirId: randomUUID(), objectId: randomUUID(), version: '1',
       name: 'remote.bin', size: String(content.length), sha256: digest(content), committedAtMs: 1 };
     this.task = options.task ? structuredClone(options.task) : null;
-    this.wire = new WireConnection(this.socket, 'client', { requestTimeoutMs: 300,
+    this.wire = new WireConnection(this.socket, 'client', { requestTimeoutMs: options.requestTimeoutMs ?? 300,
       onRequest: frame => { if (!this.requestHandler) throw new Error('No request owner'); return this.requestHandler(frame); },
       onEvent: frame => { if (!this.handler) throw new Error('No event owner'); return this.handler(frame); } });
-    this.server = new WireConnection(this.peer, 'server', { requestTimeoutMs: 1000,
+    this.server = new WireConnection(this.peer, 'server', { requestTimeoutMs: options.requestTimeoutMs ?? 1000,
       onRequest: (frame, wire) => this.request(frame, wire), onEvent: frame => this.event(frame) });
     this.client = new TransferClient(this, options.client); fixtures.add(this);
   }
   acquireTransferChannel(): AuthenticatedTransferChannel {
     return { connectionId: this.connectionId, userId: this.userId, serverIdentity: this.options.serverIdentity ?? serverIdentity, signal: this.wire.signal,
+      ...(this.options.maxPayloadBytes === undefined ? {} : { maxPayloadBytes: this.options.maxPayloadBytes }),
       request: (type, metadata, options) => this.wire.request(type, metadata, options),
       event: (type, metadata, options) => this.wire.event(type, metadata, options),
       respond: (frame, metadata, error) => this.wire.respond(frame, metadata, error ? { type: MessageType.ERROR } : {}),
@@ -137,7 +138,7 @@ class Fixture implements TransferSession {
     if (this.pumping || !this.task || !this.initialWindow) return; this.pumping = true;
     try {
       while (this.sent < this.content.length && this.task.state !== 'CANCELLED') {
-        const length = Math.min(65536, this.content.length - this.sent); if (this.sent + length > this.limit) return;
+        const length = Math.min(this.options.maxPayloadBytes ?? 65536, this.content.length - this.sent); if (this.sent + length > this.limit) return;
         const offset = this.sent, payload = Buffer.from(this.content.subarray(offset, offset + length));
         if (this.options.corruptData && offset === 0) payload[0] = payload[0]! ^ 0xff;
         this.sent += length; this.sentFrames++;
@@ -146,7 +147,7 @@ class Fixture implements TransferSession {
       if (this.options.autoFinish !== false && !this.finishStarted && this.sent === this.content.length) await this.finish();
     } finally {
       this.pumping = false;
-      if (this.sent < this.content.length && this.sent + Math.min(65536, this.content.length - this.sent) <= this.limit
+      if (this.sent < this.content.length && this.sent + Math.min(this.options.maxPayloadBytes ?? 65536, this.content.length - this.sent) <= this.limit
         && this.task.state !== 'CANCELLED' && !this.server.signal.aborted) void this.pump().catch(() => undefined);
     }
   }
@@ -191,6 +192,48 @@ test('empty and multi-window binary downloads publish exact bytes and confirm a 
     assert.deepEqual(fixture.client.stats(), { active: 0, queued: 0, routes: 0, prefixDigests: 0, closed: false });
   }
 });
+
+test('negotiated 4 KiB burst downloads backpressure slow local writes across multiple windows', { timeout: 10_000 }, async t => {
+  const originalWrite = LocalDownload.prototype.write; let writing = 0, peakWrites = 0;
+  t.mock.method(LocalDownload.prototype, 'write', async function (this: LocalDownload, offset: number, bytes: Uint8Array) {
+    writing++; peakWrites = Math.max(peakWrites, writing);
+    try { await delay(3); return await originalWrite.call(this, offset, bytes); }
+    finally { writing--; }
+  });
+  const bytes = Buffer.alloc(1024 * 1024 + 17); for (let index = 0; index < bytes.length; index++) bytes[index] = index % 251;
+  // Match the production control deadline while deliberately slowing disk work.
+  const fixture = new Fixture(bytes, { maxPayloadBytes: 4096, requestTimeoutMs: 10_000 }), target = await selection();
+  const handle = download(fixture, target), result = await handle.done;
+  assert.equal(result.receiptAcknowledged, true); assert.equal(result.task.state, 'COMPLETED');
+  assert.equal(fixture.sentFrames, 257); assert.equal(peakWrites, 1);
+  assert.deepEqual(await readFile(target.destinationPath), bytes);
+  assert.equal(handle.snapshot().durableOffset, bytes.length); assert.equal(fixture.wire.stats().closed, false);
+  assert.equal(fixture.client.stats().active, 0);
+});
+
+for (const reason of ['cancel', 'write-failure'] as const) {
+  test(`negotiated small-frame queued writes drain on ${reason} without publishing or leaking handlers`, { timeout: 10_000 }, async t => {
+    const originalWrite = LocalDownload.prototype.write; let writes = 0, started = 0, release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; }); t.after(() => release());
+    t.mock.method(LocalDownload.prototype, 'write', async function (this: LocalDownload, offset: number, bytes: Uint8Array) {
+      writes++; started++;
+      try {
+        if (offset === 0) { await gate; if (reason === 'write-failure') throw new LocalFileError('DISK_FULL'); }
+        return await originalWrite.call(this, offset, bytes);
+      } finally { writes--; }
+    });
+    const fixture = new Fixture(Buffer.alloc(1024 * 1024 + 17, 0x5a), { maxPayloadBytes: 4096, requestTimeoutMs: 10_000 });
+    const target = await selection(), handle = download(fixture, target);
+    await until(() => handle.snapshot().receivedBytes >= 17 * 4096);
+    assert.equal(started, 1, 'Only the first disk write is submitted while later frames wait');
+    const cancelled = reason === 'cancel' ? handle.cancel() : null;
+    release(); await assert.rejects(handle.done, { code: reason === 'cancel' ? 'TRANSFER_CANCELLED' : 'DISK_FULL' });
+    if (cancelled) assert.equal((await cancelled).phase, 'CANCELLED');
+    await until(() => fixture.wire.stats().activeHandlers === 0 && fixture.wire.stats().queuedHandlers === 0);
+    assert.equal(writes, 0); assert.equal(fixture.client.stats().active, 0); assert.equal(fixture.client.stats().routes, 0);
+    assert.equal(fixture.wire.stats().closed, false); await assert.rejects(access(target.destinationPath));
+  });
+}
 
 test('slow full-file hashing does not delay the FINISH response or claim local success', async () => {
   const fixture = new Fixture(Buffer.alloc(200, 0x7b)), target = await selection();

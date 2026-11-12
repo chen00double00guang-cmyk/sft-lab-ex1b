@@ -7,6 +7,7 @@ import { CatalogStore } from './catalog.js';
 import { migrateCatalog, migrateTasks, migrateTaskCompletion } from './migrations.js';
 import { TaskStore } from './tasks.js';
 import { identifier, integer, object } from './validation.js';
+import { resolveResources, type ResourceOverrides } from '../../../../packages/domain/src/resources.js';
 
 type UserRow = {
   id: string; username: string; enabled: number; auth_version: number; acl_version: number;
@@ -39,7 +40,8 @@ export class MetadataStore {
   private tasks!: TaskStore;
   private closed = false;
 
-  static async open(databasePath: string): Promise<MetadataStore> {
+  static async open(databasePath: string, inputResources: ResourceOverrides = {}): Promise<MetadataStore> {
+    const resources = resolveResources(inputResources);
     const store = new MetadataStore(databasePath);
     try {
       await migrateCatalog(store.db, databasePath, store.originalVersion === 1);
@@ -47,7 +49,7 @@ export class MetadataStore {
       await migrateTaskCompletion(store.db, databasePath, store.originalVersion === 3);
       store.catalog = new CatalogStore(store.db, (event, userId, code) => store.audit(event, userId, code),
         userId => store.tasks.invalidateUser(userId, 'ACCESS_DENIED', true));
-      store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code));
+      store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code), resources);
       return store;
     } catch (error) { store.db.close(); throw error; }
   }

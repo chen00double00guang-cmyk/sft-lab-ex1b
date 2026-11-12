@@ -11,7 +11,8 @@ import { DatabaseClient } from '../apps/server/src/db/client.js';
 import { SftServer, type ServerOptions } from '../apps/server/src/server.js';
 import { SessionClient } from '../packages/client/src/session.js';
 import { TransferClient } from '../packages/client/src/transfers.js';
-import { FrameDecoder, FrameFlag, MessageType, encodeFrame, validateG2Response, type Frame, type JsonObject } from '../packages/protocol/src/index.js';
+import { EMPTY_SHA256, FrameDecoder, FrameFlag, MessageType, encodeFrame, validateG2Response, type Frame, type JsonObject } from '../packages/protocol/src/index.js';
+import type { ResourceOverrides } from '../packages/domain/src/resources.js';
 import { PasswordService, connectVerifiedTls, createClientTrust } from '../packages/security/src/index.js';
 import { SourceFile } from '../packages/storage/src/client-files.js';
 import { HashPool } from '../packages/storage/src/hash-pool.js';
@@ -75,9 +76,9 @@ class RawPeer {
   }
 }
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, resources: ResourceOverrides = {}) {
   const directory = await fs.mkdtemp(join(identity.directory, 'overload-')), dataDir = join(directory, 'data');
-  const db = new DatabaseClient(join(dataDir, 'metadata/metadata.db'), { workerUrl }), hashes = new HashPool({ workerUrl: hashWorkerUrl });
+  const db = new DatabaseClient(join(dataDir, 'metadata/metadata.db'), { workerUrl, resources }), hashes = new HashPool({ workerUrl: hashWorkerUrl });
   const logs: Array<Parameters<NonNullable<ServerOptions['log']>>[0]> = [];
   const server = new SftServer({ identity, database: db, dataDir, hashWorkerUrl, port: 0, log: entry => logs.push(entry) });
   const users = [];
@@ -141,7 +142,7 @@ async function setup(t: TestContext) {
   async function rawTls(): Promise<RawPeer> {
     const socket = await connectVerifiedTls(options); sockets.push(socket); return new RawPeer(socket);
   }
-  return { server, db, logs, healthy, root, users, session, rawTcp, rawTls, probe, cycle, sample };
+  return { server, db, logs, healthy, root, users, session, rawTcp, rawTls, probe, cycle, sample, directory, engine, hashes };
 }
 
 test('per-IP unauthenticated L=8 rejects L+1 and sustained excess while a normal user transfers; absolute cleanup restores admission', { timeout: 25_000 }, async t => {
@@ -182,6 +183,65 @@ test('control request flood is rate-limited and closed independently while a nor
   t.diagnostic(JSON.stringify({ load: '16-request batches without delay', submitted, rejectionResponses: rejected,
     durationMs: Math.round(performance.now() - started), sustainedRatePerSecond: 20, burst: 40 }));
 });
+
+test('configured control burst L=3 rejects exactly the next request without consuming a healthy peer budget', { timeout: 10_000 }, async t => {
+  const f = await setup(t, { controlRequestRate: 1, controlRequestBurst: 3 }), attacker = await f.rawTls();
+  await attacker.hello();
+  for (let index = 0; index < 2; index++) {
+    const response = await attacker.request(MessageType.PING, { nonce: randomBytes(16).toString('hex') });
+    assert.equal(response.header.type, MessageType.PING); assert.equal(response.metadata.ok, true);
+  }
+  const response = await attacker.request(MessageType.PING, { nonce: randomBytes(16).toString('hex') });
+  assert.equal(response.header.type, MessageType.ERROR); assert.equal(response.metadata.code, 'RATE_LIMITED');
+  await until(() => attacker.socket.destroyed); await f.probe();
+  assert(f.logs.some(log => log.event === 'CONNECTION_CLOSED' && log.code === 'RATE_LIMITED'));
+});
+
+for (const flowType of [MessageType.WINDOW, MessageType.CHECKPOINT] as const) {
+  test(`configured ${flowType === MessageType.WINDOW ? 'WINDOW' : 'CHECKPOINT'} burst L=4 isolates an authenticated flow flood`, { timeout: 15_000 }, async t => {
+    const f = await setup(t, { flowEventRate: 1, flowEventBurst: 4 });
+    const content = randomBytes(1024), path = join(f.directory, 'flow-source'); await fs.writeFile(path, content);
+    const stat = await fs.stat(path, { bigint: true });
+    const open = () => SourceFile.open(path, { dev: String(stat.dev), ino: String(stat.ino) });
+    const seeded = await f.engine.upload(await open(), f.root.dirId, 'flow-source.bin', { hashPool: f.hashes }).done;
+    assert(seeded.file);
+    const attackerUser = f.users[1]!.user;
+    await f.db.call('acl.replace', { userId: attackerUser.userId, rules: [{ userId: attackerUser.userId,
+      resourceKind: 'directory', resourceId: f.root.dirId, actions: ['LIST', 'READ'], effect: 'ALLOW', inherit: true }] });
+    const attacker = await f.rawTls(); await attacker.hello();
+    assert.equal((await attacker.request(MessageType.AUTH_PASSWORD, { username: 'attacker', password })).metadata.ok, true);
+    const input = { clientOperationId: randomUUID(), fileId: seeded.file.fileId };
+    let reply = validateG2Response(await attacker.request(MessageType.DOWNLOAD_BEGIN, input), 'server');
+    assert.equal(reply.type, MessageType.DOWNLOAD_BEGIN);
+    if (reply.type === MessageType.DOWNLOAD_BEGIN && !reply.metadata.lease) {
+      const transferId = reply.metadata.task.transferId;
+      await until(async () => (await f.db.call('tasks.get', { userId: attackerUser.userId,
+        expectedAuthVersion: attackerUser.authVersion, transferId })).state === 'TRANSFERRING');
+      reply = validateG2Response(await attacker.request(MessageType.DOWNLOAD_BEGIN, input), 'server');
+    }
+    if (reply.type !== MessageType.DOWNLOAD_BEGIN || !reply.metadata.lease) assert.fail('Expected download lease');
+    const { task, lease } = reply.metadata;
+    const frame = Buffer.concat(encodeFrame({ type: flowType, flags: FrameFlag.EVENT, requestId: 0n,
+      transferId: taskBytes(task.transferId), metadata: flowType === MessageType.WINDOW
+        ? { leaseEpoch: lease.leaseEpoch, sendLimit: '0' }
+        : { leaseEpoch: lease.leaseEpoch, durablePrefixSha256: EMPTY_SHA256 } }).parts);
+    const working = (async () => {
+      const uploaded = await f.engine.upload(await open(), f.root.dirId, 'during-flow-flood.bin', { hashPool: f.hashes }).done;
+      assert.equal(uploaded.state, 'COMPLETED'); assert.equal(uploaded.file?.sha256, sha(content));
+    })();
+    attacker.socket.write(Buffer.concat([frame, frame, frame, frame]));
+    // Round-trip PING proves all four earlier flow events were processed; its
+    // separate control budget must not borrow or consume flow-event tokens.
+    assert.equal((await attacker.request(MessageType.PING, { nonce: randomBytes(16).toString('hex') })).metadata.ok, true);
+    assert.equal(attacker.socket.destroyed, false);
+    attacker.socket.write(frame);
+    await until(() => attacker.socket.destroyed); await working; await f.probe();
+    const rateCloses = f.logs.filter(log => log.event === 'CONNECTION_CLOSED' && log.code === 'RATE_LIMITED');
+    assert.equal(rateCloses.length, 1); assert.notEqual(rateCloses[0]!.connectionId, f.healthy.snapshot().connectionId);
+    await until(() => f.server.stats().admission.connected === 1 && f.server.stats().transfers?.activeTasks === 0);
+    assert.equal(f.server.stats().transfers?.reservedBytes, 0);
+  });
+}
 
 test('five failed password checks exhaust one account budget while a distinct normal account remains available', { timeout: 20_000 }, async t => {
   const f = await setup(t), attacker = await f.rawTls(); await attacker.hello();

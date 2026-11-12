@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { AuthRateLimiter, PasswordError, createDummyCredential, validateCredential } from '../../../../packages/security/src/index.js';
 import type { PasswordService } from '../../../../packages/security/src/index.js';
+import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/domain/src/resources.js';
 import type { DatabaseClient } from '../db/client.js';
 import { DatabaseError } from '../db/types.js';
 import type { PasswordCredential, Principal, PublicUser } from '../db/types.js';
@@ -66,7 +67,7 @@ interface Connection {
 }
 
 export interface AuthServiceOptions {
-  database: Pick<DatabaseClient, 'call'>;
+  database: Pick<DatabaseClient, 'call'> & Partial<Pick<DatabaseClient, 'resources'>>;
   passwords: Pick<PasswordService, 'verify'>;
   limiter?: AuthRateLimiter;
   onInvalidated?: (connectionId: string, code: AuthErrorCode) => void;
@@ -83,11 +84,13 @@ export class AuthService {
   private readonly dummy = createDummyCredential();
   private readonly limiter: AuthRateLimiter;
   private readonly now: () => number;
+  private readonly resources: Readonly<ResourceLimits>;
   private maintenance = false;
   private closed = false;
 
   constructor(private readonly options: AuthServiceOptions) {
     this.now = options.now ?? (() => performance.now());
+    this.resources = options.database.resources ?? DEFAULT_RESOURCES;
     this.limiter = options.limiter ?? new AuthRateLimiter({ now: this.now });
   }
 
@@ -106,7 +109,7 @@ export class AuthService {
     }
     if (remaining <= 0) throw new AuthError('AUTH_TIMEOUT');
     if (input.signal?.aborted) throw new AuthError('CONNECTION_CLOSED');
-    if (this.connections.size >= 64) throw new AuthError('SERVER_BUSY');
+    if (this.connections.size >= this.resources.maxConnections) throw new AuthError('SERVER_BUSY');
     const connection: Connection = { id: input.connectionId, remoteAddress: input.remoteAddress,
       deadlineMs: input.deadlineMs, timer: null, externalSignal: input.signal,
       onAbort: () => this.invalidate(connection, 'CONNECTION_CLOSED', true), controller: new AbortController(),
@@ -162,7 +165,7 @@ export class AuthService {
         this.ensureConnection(connection);
         if (this.barriers.has(record.userId)) throw new AuthError('AUTH_FAILED');
         const sessions = [...this.connections.values()].filter(item => item.principal?.userId === record.userId).length;
-        if (sessions >= 2) throw new AuthError('SESSION_LIMIT');
+        if (sessions >= this.resources.maxUserConnections) throw new AuthError('SESSION_LIMIT');
         phase = 'confirm';
         const confirmed = await this.options.database.call('auth.confirmPassword', { userId: record.userId,
           expectedAuthVersion: record.authVersion, attemptId, connectionId });
