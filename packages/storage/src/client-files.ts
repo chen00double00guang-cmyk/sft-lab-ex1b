@@ -318,6 +318,64 @@ export class LocalDownload {
   private constructor(private readonly selection: DownloadSelection, private readonly parent: Directory,
     private readonly workspace: Directory, private readonly part: FileHandle, private record: Manifest) {}
 
+  /** After close(): remove only authenticated terminal workspace entries, never the destination.
+   * A missing/empty workspace is an idempotent cleanup retry. Unknown entries and unfinished
+   * manifests remain untouched so the trusted registry can retain a visible cleanup debt.
+   */
+  static async cleanupTerminal(selection: DownloadSelection, expected: DownloadBinding): Promise<void> {
+    let parent: Directory | undefined, workspace: Directory | undefined;
+    try {
+      const destinationPath = checkPath(selection.destinationPath); checkName(basename(destinationPath));
+      if (!isIdentity(selection.parentIdentity)) fail('LOCAL_BAD_INPUT');
+      const binding = validateBinding(expected), trusted = { destinationPath, parentIdentity: { ...selection.parentIdentity } };
+      parent = await openDirectory(dirname(destinationPath), trusted.parentIdentity);
+      const workspacePath = join(parent.path, `.sft-${binding.transferId}`);
+      try { workspace = await openDirectory(workspacePath, undefined, true); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        await parent.file.sync(); return;
+      }
+      if (workspace.identity.dev !== parent.identity.dev) fail('LOCAL_UNSAFE');
+      const entries: string[] = [];
+      for await (const entry of await fs.opendir(workspacePath)) {
+        if (entries.length >= 2 || (entry.name !== 'state.json' && entry.name !== 'content.part')) fail('LOCAL_UNSAFE');
+        entries.push(entry.name);
+      }
+      if (entries.length) {
+        if (!entries.includes('state.json')) fail('LOCAL_RECOVERY_REQUIRED');
+        const statePath = join(workspacePath, 'state.json'), stateFile = await fs.open(statePath, readFlags);
+        try {
+          const before = await checkNamedFile(statePath, stateFile, undefined, true);
+          if (before.size > BigInt(manifestLimit) || before.nlink !== 1n) fail('LOCAL_UNSAFE');
+          const bytes = Buffer.alloc(Number(before.size)); let offset = 0;
+          while (offset < bytes.length) {
+            const { bytesRead } = await stateFile.read(bytes, offset, bytes.length - offset, offset);
+            if (bytesRead <= 0 || bytesRead > bytes.length - offset) fail('LOCAL_CHANGED'); offset += bytesRead;
+          }
+          unchanged(before, await checkNamedFile(statePath, stateFile, inode(before), true));
+          const record = parseManifest(bytes, trusted, binding);
+          if (record.state !== 'CANCELLED' && !(record.state === 'LOCAL_COMMITTED' && record.receiptAcknowledged)) fail('LOCAL_RECOVERY_REQUIRED');
+          if (entries.includes('content.part')) {
+            const partPath = join(workspacePath, 'content.part'), part = await fs.open(partPath, readFlags);
+            try {
+              const stat = await checkNamedFile(partPath, part, record.partIdentity, true);
+              if (record.state === 'CANCELLED' && stat.nlink !== 1n) fail('LOCAL_UNSAFE');
+              await checkDirectory(parent); await checkDirectory(workspace);
+              await fs.unlink(partPath);
+            } finally { await part.close(); }
+            await workspace.file.sync();
+          }
+          await checkDirectory(parent); await checkDirectory(workspace);
+          unchanged(before, await checkNamedFile(statePath, stateFile, inode(before), true));
+          await fs.unlink(statePath); await workspace.file.sync();
+        } finally { await stateFile.close(); }
+      }
+      await checkDirectory(parent); await checkDirectory(workspace);
+      await fs.rmdir(workspacePath); await parent.file.sync();
+    } catch (error) { throw translate(error); }
+    finally { await Promise.allSettled([workspace?.file.close(), parent?.file.close()]); }
+  }
+
   static async create(options: DownloadSelection & { binding: DownloadBinding; expiresAtMs?: number; hash?: LocalFileHasher }): Promise<LocalDownload> {
     let parent: Directory | undefined, workspace: Directory | undefined, part: FileHandle | undefined;
     try {

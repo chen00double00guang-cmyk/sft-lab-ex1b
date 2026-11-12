@@ -446,3 +446,51 @@ test('close drains admitted writes, releases all handles, and rejects further wo
   for (const file of [internals(entry.local).part, internals(entry.local).workspace.file, internals(entry.local).parent.file]) assert.equal(file.fd, -1);
   assert.deepEqual(await fs.readFile(entry.selection.destinationPath), bytes);
 });
+
+test('terminal cleanup removes acknowledged metadata and its extra link while preserving the final file', async context => {
+  const setup = await fixture(context), bytes = Buffer.from('keep the published file'), entry = await setup.download(bytes);
+  await feed(entry.local, bytes); const receipt = await entry.local.publish();
+  await entry.local.markReceiptAcknowledged(receipt.receiptId); await entry.local.close();
+  await LocalDownload.cleanupTerminal(entry.selection, entry.binding);
+  assert.deepEqual(await fs.readFile(entry.selection.destinationPath), bytes);
+  assert.equal((await fs.stat(entry.selection.destinationPath)).nlink, 1);
+  await assert.rejects(fs.stat(entry.workspace), { code: 'ENOENT' });
+  await LocalDownload.cleanupTerminal(entry.selection, entry.binding);
+});
+
+test('terminal cleanup preserves pending receipts and unfinished downloads but removes cancelled workspaces', async context => {
+  const setup = await fixture(context), bytes = Buffer.from('pending confirmation'), entry = await setup.download(bytes);
+  await feed(entry.local, bytes); await entry.local.publish(); await entry.local.close();
+  await assert.rejects(LocalDownload.cleanupTerminal(entry.selection, entry.binding), { code: 'LOCAL_RECOVERY_REQUIRED' });
+  assert.deepEqual(await fs.readFile(entry.selection.destinationPath), bytes);
+  const unfinished = await setup.download(bytes, 'unfinished-cleanup'); await unfinished.local.close();
+  await assert.rejects(LocalDownload.cleanupTerminal(unfinished.selection, unfinished.binding), { code: 'LOCAL_RECOVERY_REQUIRED' });
+  const cancelled = await setup.download(bytes, 'cancelled-cleanup'); await feed(cancelled.local, bytes);
+  await cancelled.local.cancel(); await cancelled.local.close();
+  await LocalDownload.cleanupTerminal(cancelled.selection, cancelled.binding);
+  await assert.rejects(fs.stat(cancelled.workspace), { code: 'ENOENT' });
+});
+
+test('terminal cleanup validates identity and ownership and never recursively removes unknown entries', async context => {
+  const setup = await fixture(context), entry = await setup.download(Buffer.alloc(0));
+  const receipt = await entry.local.publish(); await entry.local.markReceiptAcknowledged(receipt.receiptId); await entry.local.close();
+  await assert.rejects(LocalDownload.cleanupTerminal(entry.selection, { ...entry.binding, userId: randomUUID() }), { code: 'LOCAL_CHANGED' });
+  await assert.rejects(LocalDownload.cleanupTerminal({ ...entry.selection, parentIdentity: { ...entry.selection.parentIdentity, ino: '0' } }, entry.binding), { code: 'LOCAL_CHANGED' });
+  const unknown = join(entry.workspace, 'unrelated.txt'); await fs.writeFile(unknown, 'preserve');
+  await assert.rejects(LocalDownload.cleanupTerminal(entry.selection, entry.binding), { code: 'LOCAL_UNSAFE' });
+  assert.equal(await fs.readFile(unknown, 'utf8'), 'preserve'); assert(await fs.stat(entry.statePath));
+});
+
+test('terminal cleanup recovers partial metadata removal and never follows a replaced part symlink', async context => {
+  const setup = await fixture(context), bytes = Buffer.from('safe cleanup'), entry = await setup.download(bytes);
+  await feed(entry.local, bytes); const receipt = await entry.local.publish();
+  await entry.local.markReceiptAcknowledged(receipt.receiptId); await entry.local.close();
+  await fs.unlink(entry.partPath); await fs.symlink(entry.selection.destinationPath, entry.partPath);
+  await assert.rejects(LocalDownload.cleanupTerminal(entry.selection, entry.binding), { code: 'LOCAL_UNSAFE' });
+  assert.deepEqual(await fs.readFile(entry.selection.destinationPath), bytes);
+  await fs.unlink(entry.partPath); await LocalDownload.cleanupTerminal(entry.selection, entry.binding);
+  assert.deepEqual(await fs.readFile(entry.selection.destinationPath), bytes);
+  await fs.mkdir(entry.workspace, { mode: 0o700 }); // crash after removing manifest but before rmdir
+  await LocalDownload.cleanupTerminal(entry.selection, entry.binding);
+  await assert.rejects(fs.stat(entry.workspace), { code: 'ENOENT' });
+});
