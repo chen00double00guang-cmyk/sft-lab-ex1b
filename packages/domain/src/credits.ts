@@ -29,7 +29,7 @@ export class CreditLedger {
 
   admit(taskId: string, connectionId: string, userId: string): void {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-    if ([taskId, connectionId, userId].some(value => !uuid.test(value) || value === '00000000-0000-0000-0000-000000000000') || this.tasks.has(taskId)) throw new CreditError('CREDIT_INVALID');
+    if ([taskId, connectionId, userId].some(value => typeof value !== 'string' || !uuid.test(value) || value === '00000000-0000-0000-0000-000000000000') || this.tasks.has(taskId)) throw new CreditError('CREDIT_INVALID');
     if (this.tasks.size >= this.limits.activeTasks || [...this.tasks.values()].filter(task => task.userId === userId).length >= this.limits.userTasks) throw new CreditError('TASK_LIMIT');
     this.tasks.set(taskId, { connectionId, userId, reserved: 0 });
   }

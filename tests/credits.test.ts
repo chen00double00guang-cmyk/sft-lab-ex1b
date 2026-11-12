@@ -49,3 +49,13 @@ test('invalid budgets, duplicate tasks, unknown tasks and fractional byte claims
   assert.throws(() => ledger.reserve(randomUUID(), 0), { code: 'TASK_UNKNOWN' });
   assert.equal(ledger.stats().reservedBytes, 0);
 });
+
+test('coercible UUID arrays cannot split one logical user or connection into multiple budgets', () => {
+  const ledger = new CreditLedger(), id = randomUUID();
+  for (let i = 0; i < 5; i++) {
+    assert.throws(() => ledger.admit(randomUUID(), [id] as unknown as string, [id] as unknown as string), { code: 'CREDIT_INVALID' });
+  }
+  const hostile = { toString: () => { throw new Error('Must not coerce an untrusted identifier'); } };
+  assert.throws(() => ledger.admit(hostile as unknown as string, id, id), { code: 'CREDIT_INVALID' });
+  assert.equal(ledger.stats().activeTasks, 0);
+});
