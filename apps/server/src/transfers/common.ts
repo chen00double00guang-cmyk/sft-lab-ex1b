@@ -29,4 +29,3 @@ export function transferError(code: string) {
   return createErrorMetadata({ code, message: messages[code] ?? '任务未完成，请检查状态后重试。',
     retryable: ['TASK_LIMIT', 'DB_QUEUE_FULL', 'HASH_QUEUE_FULL'].includes(code) });
 }
-
