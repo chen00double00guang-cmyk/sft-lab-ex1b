@@ -1,6 +1,6 @@
 import { connectVerifiedTls, type VerifiedTlsConnectionOptions } from '../../security/src/index.js';
-import { MessageType, createSuccessMetadata, validateG1Request, validateG1Response, type AuthPasswordResponseMetadata, type ErrorMetadata, type Frame } from '../../protocol/src/index.js';
-import { WireConnection } from '../../transport/src/connection.js';
+import { MessageType, ProtocolError, createErrorMetadata, createSuccessMetadata, validateG1Request, validateG1Response, validateG2Response, type AuthPasswordResponseMetadata, type ErrorMetadata, type Frame, type JsonObject, type ListRequestMetadata, type ListResponseMetadata } from '../../protocol/src/index.js';
+import { WireConnection, type FrameOptions, type RequestOptions } from '../../transport/src/connection.js';
 import { Heartbeat } from '../../transport/src/heartbeat.js';
 
 export type ConnectionState = 'disconnected' | 'connecting' | 'awaiting-auth' | 'authenticating' | 'authenticated' | 'logging-out';
@@ -11,6 +11,21 @@ export interface SessionSnapshot {
   roots: AuthPasswordResponseMetadata['roots'];
   code: string | null;
   heartbeat: ReturnType<Heartbeat['stats']> | null;
+}
+
+export type TransferRequestType = typeof MessageType.UPLOAD_BEGIN | typeof MessageType.FINISH | typeof MessageType.CANCEL | typeof MessageType.TASK_STATUS;
+/** A capability bound to exactly one authenticated user and connection generation. */
+export interface AuthenticatedTransferChannel {
+  readonly connectionId: string;
+  readonly userId: string;
+  readonly signal: AbortSignal;
+  request(type: TransferRequestType, metadata: JsonObject, options?: RequestOptions): Promise<Frame>;
+  event(type: typeof MessageType.DATA, metadata: JsonObject, options: FrameOptions & { payload: Uint8Array }): Promise<void>;
+  close(code: string): void;
+}
+export interface TransferSession {
+  acquireTransferChannel(): AuthenticatedTransferChannel;
+  attachTransferHandler(handler: (frame: Frame) => void): () => void;
 }
 
 export class RemoteError extends Error {
@@ -29,6 +44,7 @@ export class SessionClient {
   private heartbeat: Heartbeat | null = null;
   private controller: AbortController | null = null;
   private generation = 0;
+  private transferHandler: ((frame: Frame) => void) | null = null;
   private value: Omit<SessionSnapshot, 'heartbeat'> = { state: 'disconnected', connectionId: null, user: null, roots: [], code: null };
 
   constructor(private readonly onState?: (snapshot: SessionSnapshot) => void) {}
@@ -54,6 +70,12 @@ export class SessionClient {
       const wire: WireConnection = new WireConnection(socket, 'client', {
         onRequest: (frame, connection) => this.incoming(frame, connection),
         onEvent: frame => {
+          if (frame.header.transferId.some(byte => byte !== 0)) {
+            if (this.wire !== wire || this.value.state !== 'authenticated' || !this.transferHandler) {
+              throw new ProtocolError('BAD_FRAME', 'No authenticated transfer owner');
+            }
+            this.transferHandler(frame); return;
+          }
           const response = validateG1Response(frame, 'server');
           if (response.type !== MessageType.ERROR) throw new Error('Unexpected server event');
           wire.close(response.metadata.code);
@@ -104,12 +126,74 @@ export class SessionClient {
   }
 
   private async incoming(frame: Frame, wire: WireConnection): Promise<void> {
+    if (frame.header.type === MessageType.FINISH) {
+      await wire.respond(frame, createErrorMetadata({ code: 'UNSUPPORTED_OPERATION', message: '下载尚未启用。', retryable: false }), { type: MessageType.ERROR });
+      return;
+    }
     const request = validateG1Request(frame, 'server');
     if (request.type === MessageType.PING) await wire.respond(frame, { ...createSuccessMetadata(), nonce: request.metadata.nonce });
     else if (request.type === MessageType.GOAWAY) {
       await wire.respond(frame, createSuccessMetadata());
       wire.close(request.metadata.reason);
     } else throw new Error('Unexpected server request');
+  }
+
+  async listDirectory(input: ListRequestMetadata): Promise<ListResponseMetadata> {
+    const wire = this.wire;
+    if (!wire || this.value.state !== 'authenticated') throw Object.assign(new Error('Login required'), { code: 'AUTH_REQUIRED' });
+    const frame = await wire.request(MessageType.LIST, input);
+    try {
+      const response = validateG2Response(frame, 'server');
+      if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+      if (response.type !== MessageType.LIST || response.metadata.dirId !== input.dirId.toLowerCase()) {
+        throw new ProtocolError('BAD_FRAME', 'Unexpected directory response');
+      }
+      if (wire !== this.wire || wire.stats().closed || this.value.state !== 'authenticated') {
+        throw Object.assign(new Error('Session ended'), { code: 'CONNECTION_CLOSED' });
+      }
+      return response.metadata;
+    } catch (error) {
+      if (error instanceof ProtocolError) wire.close('BAD_FRAME');
+      throw error;
+    }
+  }
+
+  /** One utility-process transfer owner; renderer code never receives this capability. */
+  attachTransferHandler(handler: (frame: Frame) => void): () => void {
+    if (typeof handler !== 'function' || this.transferHandler) throw Object.assign(new Error('Transfer owner already attached'), { code: 'BAD_STATE' });
+    this.transferHandler = handler;
+    return () => { if (this.transferHandler === handler) this.transferHandler = null; };
+  }
+
+  acquireTransferChannel(): AuthenticatedTransferChannel {
+    const wire = this.wire, generation = this.generation, connectionId = this.value.connectionId, userId = this.value.user?.userId;
+    const check = (): void => {
+      if (!wire || wire !== this.wire || generation !== this.generation || wire.stats().closed
+        || this.value.state !== 'authenticated' || this.value.user?.userId !== userId || this.value.connectionId !== connectionId) {
+        throw Object.assign(new Error('Authenticated transfer session ended'), { code: 'CONNECTION_CLOSED' });
+      }
+    };
+    if (!wire || this.value.state !== 'authenticated' || !connectionId || !userId) {
+      throw Object.assign(new Error('Login required'), { code: 'AUTH_REQUIRED' });
+    }
+    check();
+    return Object.freeze({ connectionId, userId, signal: wire.signal,
+      request: (type: TransferRequestType, metadata: JsonObject, options: RequestOptions = {}) => {
+        try {
+          check();
+          if (![MessageType.UPLOAD_BEGIN, MessageType.FINISH, MessageType.CANCEL, MessageType.TASK_STATUS].some(value => value === type)) throw new ProtocolError('BAD_FRAME', 'Unsupported transfer request');
+          const onResponse = options.onResponse;
+          return wire.request(type, metadata, { ...options, onResponse: frame => { check(); return onResponse?.(frame); } });
+        } catch (error) { return Promise.reject(error); }
+      },
+      event: (type: typeof MessageType.DATA, metadata: JsonObject, options: FrameOptions & { payload: Uint8Array }) => {
+        try {
+          check(); if (type !== MessageType.DATA) throw new ProtocolError('BAD_FRAME', 'Unsupported transfer event');
+          return wire.event(type, metadata, options);
+        } catch (error) { return Promise.reject(error); }
+      },
+      close: (code: string) => { if (wire === this.wire && generation === this.generation) wire.close(code); },
+    });
   }
 
   async logout(): Promise<void> {
