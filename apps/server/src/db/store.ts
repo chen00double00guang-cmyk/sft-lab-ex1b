@@ -197,6 +197,7 @@ export class MetadataStore {
       case 'tasks.commitUpload': return this.tasks.commitUpload(input);
       case 'tasks.awaitingReceipt': return this.tasks.awaitingReceipt(input);
       case 'tasks.receipt': return this.tasks.receipt(input);
+      case 'tasks.expireAwaitingReceipts': return this.tasks.expireAwaitingReceipts(input);
       case 'tasks.cancel': return this.tasks.cancel(input);
       case 'tasks.terminate': return this.tasks.terminate(input);
       case 'tasks.cleanupComplete': return this.tasks.cleanupComplete(input);

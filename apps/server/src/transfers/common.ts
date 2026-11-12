@@ -1,0 +1,32 @@
+import type { Principal } from '../db/types.js';
+import type { WireConnection } from '../../../../packages/transport/src/connection.js';
+import { createErrorMetadata, type Frame, type TaskSnapshot } from '../../../../packages/protocol/src/index.js';
+
+export interface TransferPeer {
+  connectionId: string;
+  wire: WireConnection;
+  principal(): Principal | null;
+}
+export const terminal = (task: TaskSnapshot): boolean => ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'].includes(task.state);
+export const bytes = (id: string): Buffer => Buffer.from(id.replaceAll('-', ''), 'hex');
+export function idOf(frame: Frame): string {
+  const hex = Buffer.from(frame.header.transferId).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+export function codeOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'TRANSFER_FAILED';
+}
+const messages: Record<string, string> = {
+  NAME_CONFLICT: '目标目录已有同名条目，请更换文件名。', QUOTA_EXCEEDED: '账号可用空间不足。',
+  STORAGE_BUDGET_EXCEEDED: '服务器存储预算不足。', DISK_FULL: '服务器磁盘可用空间不足。',
+  TASK_LIMIT: '进行中的任务过多，请等待任务完成。', RESOURCE_NOT_FOUND: '目标不存在或无权访问。',
+  AUTH_REQUIRED: '身份已失效，请重新登录。', HASH_MISMATCH: '文件完整性检查未通过。',
+  SIZE_MISMATCH: '文件长度与声明不一致。', CANCELLED: '任务已取消。',
+  CONNECTION_CLOSED: '连接中断，当前阶段需要从头重试。', SERVER_RESTARTED: '服务器已重启，请从头重试。',
+};
+export function transferError(code: string) {
+  return createErrorMetadata({ code, message: messages[code] ?? '任务未完成，请检查状态后重试。',
+    retryable: ['TASK_LIMIT', 'DB_QUEUE_FULL', 'HASH_QUEUE_FULL'].includes(code) });
+}
+

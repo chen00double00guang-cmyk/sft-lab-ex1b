@@ -1,5 +1,5 @@
 import type { AccessRule, Action, ResourcePath } from '../../../../packages/domain/src/access.js';
-import type { DirectoryEntry, ReceiptProof, TaskSnapshot, TransferFile, TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
+import type { DirectoryEntry, DownloadTaskSnapshot, ReceiptProof, TaskSnapshot, TransferFile, TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import type { ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
 
 export interface PasswordCredential {
@@ -92,6 +92,8 @@ export interface DbCommands {
   'tasks.commitUpload': { input: TaskLeaseActor & { objectId: string; verifiedSize: string; verifiedSha256: string }; output: TaskSnapshot };
   'tasks.awaitingReceipt': { input: TaskLeaseActor; output: TaskSnapshot };
   'tasks.receipt': { input: CatalogActor & { transferId: string; receipt: ReceiptProof }; output: TaskSnapshot };
+  /** Internal maintenance only; the database clock decides expiry, without touching file objects. */
+  'tasks.expireAwaitingReceipts': { input: { limit?: number }; output: { tasks: DownloadTaskSnapshot[] } };
   'tasks.cancel': { input: TaskActor & { transferId: string; leaseEpoch?: string }; output: TaskSnapshot };
   /** Internal coordinator only; never dispatch a client frame directly to this command. */
   'tasks.terminate': { input: { transferId: string; connectionId: string; leaseEpoch: string; state: 'FAILED' | 'CANCELLED' | 'EXPIRED'; error: ErrorMetadata }; output: TaskSnapshot };

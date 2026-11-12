@@ -705,3 +705,79 @@ test('a failed completion migration leaves schema 3 tasks and name reservations 
   assert.equal((await readdir(join(root, 'v3-failure'))).filter(file => file.endsWith('.bak')).length, 1);
   db.close();
 });
+
+test('bounded receipt expiry uses the database clock, releases offline unfinished slots once and preserves file objects', async () => {
+  const name = 'expire-offline', { client, actor, dirId } = await fixture(name);
+  const fileId = fileFixture(name, actor.userId, dirId), waiting = [];
+  for (let index = 0; index < 20; index++) waiting.push(await prepareDownload(client, actor, fileId));
+  const source = new Database(filename(name));
+  const beforeFile = source.prepare('SELECT * FROM files WHERE id=?').get(fileId);
+  source.prepare("UPDATE transfers SET expires_at_ms=created_at_ms WHERE direction='download'").run();
+  await assert.rejects(client.call('tasks.beginDownload', { ...actor, fileId, clientOperationId: randomUUID() }), { code: 'TASK_LIMIT' });
+  // No coordinator/connection is alive when maintenance next opens the same durable metadata.
+  await client.close(); const restarted = clientFor(name);
+  const first = await restarted.call('tasks.expireAwaitingReceipts', { limit: 7 });
+  assert.equal(first.tasks.length, 7);
+  for (const task of first.tasks) {
+    validateSnapshot(task); assert.equal(task.state, 'EXPIRED'); assert.equal(task.error?.code, 'TASK_EXPIRED');
+    assert.equal(task.durableOffset, '0'); assert.equal(task.direction, 'download');
+    const row = source.prepare('SELECT connection_id,cleanup_pending FROM transfers WHERE id=?').get(task.transferId) as { connection_id: string | null; cleanup_pending: number };
+    assert.equal(row.connection_id, null); assert.equal(row.cleanup_pending, 0);
+  }
+  const begun = await restarted.call('tasks.beginDownload', { ...actor, fileId, clientOperationId: randomUUID() });
+  assert.equal(begun.task.state, 'PREPARING');
+  const next = await restarted.call('tasks.expireAwaitingReceipts', {}); assert.equal(next.tasks.length, 13);
+  assert.deepEqual(await restarted.call('tasks.expireAwaitingReceipts', {}), { tasks: [] });
+  assert.equal(new Set([...first.tasks, ...next.tasks].map(task => task.transferId)).size, 20);
+  assert.equal((source.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event='TASK_TERMINATED' AND code='TASK_EXPIRED'").get() as { n: number }).n, 20);
+  assert.deepEqual(source.prepare('SELECT * FROM files WHERE id=?').get(fileId), beforeFile);
+  assert.equal((await restarted.call('tasks.usage', { userId: actor.userId })).usedBytes, '10');
+  await assert.rejects(restarted.call('tasks.receipt', { ...waiting[0]!.actor, receipt: waiting[0]!.receipt }), { code: 'BAD_STATE' });
+  source.close(); await restarted.close();
+});
+
+test('receipt expiry ignores live deadlines and other task states, rejects supplied time, and serializes with a valid receipt', async () => {
+  const name = 'expire-live', { client, actor, dirId } = await fixture(name);
+  const fileId = fileFixture(name, actor.userId, dirId), live = await prepareDownload(client, actor, fileId);
+  const transfer = await client.call('tasks.beginDownload', { ...actor, fileId, clientOperationId: randomUUID() });
+  await start(client, actor, transfer.task.transferId);
+  const pendingUpload = await client.call('tasks.beginUpload', upload(actor, dirId, 'untouched'));
+  const source = new Database(filename(name));
+  source.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id IN (?,?)').run(transfer.task.transferId, pendingUpload.task.transferId);
+  for (const limit of [0, 21, 1.5]) await assert.rejects(client.call('tasks.expireAwaitingReceipts', { limit }), { code: 'DB_BAD_REQUEST' });
+  // @ts-expect-error A caller must not advance the trusted maintenance clock.
+  await assert.rejects(client.call('tasks.expireAwaitingReceipts', { now: Number.MAX_SAFE_INTEGER }), { code: 'DB_BAD_REQUEST' });
+  const [sweep, receipt] = await Promise.all([
+    client.call('tasks.expireAwaitingReceipts', {}), client.call('tasks.receipt', { ...live.actor, receipt: live.receipt }),
+  ]);
+  assert.deepEqual(sweep, { tasks: [] }); assert.equal(receipt.state, 'COMPLETED');
+  // Even expired history after successful completion cannot be changed by this scoped command.
+  source.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(live.task.transferId);
+  assert.deepEqual(await client.call('tasks.expireAwaitingReceipts', {}), { tasks: [] });
+  assert.equal((await client.call('tasks.get', live.actor)).state, 'COMPLETED');
+  assert.equal((await client.call('tasks.get', { ...live.actor, transferId: transfer.task.transferId })).state, 'TRANSFERRING');
+  assert.equal((await client.call('tasks.get', { ...live.actor, transferId: pendingUpload.task.transferId })).state, 'PREPARING');
+  assert.equal((source.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event='TASK_COMPLETED'").get() as { n: number }).n, 1);
+  assert.equal((source.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE code='TASK_EXPIRED'").get() as { n: number }).n, 0);
+  source.close(); await client.close();
+});
+
+test('expiry and its audit are atomic; an expired receipt racing maintenance cannot resurrect the task', async () => {
+  const name = 'expire-atomic', { client, actor, dirId } = await fixture(name);
+  const fileId = fileFixture(name, actor.userId, dirId), pending = await prepareDownload(client, actor, fileId);
+  const source = new Database(filename(name));
+  source.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(pending.task.transferId);
+  source.exec("CREATE TRIGGER fail_expiry BEFORE INSERT ON audit_events WHEN NEW.code='TASK_EXPIRED' BEGIN SELECT RAISE(ABORT,'injected'); END");
+  await assert.rejects(client.call('tasks.expireAwaitingReceipts', {}), { code: 'DB_UNAVAILABLE' });
+  assert.equal((await client.call('tasks.get', pending.actor)).state, 'AWAITING_RECEIPT');
+  source.exec('DROP TRIGGER fail_expiry');
+  const [sweep, receipt] = await Promise.allSettled([
+    client.call('tasks.expireAwaitingReceipts', {}), client.call('tasks.receipt', { ...pending.actor, receipt: pending.receipt }),
+  ]);
+  assert.equal(sweep.status, 'fulfilled'); if (sweep.status !== 'fulfilled') throw new Error('Sweep failed');
+  assert.equal(sweep.value.tasks.length, 1); assert.equal(sweep.value.tasks[0]!.state, 'EXPIRED');
+  assert.equal(receipt.status, 'rejected'); if (receipt.status === 'rejected') assert.equal((receipt.reason as { code: string }).code, 'BAD_STATE');
+  assert.equal((source.prepare('SELECT COUNT(*) AS n FROM download_receipts').get() as { n: number }).n, 0);
+  assert.equal((source.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE code='TASK_EXPIRED'").get() as { n: number }).n, 1);
+  source.close(); await client.close();
+});

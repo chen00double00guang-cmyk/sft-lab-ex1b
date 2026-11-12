@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { LIMITS } from '../../../../packages/domain/src/limits.js';
 import { createErrorMetadata, createSuccessMetadata, type ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
-import { EMPTY_SHA256, normalizeName, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
+import { EMPTY_SHA256, normalizeName, type DownloadTaskSnapshot, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import { CatalogStore } from './catalog.js';
 import { DatabaseError, type CatalogActor, type TaskBeginResult, type TaskCommittingResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskUsage, type UploadCommitIntent } from './types.js';
 import { identifier, integer, object } from './validation.js';
@@ -351,6 +351,21 @@ export class TaskStore {
         .run(this.nextRevision(row), now, now + 7 * DAY, row.id);
       this.audit('TASK_COMPLETED', actor.userId, 'OK');
       return snapshot(this.get(row.id));
+    }).immediate();
+  }
+
+  expireAwaitingReceipts(input: unknown): { tasks: DownloadTaskSnapshot[] } {
+    const data = object(input, [], ['limit']), limit = integer(data.limit === undefined ? 20 : data.limit, 1, 20);
+    return this.db.transaction(() => {
+      // Selection and terminal/audit writes share one transaction with receipt arbitration.
+      const rows = this.db.prepare(`SELECT * FROM transfers WHERE direction='download' AND state='AWAITING_RECEIPT'
+        AND expires_at_ms<=? ORDER BY expires_at_ms,id LIMIT ?`).all(Date.now(), limit) as TaskRow[];
+      const tasks = rows.map(row => {
+        const task = this.terminateRow(row, 'EXPIRED', failure('TASK_EXPIRED', '下载完成回执已超时，任务已过期。'));
+        if (task.direction !== 'download') throw new DatabaseError('DB_CORRUPT');
+        return task;
+      });
+      return { tasks };
     }).immediate();
   }
 

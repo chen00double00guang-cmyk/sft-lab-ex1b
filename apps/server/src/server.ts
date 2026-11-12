@@ -150,7 +150,7 @@ export class SftServer {
         if (peer.hello) throw new AuthError('INVALID_INPUT');
         peer.hello = true;
         await wire.respond(frame, { ...successMetadata('连接已建立。'), version: 1, connectionId: peer.id,
-          capabilities: ['password', 'directory_listing'], limits: { ...G1_DEFAULT_LIMITS }, heartbeat: { ...G1_HEARTBEAT } });
+          capabilities: ['password', 'directory_listing', ...(this.transfers ? ['file_transfer'] : [])], limits: { ...G1_DEFAULT_LIMITS }, heartbeat: { ...G1_HEARTBEAT } });
         if (!wire.stats().closed) peer.heartbeat = new Heartbeat(wire, 'client');
       } else {
         if (!peer.hello) { await wire.respond(frame, this.error('BAD_STATE'), { type: MessageType.ERROR }); return; }

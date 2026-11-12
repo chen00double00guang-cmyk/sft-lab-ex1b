@@ -7,7 +7,7 @@ import { after, before, test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
 import { DatabaseClient } from '../apps/server/src/db/client.js';
-import type { DbCommand, DbCommands } from '../apps/server/src/db/types.js';
+import { DatabaseError, type DbCommand, type DbCommands } from '../apps/server/src/db/types.js';
 import { SftServer } from '../apps/server/src/server.js';
 import { SessionClient } from '../packages/client/src/session.js';
 import { TransferClient, type UploadProgress } from '../packages/client/src/transfers.js';
@@ -91,6 +91,22 @@ test('real upload conflicts and readonly authorization fail without corrupting t
   assert.equal(f.session.snapshot().state, 'authenticated'); assert(first.file);
   assert.deepEqual(await fs.readFile(join(f.dataDir, 'objects', first.file.objectId.slice(0, 2), first.file.objectId)), content);
   assert.equal((await f.session.listDirectory({ dirId: f.root.dirId })).entries.length, 1);
+});
+
+test('failure before the first upload BEGIN response returns its error without emitting an unknown task event', { timeout: 15000 }, async t => {
+  const f = await setup(t), call = f.db.call.bind(f.db);
+  f.db.call = async function<K extends Exclude<DbCommand, 'close'>>(command: K, input: DbCommands[K]['input']): Promise<DbCommands[K]['output']> {
+    if (command === 'tasks.start') throw new DatabaseError('SERVER_BUSY');
+    return call(command, input);
+  };
+  const handle = f.transfers.upload(await f.source(Buffer.from('pre-response failure')), f.root.dirId, 'begin-error.txt', { hashPool: f.hashes });
+  await assert.rejects(handle.done, { code: 'SERVER_BUSY' });
+  assert.equal(f.session.snapshot().state, 'authenticated');
+  assert.deepEqual((await f.session.listDirectory({ dirId: f.root.dirId })).entries, []);
+  await until(() => f.server.stats().transfers?.activeTasks === 0);
+  assert.deepEqual(await fs.readdir(join(f.dataDir, 'staging')), []);
+  const usage = await f.db.call('tasks.usage', { userId: f.user.userId });
+  assert.equal(usage.reservedBytes, '0'); assert.equal(usage.serviceCleanupBytes, '0');
 });
 
 test('disconnect during a real upload fails P0, cleans staging and releases reservations', { timeout: 15000 }, async t => {
