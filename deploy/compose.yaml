@@ -1,0 +1,50 @@
+name: sft-lab
+x-runtime: &runtime
+  image: sft-lab-server:local
+  user: "10001:10001"
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 1g
+  cpus: 2
+  pids_limit: 128
+  ulimits:
+    nofile: {soft: 1024, hard: 1024}
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777
+    - /run/app:rw,noexec,nosuid,nodev,size=1m,uid=10001,gid=10001,mode=700
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "5"}
+services:
+  server:
+    <<: *runtime
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports: ["127.0.0.1:7443:7443"]
+    volumes:
+      - data:/data
+      - secrets:/run/secrets/sft:ro
+    restart: "on-failure:5"
+    stop_grace_period: 30s
+    healthcheck:
+      # TLS + protocol HELLO only. G5 admin/DB/storage health is not implemented.
+      test: [CMD, node, dist/tools/container-health.js]
+      interval: 30s
+      timeout: 7s
+      retries: 3
+      start_period: 10s
+  initialize:
+    <<: *runtime
+    profiles: [setup]
+    network_mode: none
+    volumes:
+      - data:/data
+      - secrets:/run/secrets/sft
+    command: [node, tools/container-initialize.mjs]
+    restart: "no"
+volumes:
+  data:
+  secrets:

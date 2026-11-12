@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "host": "0.0.0.0",
+  "listenScope": "container",
+  "port": 7443,
+  "dataDir": "/data",
+  "certFile": "/run/secrets/sft/server.pem",
+  "keyFile": "/run/secrets/sft/server.key"
+}

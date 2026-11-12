@@ -1,0 +1,16 @@
+# Preserve the independently reproducible G0 probe context.
+**
+!package.json
+!package-lock.json
+!.npmrc
+!dist/
+!dist/server/
+!dist/server/**
+!tools/
+!tools/g0-container-probe.mjs
+**/node_modules
+**/.runtime
+**/*.key
+**/*.pem
+**/*.db*
+**/.env*
