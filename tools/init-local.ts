@@ -133,7 +133,14 @@ export async function initLocal(options: { directory?: string; workerUrl?: URL; 
       const bytes = Buffer.from(password, 'utf8');
       try {
         const credential = await passwords.hash(bytes);
-        try { await database.call('users.create', { username, credential }); }
+        try {
+          const user = await database.call('users.create', { username, credential });
+          const root = await database.call('directories.create', { parentId: null, name: `${username} 的文件` });
+          await database.call('directories.create', { parentId: root.dirId, name: '实验资料' });
+          await database.call('acl.replace', { userId: user.userId, rules: [{ userId: user.userId,
+            resourceKind: 'directory', resourceId: root.dirId, actions: username === 'eve' ? ['LIST', 'READ'] : ['LIST', 'READ', 'WRITE'],
+            effect: 'ALLOW', inherit: true }] });
+        }
         finally { credential.hash.fill(0); credential.salt.fill(0); }
       } finally { bytes.fill(0); }
       accounts.push({ username, password });

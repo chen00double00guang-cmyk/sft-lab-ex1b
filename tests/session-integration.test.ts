@@ -95,6 +95,56 @@ test('disabled account invalidates live sessions and cannot authenticate after r
   assert.equal(fixture.server.stats().authentication.authenticated, 0);
 });
 
+test('real directory requests return authorized roots, paginate, isolate users and enforce live ACL changes', { timeout: 10000 }, async context => {
+  const fixture = await setup(context); if (!fixture) return;
+  const root = await fixture.db.call('directories.create', { parentId: null, name: '中文实验 空间' });
+  for (const name of ['01 空文件', '02 文本', '03 二进制']) await fixture.db.call('directories.create', { parentId: root.dirId, name });
+  const rule = { userId: fixture.user.userId, resourceKind: 'directory' as const, resourceId: root.dirId,
+    actions: ['LIST', 'READ', 'WRITE'] as const, effect: 'ALLOW' as const, inherit: true };
+  await fixture.db.call('acl.replace', { userId: fixture.user.userId, rules: [rule] });
+  const bob = await fixture.db.call('users.create', { username: 'bob', credential });
+  const other = await fixture.db.call('directories.create', { parentId: null, name: 'Bob 私有目录' });
+  await fixture.db.call('acl.replace', { userId: bob.userId, rules: [{ ...rule, userId: bob.userId, resourceId: other.dirId, actions: ['LIST', 'READ'] }] });
+  const aliceClient = fixture.client(); const bobClient = fixture.client();
+  await aliceClient.connect(fixture.options); await bobClient.connect(fixture.options);
+  const alice = await aliceClient.loginPassword('alice', password);
+  const bobs = await bobClient.loginPassword('bob', password);
+  assert.deepEqual(alice.roots, [{ dirId: root.dirId, name: root.name }]);
+  assert.deepEqual(bobs.roots, [{ dirId: other.dirId, name: other.name }]);
+  const first = await aliceClient.listDirectory({ dirId: root.dirId, limit: 1 });
+  assert.equal(first.entries.length, 1); assert.ok(first.nextCursor);
+  const second = await aliceClient.listDirectory({ dirId: root.dirId, limit: 1, cursor: first.nextCursor });
+  assert.notDeepEqual(first.entries, second.entries);
+  assert.equal(aliceClient.snapshot().connectionId, alice.connectionId);
+  await assert.rejects(bobClient.listDirectory({ dirId: root.dirId }), { code: 'RESOURCE_NOT_FOUND' });
+  await assert.rejects(aliceClient.listDirectory({ dirId: other.dirId }), { code: 'RESOURCE_NOT_FOUND' });
+  assert.equal(bobClient.snapshot().state, 'authenticated', 'Business denial must not close another task/session');
+  await fixture.db.call('acl.replace', { userId: fixture.user.userId, rules: [{ ...rule, actions: ['LIST', 'READ'] }] });
+  await assert.rejects(aliceClient.listDirectory({ dirId: root.dirId, cursor: first.nextCursor }), { code: 'CURSOR_EXPIRED' });
+  const refreshed = await aliceClient.listDirectory({ dirId: root.dirId });
+  assert.deepEqual(refreshed.actions, ['LIST', 'READ']);
+  await fixture.db.call('acl.replace', { userId: fixture.user.userId, rules: [] });
+  await assert.rejects(aliceClient.listDirectory({ dirId: root.dirId }), { code: 'RESOURCE_NOT_FOUND' });
+  assert.deepEqual((await bobClient.listDirectory({ dirId: other.dirId })).entries, []);
+});
+
+test('directory input rejects forged identity and paths while unauthenticated requests disclose nothing', { timeout: 10000 }, async context => {
+  const fixture = await setup(context); if (!fixture) return;
+  const socket = await connectVerifiedTls(fixture.options);
+  const wire = new WireConnection(socket, 'client', { onRequest: async (frame, connection) => {
+    await connection.respond(frame, { ...createSuccessMetadata(), nonce: frame.metadata.nonce! });
+  } });
+  context.after(() => wire.close());
+  const before = validateG1Response(await wire.request(MessageType.LIST, { dirId: randomUUID() }), 'server');
+  assert.equal(before.metadata.code, 'AUTH_REQUIRED');
+  await wire.request(MessageType.HELLO, { version: 1, clientName: 'directory test', capabilities: ['password', 'directory_listing'] });
+  await wire.request(MessageType.AUTH_PASSWORD, { username: 'alice', password });
+  await assert.rejects(wire.request(MessageType.LIST, { dirId: randomUUID(), userId: randomUUID() }));
+  const client = fixture.client(); await client.connect(fixture.options); await client.loginPassword('alice', password);
+  await assert.rejects(client.listDirectory({ dirId: '../../etc' }));
+  assert.equal(fixture.server.stats().ready, true);
+});
+
 test('AUTH before HELLO is rejected and unsupported operations do not become fake success', { timeout: 10000 }, async context => {
   const fixture = await setup(context); if (!fixture) return;
   const socket = await connectVerifiedTls(fixture.options);
@@ -108,7 +158,7 @@ test('AUTH before HELLO is rejected and unsupported operations do not become fak
   assert.equal(badState.metadata.code, 'BAD_STATE');
   await wire.request(MessageType.HELLO, { version: 1, clientName: 'test', capabilities: ['password'] });
   await wire.request(MessageType.AUTH_PASSWORD, { username: 'alice', password });
-  const unsupported = validateG1Response(await wire.request(MessageType.LIST, { dirId: randomUUID() }), 'server');
+  const unsupported = validateG1Response(await wire.request(MessageType.UPLOAD_BEGIN, {}), 'server');
   assert.equal(unsupported.metadata.code, 'UNSUPPORTED_OPERATION');
 });
 

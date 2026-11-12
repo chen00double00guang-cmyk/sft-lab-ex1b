@@ -2,11 +2,13 @@ import tls from 'node:tls';
 import type { Socket } from 'node:net';
 import { AuthService, AuthError } from './auth/service.js';
 import { DatabaseClient } from './db/client.js';
+import { DatabaseError } from './db/types.js';
 import { AdmissionController, TokenBucket } from './admission.js';
+import { TransferCoordinator } from './transfers/coordinator.js';
 import { createServerTlsOptions, PasswordService, type ServerIdentity } from '../../../packages/security/src/index.js';
 import { WireConnection } from '../../../packages/transport/src/connection.js';
 import { Heartbeat } from '../../../packages/transport/src/heartbeat.js';
-import { MessageType, ProtocolError, G1_DEFAULT_LIMITS, G1_HEARTBEAT, createSuccessMetadata as successMetadata, validateG1Request, type Frame, type JsonObject } from '../../../packages/protocol/src/index.js';
+import { MessageType, ProtocolError, G1_DEFAULT_LIMITS, G1_HEARTBEAT, createSuccessMetadata as successMetadata, validateG1Request, validateG2Request, type Frame, type JsonObject } from '../../../packages/protocol/src/index.js';
 
 interface Peer {
   id: string; raw: Socket; wire: WireConnection | null; hello: boolean;
@@ -19,6 +21,8 @@ export interface ServerOptions {
   database: DatabaseClient;
   host?: '127.0.0.1' | '::1';
   port?: number;
+  dataDir?: string;
+  hashWorkerUrl?: URL;
   log?: (entry: { event: string; code: string; connectionId?: string }) => void;
 }
 
@@ -29,9 +33,12 @@ const publicErrors: Record<string, string> = {
   SERVER_BUSY: '服务繁忙，请稍后重试。', BAD_STATE: '当前连接状态不允许此操作。',
   UNSUPPORTED_OPERATION: '当前阶段尚未提供此操作。', AUTH_UNAVAILABLE: '身份服务暂不可用，请联系维护者。',
   SERVICE_MAINTENANCE: '服务正在维护，请稍后重试。',
+  RESOURCE_NOT_FOUND: '目录或文件不存在，或当前账号没有访问权限。',
+  CURSOR_INVALID: '列表位置无效，请刷新目录。', CURSOR_EXPIRED: '目录权限或列表位置已变化，请刷新目录。',
+  CATALOG_UNAVAILABLE: '目录服务暂不可用，请联系维护者。',
 };
 
-/** G1 listening service: only HELLO, password login, heartbeat and logout are advertised. */
+/** Listening service advertises only features whose handlers are connected. */
 export class SftServer {
   readonly auth: AuthService;
   private readonly passwords = new PasswordService();
@@ -43,6 +50,7 @@ export class SftServer {
   private startPromise: Promise<{ host: string; port: number }> | null = null;
   private stopping = false;
   private ready = false;
+  private transfers: TransferCoordinator | null = null;
 
   constructor(private readonly options: ServerOptions) {
     this.auth = new AuthService({ database: options.database, passwords: this.passwords,
@@ -63,6 +71,9 @@ export class SftServer {
   private async startListening(): Promise<{ host: string; port: number }> {
     // Startup health check precedes public admission.
     await this.options.database.call('health', {});
+    if (this.options.dataDir) this.transfers = await TransferCoordinator.open({ database: this.options.database,
+      dataDir: this.options.dataDir, ...(this.options.hashWorkerUrl ? { hashWorkerUrl: this.options.hashWorkerUrl } : {}),
+      log: (event, code) => this.log(event, code) });
     if (this.stopping) throw new Error('Server startup cancelled');
     await new Promise<void>((resolve, reject) => {
       const error = (failure: Error): void => { this.server.off('listening', listening); reject(failure); };
@@ -112,7 +123,10 @@ export class SftServer {
     catch { socket.destroy(); return; }
     peer.wire = new WireConnection(socket, 'server', {
       onRequest: frame => this.request(peer, frame),
-      onEvent: () => { throw new ProtocolError('BAD_FRAME', 'No client event is supported before transfer implementation'); },
+      onEvent: frame => {
+        if (!peer.hello || !this.transfers || !peer.wire) throw new ProtocolError('BAD_FRAME', 'Unexpected client event');
+        return this.transfers.event({ connectionId: peer.id, wire: peer.wire, principal: () => this.auth.principal(peer.id) }, frame);
+      },
       onClose: code => { peer.heartbeat?.stop(); this.auth.disconnect(peer.id); peer.controller.abort(); peer.raw.destroy(); this.log('CONNECTION_CLOSED', code, peer.id); },
     });
     this.log('TLS_CONNECTED', 'OK', peer.id);
@@ -122,6 +136,10 @@ export class SftServer {
     const wire = peer.wire;
     if (!wire) return;
     if (!peer.requests.take()) { await wire.respond(frame, this.error('RATE_LIMITED'), { type: MessageType.ERROR }); wire.close('RATE_LIMITED'); return; }
+    if (frame.header.type === MessageType.LIST) { await this.listDirectory(peer, frame); return; }
+    if (peer.hello && this.transfers?.handles(frame.header.type)) {
+      await this.transfers.request({ connectionId: peer.id, wire, principal: () => this.auth.principal(peer.id) }, frame); return;
+    }
     // Known future operations receive an explicit error, not a fabricated success.
     if (![MessageType.HELLO, MessageType.AUTH_PASSWORD, MessageType.PING, MessageType.LOGOUT].some(type => type === frame.header.type)) {
       await wire.respond(frame, this.error(this.auth.principal(peer.id) ? 'UNSUPPORTED_OPERATION' : 'AUTH_REQUIRED'), { type: MessageType.ERROR }); return;
@@ -132,7 +150,7 @@ export class SftServer {
         if (peer.hello) throw new AuthError('INVALID_INPUT');
         peer.hello = true;
         await wire.respond(frame, { ...successMetadata('连接已建立。'), version: 1, connectionId: peer.id,
-          capabilities: ['password'], limits: { ...G1_DEFAULT_LIMITS }, heartbeat: { ...G1_HEARTBEAT } });
+          capabilities: ['password', 'directory_listing'], limits: { ...G1_DEFAULT_LIMITS }, heartbeat: { ...G1_HEARTBEAT } });
         if (!wire.stats().closed) peer.heartbeat = new Heartbeat(wire, 'client');
       } else {
         if (!peer.hello) { await wire.respond(frame, this.error('BAD_STATE'), { type: MessageType.ERROR }); return; }
@@ -143,8 +161,10 @@ export class SftServer {
           frame.metadata.password = '';
           try {
             const principal = await this.auth.loginPassword(peer.id, { username: message.metadata.username, password });
+            const { roots } = await this.options.database.call('catalog.roots', { userId: principal.userId, expectedAuthVersion: principal.authVersion });
+            if (!this.auth.principal(peer.id) || wire.stats().closed) throw new AuthError('CONNECTION_CLOSED');
             this.admission.promote(peer.id);
-            await wire.respond(frame, { ...successMetadata('登录成功。'), user: { userId: principal.userId, username: principal.username }, roots: [], session: { authMethod: 'password', maxConnections: 2 } });
+            await wire.respond(frame, { ...successMetadata('登录成功。'), user: { userId: principal.userId, username: principal.username }, roots, session: { authMethod: 'password', maxConnections: 2 } });
             this.log('AUTHENTICATED', 'OK', peer.id);
           } finally { password.fill(0); }
         } else if (message.type === MessageType.LOGOUT) {
@@ -154,9 +174,36 @@ export class SftServer {
         }
       }
     } catch (error) {
+      if (error instanceof DatabaseError) {
+        await wire.respond(frame, this.error('CATALOG_UNAVAILABLE'), { type: MessageType.ERROR });
+        wire.close('CATALOG_UNAVAILABLE'); return;
+      }
       if (!(error instanceof AuthError)) throw error;
       await wire.respond(frame, this.error(error.code, error.retryAfterMs), { type: MessageType.ERROR });
       if (['SERVICE_MAINTENANCE', 'AUTH_UNAVAILABLE', 'AUTH_TIMEOUT'].includes(error.code)) wire.close(error.code);
+    }
+  }
+
+  private async listDirectory(peer: Peer, frame: Frame): Promise<void> {
+    const wire = peer.wire!;
+    const principal = this.auth.principal(peer.id);
+    if (!peer.hello || !principal) { await wire.respond(frame, this.error('AUTH_REQUIRED'), { type: MessageType.ERROR }); return; }
+    const request = validateG2Request(frame, 'client');
+    if (request.type !== MessageType.LIST) throw new ProtocolError('BAD_FRAME', 'Expected LIST');
+    try {
+      const result = await this.options.database.call('catalog.list', { userId: principal.userId,
+        expectedAuthVersion: principal.authVersion, ...request.metadata });
+      // A logout/revocation while the Worker is replying cannot publish a protected result.
+      if (!this.auth.principal(peer.id) || wire.stats().closed) return;
+      await wire.respond(frame, { ...successMetadata(), dirId: result.dirId, actions: result.actions,
+        entries: result.entries, nextCursor: result.nextCursor });
+    } catch (error) {
+      if (!(error instanceof DatabaseError)) throw error;
+      const code = ['AUTH_REQUIRED', 'RESOURCE_NOT_FOUND', 'CURSOR_INVALID', 'CURSOR_EXPIRED'].includes(error.code)
+        ? error.code : error.code === 'DB_QUEUE_FULL' ? 'SERVER_BUSY' : 'CATALOG_UNAVAILABLE';
+      await wire.respond(frame, this.error(code), { type: MessageType.ERROR });
+      this.log('LIST_REJECTED', code, peer.id);
+      if (code === 'AUTH_REQUIRED' || code === 'CATALOG_UNAVAILABLE') wire.close(code);
     }
   }
 
@@ -170,8 +217,9 @@ export class SftServer {
     try { this.options.log?.({ event, code, ...(connectionId === undefined ? {} : { connectionId }) }); } catch { /* Observational callbacks cannot alter protocol state. */ }
   }
 
-  stats(): { ready: boolean; admission: ReturnType<AdmissionController['stats']>; authentication: ReturnType<AuthService['stats']>; peers: { connectionId: string; hello: boolean; heartbeat: ReturnType<Heartbeat['stats']> | null }[] } {
+  stats(): { ready: boolean; admission: ReturnType<AdmissionController['stats']>; authentication: ReturnType<AuthService['stats']>; transfers: ReturnType<TransferCoordinator['stats']> | null; peers: { connectionId: string; hello: boolean; heartbeat: ReturnType<Heartbeat['stats']> | null }[] } {
     return { ready: this.ready && !this.stopPromise, admission: this.admission.stats(), authentication: this.auth.stats(),
+      transfers: this.transfers?.stats() ?? null,
       peers: [...this.peers.values()].map(peer => ({ connectionId: peer.id, hello: peer.hello, heartbeat: peer.heartbeat?.stats() ?? null })) };
   }
 
@@ -192,6 +240,7 @@ export class SftServer {
       this.auth.close(); this.passwords.close();
       // The listener callback may precede individual socket close handlers.
       await Promise.all([closed, ...peers.map(peer => peer.closed)]);
+      await this.transfers?.close();
       this.ready = false;
       this.log('SERVER_STOPPED', 'OK');
     })();

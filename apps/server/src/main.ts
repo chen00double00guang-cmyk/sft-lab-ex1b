@@ -23,7 +23,7 @@ async function runService(configFile: string): Promise<void> {
   process.on('SIGINT', signal); process.on('SIGTERM', signal);
   try {
     const address = await service.start();
-    process.stdout.write(`${JSON.stringify({ event: 'SERVER_LISTENING', stage: 'G1', ...address })}\n`);
+    process.stdout.write(`${JSON.stringify({ event: 'SERVER_LISTENING', stage: 'G2-upload', ...address })}\n`);
   } catch (error) {
     const wasStopping = stopPromise !== null;
     await stop();
@@ -40,7 +40,7 @@ if (process.argv.length === 4 && process.argv[2] === '--config' && process.argv[
   try { process.stdout.write(JSON.stringify({ stage: 'G1-database', database: await database.call('health', {}) }) + '\n'); }
   finally { await database.close(); }
 } else if (process.argv.length !== 3 || process.argv[2] !== '--preflight') {
-  process.stderr.write('用法：--config <server.json> 启动 G1 身份服务；--preflight / --database-check 执行预检。文件传输尚未实现。\n');
+  process.stderr.write('用法：--config <server.json> 启动目录与上传服务；--preflight / --database-check 执行预检。下载业务正在实现。\n');
   process.exitCode = 2;
 } else {
   const root = resolve(process.env.SFT_DATA_DIR ?? '.runtime/g0-server');
