@@ -36,7 +36,21 @@ export interface DownloadSelection {
   readonly destinationPath: string;
   readonly parentIdentity: NativeFileIdentity;
 }
-export type LocalDownloadState = 'RECEIVING' | 'COMMITTING' | 'LOCAL_COMMITTED' | 'CANCELLED';
+export interface DownloadResumeContext {
+  readonly leaseEpoch: string;
+  readonly createdAtMs: number;
+  readonly expiresAtMs: number;
+}
+export interface DownloadResetIntent {
+  readonly resumeOperationId: string;
+  readonly oldLeaseEpoch: string;
+  readonly newLeaseEpoch: string;
+  readonly oldDurableOffset: number;
+  readonly oldDurablePrefixSha256: string;
+  readonly targetOffset: number;
+  readonly targetPrefixSha256: string;
+}
+export type LocalDownloadState = 'RECEIVING' | 'SUSPENDED' | 'RESETTING' | 'COMMITTING' | 'LOCAL_COMMITTED' | 'CANCELLED';
 export interface LocalDownloadSnapshot {
   readonly state: LocalDownloadState;
   readonly receivedBytes: number;
@@ -45,9 +59,13 @@ export interface LocalDownloadSnapshot {
   readonly receipt: ReceiptProof | null;
   readonly receiptAcknowledged: boolean;
   readonly expiresAtMs: number;
+  readonly leaseEpoch: string | null;
+  readonly createdAtMs: number | null;
+  readonly lastProgressAtMs: number | null;
+  readonly resetIntent: Readonly<DownloadResetIntent> | null;
 }
 interface Manifest {
-  schemaVersion: 1;
+  schemaVersion: 2;
   binding: DownloadBinding;
   destinationName: string;
   parentIdentity: NativeFileIdentity;
@@ -59,11 +77,16 @@ interface Manifest {
   receiptId: string | null;
   receiptAcknowledged: boolean;
   expiresAtMs: number;
+  leaseEpoch: string | null;
+  createdAtMs: number | null;
+  lastProgressAtMs: number | null;
+  resetIntent: DownloadResetIntent | null;
 }
 interface Directory { path: string; file: FileHandle; identity: NativeFileIdentity; private: boolean }
 const chunkBytes = 64 * 1024;
 const maxQueued = 16;
 const manifestLimit = 16 * 1024;
+const dayMs = 24 * 60 * 60 * 1000;
 const emptyHash = createHash('sha256').digest('hex');
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const hashPattern = /^[0-9a-f]{64}$/;
@@ -276,6 +299,7 @@ function validateBinding(value: unknown): DownloadBinding {
     || ![data.profileId, data.userId, data.transferId, data.clientOperationId, data.objectId].every(isUuid)
     || typeof data.serverIdentity !== 'string' || !hashPattern.test(data.serverIdentity)
     || typeof data.sha256 !== 'string' || !hashPattern.test(data.sha256) || !safeSize(data.size)
+    || (data.size === 0 && data.sha256 !== emptyHash)
     || typeof data.version !== 'string' || !/^[1-9][0-9]{0,19}$/.test(data.version)
     || BigInt(data.version) > 0xffffffffffffffffn) fail('LOCAL_BAD_INPUT');
   return Object.freeze({ profileId: data.profileId, serverIdentity: data.serverIdentity, userId: data.userId,
@@ -286,18 +310,52 @@ function proof(record: Manifest): ReceiptProof | null {
   return record.receiptId ? { receiptId: record.receiptId, objectId: record.binding.objectId,
     version: record.binding.version, size: String(record.binding.size), sha256: record.binding.sha256 } : null;
 }
+const manifestV1Keys = ['binding', 'destinationName', 'durableOffset', 'durablePrefixSha256', 'expiresAtMs', 'parentIdentity',
+  'partIdentity', 'receiptAcknowledged', 'receiptId', 'receivedBytes', 'schemaVersion', 'state'];
+const manifestV2Keys = [...manifestV1Keys, 'leaseEpoch', 'createdAtMs', 'lastProgressAtMs', 'resetIntent'];
+function exactKeys(value: unknown, keys: readonly string[]): boolean {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).sort().join(',') === [...keys].sort().join(',');
+}
+function timestamp(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+function epoch(value: unknown): value is string {
+  return typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= 0xffffffffffffffffn;
+}
+function validLifetime(createdAtMs: unknown, lastProgressAtMs: unknown, expiresAtMs: number): boolean {
+  return timestamp(createdAtMs) && timestamp(lastProgressAtMs) && lastProgressAtMs >= createdAtMs
+    && expiresAtMs > lastProgressAtMs && expiresAtMs - createdAtMs <= 7 * dayMs
+    && expiresAtMs - lastProgressAtMs <= dayMs;
+}
+function validateResetIntent(record: Manifest): void {
+  const intent = record.resetIntent;
+  if (record.state !== 'RESETTING') { if (intent !== null) fail('LOCAL_UNSAFE'); return; }
+  if (!exactKeys(intent, ['resumeOperationId', 'oldLeaseEpoch', 'newLeaseEpoch', 'oldDurableOffset',
+    'oldDurablePrefixSha256', 'targetOffset', 'targetPrefixSha256']) || intent === null
+    || record.leaseEpoch === null || !isUuid(intent.resumeOperationId) || !epoch(intent.oldLeaseEpoch) || !epoch(intent.newLeaseEpoch)
+    || intent.oldLeaseEpoch !== record.leaseEpoch || BigInt(intent.newLeaseEpoch) <= BigInt(intent.oldLeaseEpoch)
+    || !safeSize(intent.oldDurableOffset) || intent.oldDurableOffset !== record.durableOffset
+    || intent.oldDurablePrefixSha256 !== record.durablePrefixSha256 || !safeSize(intent.targetOffset)
+    || intent.targetOffset > intent.oldDurableOffset || typeof intent.targetPrefixSha256 !== 'string'
+    || !hashPattern.test(intent.targetPrefixSha256) || (intent.targetOffset === 0 && intent.targetPrefixSha256 !== emptyHash)
+    || (intent.targetOffset === intent.oldDurableOffset && intent.targetPrefixSha256 !== intent.oldDurablePrefixSha256)) fail('LOCAL_UNSAFE');
+}
 function parseManifest(bytes: Uint8Array, selection: DownloadSelection, expected: DownloadBinding): Manifest {
   try {
     const data = parseStrictJson(bytes, { maxBytes: manifestLimit, maxDepth: 4, maxNodes: 64 });
-    if (Object.keys(data).sort().join(',') !== 'binding,destinationName,durableOffset,durablePrefixSha256,expiresAtMs,parentIdentity,partIdentity,receiptAcknowledged,receiptId,receivedBytes,schemaVersion,state'
-      || data.schemaVersion !== 1 || data.destinationName !== basename(selection.destinationPath)
+    const legacy = data.schemaVersion === 1;
+    if ((!legacy && data.schemaVersion !== 2) || !exactKeys(data, legacy ? manifestV1Keys : manifestV2Keys)
+      || data.destinationName !== basename(selection.destinationPath)
       || !isIdentity(data.parentIdentity) || !sameInode(data.parentIdentity, selection.parentIdentity)
       || !isIdentity(data.partIdentity) || typeof data.state !== 'string'
-      || !['RECEIVING', 'COMMITTING', 'LOCAL_COMMITTED', 'CANCELLED'].includes(data.state)
+      || !(legacy ? ['RECEIVING', 'COMMITTING', 'LOCAL_COMMITTED', 'CANCELLED']
+        : ['RECEIVING', 'SUSPENDED', 'RESETTING', 'COMMITTING', 'LOCAL_COMMITTED', 'CANCELLED']).includes(data.state)
       || typeof data.receivedBytes !== 'number' || !safeSize(data.receivedBytes)
       || typeof data.durableOffset !== 'number' || !safeSize(data.durableOffset)
       || data.durableOffset > data.receivedBytes || data.receivedBytes > expected.size
       || typeof data.durablePrefixSha256 !== 'string' || !hashPattern.test(data.durablePrefixSha256)
+      || (data.durableOffset === 0 && data.durablePrefixSha256 !== emptyHash)
       || (data.receiptId !== null && !isUuid(data.receiptId)) || typeof data.receiptAcknowledged !== 'boolean'
       || typeof data.expiresAtMs !== 'number' || !Number.isSafeInteger(data.expiresAtMs) || data.expiresAtMs <= 0) fail('LOCAL_UNSAFE');
     const binding = validateBinding(data.binding);
@@ -306,7 +364,17 @@ function parseManifest(bytes: Uint8Array, selection: DownloadSelection, expected
       && (data.receiptId === null || data.receivedBytes !== expected.size || data.durableOffset !== expected.size
         || data.durablePrefixSha256 !== expected.sha256)) fail('LOCAL_UNSAFE');
     if (data.receiptAcknowledged && data.state !== 'LOCAL_COMMITTED') fail('LOCAL_UNSAFE');
-    return data as unknown as Manifest;
+    if (data.receiptId !== null && !['COMMITTING', 'LOCAL_COMMITTED', 'CANCELLED'].includes(data.state)) fail('LOCAL_UNSAFE');
+    // A cancelled attempt may retain an allocated receipt ID even when its
+    // COMMITTING intent failed before rename. It never exposes a receipt proof.
+    const record = { ...data, schemaVersion: 2, binding, ...(legacy ? {
+      leaseEpoch: null, createdAtMs: null, lastProgressAtMs: null, resetIntent: null,
+    } : {}) } as unknown as Manifest;
+    const unknownContext = record.leaseEpoch === null && record.createdAtMs === null && record.lastProgressAtMs === null;
+    if (!unknownContext && (!epoch(record.leaseEpoch) || !validLifetime(record.createdAtMs, record.lastProgressAtMs, record.expiresAtMs))) fail('LOCAL_UNSAFE');
+    if (unknownContext && ['SUSPENDED', 'RESETTING'].includes(record.state)) fail('LOCAL_UNSAFE');
+    validateResetIntent(record);
+    return record;
   } catch (error) {
     if (error instanceof LocalFileError) throw error;
     fail('LOCAL_UNSAFE');
@@ -334,6 +402,8 @@ export class LocalDownload {
   private cancelPending: Promise<LocalDownloadSnapshot> | undefined;
   private closePending: Promise<void> | undefined;
   private faulted = false;
+  /** A visible mutation may not have become durable. Only close/reopen can resolve it. */
+  private persistenceFaulted = false;
   private rolling: Hash = createHash('sha256');
   private observed: FileIdentity | undefined;
   private hasher: LocalFileHasher = defaultHasher;
@@ -399,12 +469,19 @@ export class LocalDownload {
     finally { await Promise.allSettled([workspace?.file.close(), parent?.file.close()]); }
   }
 
-  static async create(options: DownloadSelection & { binding: DownloadBinding; expiresAtMs?: number; hash?: LocalFileHasher }): Promise<LocalDownload> {
+  static async create(options: DownloadSelection & { binding: DownloadBinding; expiresAtMs?: number;
+    resumeContext?: DownloadResumeContext; hash?: LocalFileHasher }): Promise<LocalDownload> {
     let parent: Directory | undefined, workspace: Directory | undefined, part: FileHandle | undefined;
     try {
       const destinationPath = checkPath(options.destinationPath); checkName(basename(destinationPath));
       if (!isIdentity(options.parentIdentity)) fail('LOCAL_BAD_INPUT');
-      const binding = validateBinding(options.binding), expiresAtMs = options.expiresAtMs ?? Date.now() + 24 * 60 * 60 * 1000;
+      const binding = validateBinding(options.binding), suppliedContext = options.resumeContext, hasher = options.hash ?? defaultHasher;
+      if (typeof hasher !== 'function' || (suppliedContext !== undefined && (!exactKeys(suppliedContext, ['leaseEpoch', 'createdAtMs', 'expiresAtMs'])
+        || !epoch(suppliedContext.leaseEpoch) || !timestamp(suppliedContext.expiresAtMs)
+        || !validLifetime(suppliedContext.createdAtMs, suppliedContext.createdAtMs, suppliedContext.expiresAtMs)
+        || (options.expiresAtMs !== undefined && options.expiresAtMs !== suppliedContext.expiresAtMs)))) fail('LOCAL_BAD_INPUT');
+      const context = suppliedContext === undefined ? undefined : Object.freeze({ ...suppliedContext });
+      const expiresAtMs = context?.expiresAtMs ?? options.expiresAtMs ?? Date.now() + dayMs;
       if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0) fail('LOCAL_BAD_INPUT');
       const selection = { destinationPath, parentIdentity: Object.freeze({ ...options.parentIdentity }) };
       parent = await openDirectory(dirname(destinationPath), selection.parentIdentity);
@@ -417,12 +494,14 @@ export class LocalDownload {
       const stat = await checkNamedFile(join(workspacePath, 'content.part'), part, undefined, true);
       if (stat.nlink !== 1n || stat.size !== 0n || String(stat.dev) !== parent.identity.dev) fail('LOCAL_UNSAFE');
       await part.sync(); await workspace.file.sync();
-      const record: Manifest = { schemaVersion: 1, binding, destinationName: basename(destinationPath),
+      const record: Manifest = { schemaVersion: 2, binding, destinationName: basename(destinationPath),
         parentIdentity: selection.parentIdentity, partIdentity: inode(stat), state: 'RECEIVING', receivedBytes: 0,
-        durableOffset: 0, durablePrefixSha256: emptyHash, receiptId: null, receiptAcknowledged: false, expiresAtMs };
+        durableOffset: 0, durablePrefixSha256: emptyHash, receiptId: null, receiptAcknowledged: false, expiresAtMs,
+        leaseEpoch: context?.leaseEpoch ?? null, createdAtMs: context?.createdAtMs ?? null,
+        lastProgressAtMs: context?.createdAtMs ?? null, resetIntent: null };
       const result = new LocalDownload(selection, parent, workspace, part, record);
       result.observed = identity(stat);
-      result.hasher = options.hash ?? defaultHasher;
+      result.hasher = hasher;
       await result.persist(record); return result;
     } catch (error) {
       await Promise.allSettled([parent?.file.close(), workspace?.file.close(), part?.close()]);
@@ -439,7 +518,8 @@ export class LocalDownload {
     try {
       const destinationPath = checkPath(selection.destinationPath); checkName(basename(destinationPath));
       if (!isIdentity(selection.parentIdentity)) fail('LOCAL_BAD_INPUT');
-      const binding = validateBinding(expected);
+      const binding = validateBinding(expected), hasher = options.hash ?? defaultHasher;
+      if (typeof hasher !== 'function') fail('LOCAL_BAD_INPUT');
       const trusted = { destinationPath, parentIdentity: Object.freeze({ ...selection.parentIdentity }) };
       parent = await openDirectory(dirname(destinationPath), trusted.parentIdentity);
       workspace = await openDirectory(join(parent.path, `.sft-${binding.transferId}`), undefined, true);
@@ -462,7 +542,7 @@ export class LocalDownload {
       await checkNamedFile(join(workspace.path, 'content.part'), part, record.partIdentity, true);
       const result = new LocalDownload(trusted, parent, workspace, part, record);
       result.manifestIdentity = stateIdentity;
-      result.hasher = options.hash ?? defaultHasher;
+      result.hasher = hasher;
       if (!await result.existingFinal()) fail('LOCAL_RECOVERY_REQUIRED');
       await result.finishExisting(result.hasher);
       return result;
@@ -476,13 +556,20 @@ export class LocalDownload {
     return Object.freeze({ state: this.record.state, receivedBytes: this.record.receivedBytes,
       durableOffset: this.record.durableOffset, durablePrefixSha256: this.record.durablePrefixSha256,
       receipt: this.record.state === 'LOCAL_COMMITTED' ? Object.freeze(proof(this.record)!) : null,
-      receiptAcknowledged: this.record.receiptAcknowledged, expiresAtMs: this.record.expiresAtMs });
+      receiptAcknowledged: this.record.receiptAcknowledged, expiresAtMs: this.record.expiresAtMs,
+      leaseEpoch: this.record.leaseEpoch, createdAtMs: this.record.createdAtMs, lastProgressAtMs: this.record.lastProgressAtMs,
+      resetIntent: this.record.resetIntent === null ? null : Object.freeze({ ...this.record.resetIntent }) });
   }
-  private run<T>(action: () => Promise<T>, reserved = false): Promise<T> {
+  private run<T>(action: () => Promise<T>, reserved = false, closeOnly = false): Promise<T> {
     if (this.closed || (this.closing && !reserved)) return Promise.reject(new LocalFileError('LOCAL_CLOSED'));
+    if (this.persistenceFaulted && !closeOnly) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
     if (!reserved && this.queued >= maxQueued) return Promise.reject(new LocalFileError('LOCAL_BUSY'));
     if (!reserved) this.queued++;
-    const result = this.tail.then(action).catch((error: unknown) => { throw translate(error); });
+    const result = this.tail.then(() => {
+      // Already queued work must not overwrite a preceding uncertain rename/link.
+      if (this.persistenceFaulted && !closeOnly) fail('LOCAL_RECOVERY_REQUIRED');
+      return action();
+    }).catch((error: unknown) => { throw translate(error); });
     this.tail = result.then(() => undefined, () => undefined);
     return result.finally(() => { if (!reserved) this.queued--; });
   }
@@ -501,6 +588,7 @@ export class LocalDownload {
 
   /** Admitted synchronously so FINISH cannot overtake queued DATA. */
   write(offset: number, bytes: Uint8Array): Promise<number> {
+    if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
     if (this.cancellationRequested) return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
     if (!safeSize(offset) || !(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > chunkBytes
       || offset + bytes.byteLength > this.record.binding.size) return Promise.reject(new LocalFileError('LOCAL_BAD_INPUT'));
@@ -526,6 +614,7 @@ export class LocalDownload {
   }
 
   checkpoint(): Promise<LocalDownloadSnapshot> {
+    if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
     if (this.cancellationRequested) return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
     return this.run(async () => {
       this.receiving();
@@ -539,6 +628,7 @@ export class LocalDownload {
   }
 
   publish(options: { hash?: LocalFileHasher } = {}): Promise<ReceiptProof> {
+    if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
     if (this.cancellationRequested && this.record.state !== 'LOCAL_COMMITTED') return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
     return this.run(async () => {
       if (this.record.state === 'LOCAL_COMMITTED') return proof(this.record)!;
@@ -561,19 +651,22 @@ export class LocalDownload {
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !await this.existingFinal()) throw error;
       }
-      await this.parent.file.sync();
-      const linked = await this.checkedPart();
-      // link() changes ctime/nlink; content length and mtime must still match
-      // the fully verified and synchronized inode.
-      if (linked.size !== before.size || linked.mtimeNs !== before.mtimeNs || linked.nlink !== 2n) fail('LOCAL_CHANGED');
-      if (!await this.existingFinal()) fail('LOCAL_CHANGED');
-      await this.persist({ ...this.record, state: 'LOCAL_COMMITTED' });
-      return proof(this.record)!;
+      try {
+        await this.parent.file.sync();
+        const linked = await this.checkedPart();
+        // link() changes ctime/nlink; content length and mtime must still match
+        // the fully verified and synchronized inode.
+        if (linked.size !== before.size || linked.mtimeNs !== before.mtimeNs || linked.nlink !== 2n) fail('LOCAL_CHANGED');
+        if (!await this.existingFinal()) fail('LOCAL_CHANGED');
+        await this.persist({ ...this.record, state: 'LOCAL_COMMITTED' });
+        return proof(this.record)!;
+      } catch (error) { this.persistenceFaulted = true; throw error; }
     });
   }
 
   /** Cancellation and publication share one queue. Successful publication always wins over later cancel. */
   cancel(): Promise<LocalDownloadSnapshot> {
+    if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
     if (this.cancelPending) return this.cancelPending;
     if (this.closing || this.closed) return Promise.reject(new LocalFileError('LOCAL_CLOSED'));
     this.cancellationRequested = true;
@@ -593,7 +686,8 @@ export class LocalDownload {
         if (stat.nlink !== 1n) fail('LOCAL_UNSAFE');
         await fs.unlink(partPath);
       }
-      await this.workspace.file.sync(); return this.snapshot();
+      try { await this.workspace.file.sync(); return this.snapshot(); }
+      catch (error) { this.persistenceFaulted = true; throw error; }
     }, true);
     this.cancelPending = pending;
     void pending.catch(() => { this.cancelPending = undefined; });
@@ -616,7 +710,7 @@ export class LocalDownload {
       const results = await Promise.allSettled([this.part.close(), this.workspace.file.close(), this.parent.file.close()]);
       const error = results.find(result => result.status === 'rejected');
       if (error?.status === 'rejected') throw error.reason;
-    }, true);
+    }, true, true);
     return this.closePending;
   }
 
@@ -643,16 +737,19 @@ export class LocalDownload {
     return true;
   }
   private async finishExisting(hasher: LocalFileHasher): Promise<ReceiptProof> {
-    const before = await this.checkedPart(); await this.verifyContent(before, hasher);
-    if (!await this.existingFinal()) fail('LOCAL_CHANGED');
-    await this.parent.file.sync();
-    unchanged(before, await this.checkedPart());
-    await this.persist({ ...this.record, state: 'LOCAL_COMMITTED', durableOffset: this.record.binding.size,
-      durablePrefixSha256: this.record.binding.sha256 });
-    return proof(this.record)!;
+    try {
+      const before = await this.checkedPart(); await this.verifyContent(before, hasher);
+      if (!await this.existingFinal()) fail('LOCAL_CHANGED');
+      await this.parent.file.sync();
+      unchanged(before, await this.checkedPart());
+      await this.persist({ ...this.record, state: 'LOCAL_COMMITTED', durableOffset: this.record.binding.size,
+        durablePrefixSha256: this.record.binding.sha256 });
+      return proof(this.record)!;
+    } catch (error) { this.persistenceFaulted = true; throw error; }
   }
 
   private async persist(next: Manifest): Promise<void> {
+    if (this.persistenceFaulted) fail('LOCAL_RECOVERY_REQUIRED');
     await checkDirectory(this.parent); await checkDirectory(this.workspace);
     const path = join(this.workspace.path, 'state.json');
     if (this.manifestIdentity) {
@@ -666,23 +763,28 @@ export class LocalDownload {
     if (bytes.length > manifestLimit) fail('LOCAL_BAD_INPUT');
     const temporaryPath = join(this.workspace.path, `.state-${randomUUID()}.tmp`);
     const temporary = await fs.open(temporaryPath, newFlags, 0o600);
+    let visible = false;
     try {
-      let offset = 0;
-      while (offset < bytes.length) {
-        const { bytesWritten } = await temporary.write(bytes, offset, bytes.length - offset, offset);
-        if (bytesWritten <= 0 || bytesWritten > bytes.length - offset) fail('LOCAL_IO'); offset += bytesWritten;
+      try {
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesWritten } = await temporary.write(bytes, offset, bytes.length - offset, offset);
+          if (bytesWritten <= 0 || bytesWritten > bytes.length - offset) fail('LOCAL_IO'); offset += bytesWritten;
+        }
+        await temporary.sync(); await checkDirectory(this.workspace);
+        if (this.manifestIdentity) await fs.rename(temporaryPath, path);
+        else await fs.link(temporaryPath, path);
+        visible = true;
+        // Retain the new inode even if subsequent validation or sync fails.
+        this.manifestIdentity = inode(await temporary.stat({ bigint: true }));
+        await fs.unlink(temporaryPath).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
+        await checkNamedFile(path, temporary, this.manifestIdentity, true);
+        await this.workspace.file.sync();
+      } finally {
+        try { await temporary.close(); }
+        finally { bytes.fill(0); await fs.unlink(temporaryPath).catch(() => undefined); }
       }
-      await temporary.sync(); await checkDirectory(this.workspace);
-      if (this.manifestIdentity) await fs.rename(temporaryPath, path);
-      else await fs.link(temporaryPath, path);
-      // Record the new inode immediately, even if the following fsync fails.
-      this.manifestIdentity = inode(await temporary.stat({ bigint: true }));
-      await fs.unlink(temporaryPath).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
-      await checkNamedFile(path, temporary, this.manifestIdentity, true);
-      await this.workspace.file.sync(); this.record = next;
-    } finally {
-      await temporary.close();
-      await fs.unlink(temporaryPath).catch(() => undefined);
-    }
+      this.record = next;
+    } catch (error) { if (visible) this.persistenceFaulted = true; throw error; }
   }
 }

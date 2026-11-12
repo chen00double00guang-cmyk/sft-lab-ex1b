@@ -307,7 +307,7 @@ test('injected Worker hasher receives a dedicated read-only handle and false siz
   }
 });
 
-test('checkpoint sync failure does not acknowledge bytes, and a retry can replace the already-renamed state', async context => {
+test('checkpoint sync failure does not acknowledge bytes and requires reopening after an uncertain rename', async context => {
   const setup = await fixture(context), bytes = Buffer.from('durable retry'), entry = await setup.download(bytes);
   await feed(entry.local, bytes);
   const file = internals(entry.local).workspace.file, original = file.sync;
@@ -318,8 +318,11 @@ test('checkpoint sync failure does not acknowledge bytes, and a retry can replac
   });
   await assert.rejects(entry.local.checkpoint(), { code: 'LOCAL_IO' });
   assert.equal(entry.local.snapshot().durableOffset, 0);
-  assert.equal((await entry.local.checkpoint()).durableOffset, bytes.length);
-  assert.equal((await entry.local.publish()).sha256, digest(bytes));
+  // A renamed state may already be durable. This instance must not overwrite it from stale memory.
+  await assert.rejects(entry.local.checkpoint(), { code: 'LOCAL_RECOVERY_REQUIRED' });
+  await assert.rejects(entry.local.publish(), { code: 'LOCAL_RECOVERY_REQUIRED' });
+  await entry.local.close();
+  assert.equal(JSON.parse(await fs.readFile(entry.statePath, 'utf8')).durableOffset, bytes.length);
 });
 
 test('post-link directory-sync failure never permits deletion and durable intent recovers with the same receipt', async context => {
@@ -335,8 +338,7 @@ test('post-link directory-sync failure never permits deletion and durable intent
   assert.deepEqual(await fs.readFile(entry.selection.destinationPath), bytes);
   const intent = JSON.parse(await fs.readFile(entry.statePath, 'utf8'));
   assert.equal(intent.state, 'COMMITTING'); assert.equal(entry.local.snapshot().receipt, null);
-  const resolved = await entry.local.cancel();
-  assert.equal(resolved.state, 'LOCAL_COMMITTED'); assert.equal(resolved.receipt!.receiptId, intent.receiptId);
+  await assert.rejects(entry.local.cancel(), { code: 'LOCAL_RECOVERY_REQUIRED' });
   assert.deepEqual(await fs.readFile(entry.selection.destinationPath), bytes);
   // Simulate restart at the same already-durable intent, before the completion
   // record could be persisted. Only receipt recovery is supported here.
@@ -346,7 +348,7 @@ test('post-link directory-sync failure never permits deletion and durable intent
   assert.equal(JSON.parse(await fs.readFile(entry.statePath, 'utf8')).state, 'LOCAL_COMMITTED');
 });
 
-test('failed cancellation establishes a barrier and a later retry cleans only the partial', async context => {
+test('failed cancellation establishes a barrier and cleanup rereads the durable tombstone after close', async context => {
   const setup = await fixture(context), entry = await setup.download(Buffer.from('cancel'));
   const file = internals(entry.local).workspace.file, sync = file.sync;
   let failed = false;
@@ -355,13 +357,14 @@ test('failed cancellation establishes a barrier and a later retry cleans only th
     return Reflect.apply(sync, file, []);
   });
   await assert.rejects(entry.local.cancel(), { code: 'LOCAL_IO' });
-  await assert.rejects(entry.local.publish(), { code: 'LOCAL_CANCELLED' });
-  assert.equal((await entry.local.cancel()).state, 'CANCELLED');
-  await assert.rejects(fs.stat(entry.partPath), { code: 'ENOENT' });
+  await assert.rejects(entry.local.publish(), { code: 'LOCAL_RECOVERY_REQUIRED' });
+  await assert.rejects(entry.local.cancel(), { code: 'LOCAL_RECOVERY_REQUIRED' });
   assert.equal(JSON.parse(await fs.readFile(entry.statePath, 'utf8')).state, 'CANCELLED');
+  await entry.local.close(); await LocalDownload.cleanupTerminal(entry.selection, entry.binding);
+  await assert.rejects(fs.stat(entry.partPath), { code: 'ENOENT' });
 });
 
-test('cancellation retries sync after an already-unlinked partial without treating its zero-link descriptor as unsafe', async context => {
+test('cleanup after an uncertain cancellation unlink never reuses its zero-link descriptor', async context => {
   const setup = await fixture(context), entry = await setup.download(Buffer.from('cancel after unlink'));
   const file = internals(entry.local).workspace.file, sync = file.sync;
   let count = 0;
@@ -371,8 +374,10 @@ test('cancellation retries sync after an already-unlinked partial without treati
   });
   await assert.rejects(entry.local.cancel(), { code: 'LOCAL_IO' });
   await assert.rejects(fs.stat(entry.partPath), { code: 'ENOENT' });
-  assert.equal((await entry.local.cancel()).state, 'CANCELLED');
-  await assert.rejects(entry.local.publish(), { code: 'LOCAL_CANCELLED' });
+  await assert.rejects(entry.local.cancel(), { code: 'LOCAL_RECOVERY_REQUIRED' });
+  await assert.rejects(entry.local.publish(), { code: 'LOCAL_RECOVERY_REQUIRED' });
+  await entry.local.close(); await LocalDownload.cleanupTerminal(entry.selection, entry.binding);
+  await assert.rejects(fs.stat(entry.workspace), { code: 'ENOENT' });
 });
 
 test('post-verification modification during intent persistence prevents publication', async context => {
@@ -389,7 +394,7 @@ test('post-verification modification during intent persistence prevents publicat
   await assert.rejects(fs.stat(entry.selection.destinationPath), { code: 'ENOENT' });
 });
 
-test('post-link cancellation recovery reuses the injected bounded hash executor', async context => {
+test('post-link recovery reopens with the injected bounded hash executor', async context => {
   const setup = await fixture(context), bytes = Buffer.from('recover in worker'), entry = await setup.download(bytes);
   await feed(entry.local, bytes);
   const file = internals(entry.local).parent.file, sync = file.sync; let failed = false, scans = 0;
@@ -397,11 +402,15 @@ test('post-link cancellation recovery reuses the injected bounded hash executor'
     if (!failed) { failed = true; throw new Error('post-link sync failure'); }
     return Reflect.apply(sync, file, []);
   });
-  await assert.rejects(entry.local.publish({ hash: async file => {
+  const hasher = async (file: FileHandle) => {
     scans++;
     try { return await hashFile(file); } finally { await file.close(); }
-  } }), { code: 'LOCAL_IO' });
-  assert.equal((await entry.local.cancel()).state, 'LOCAL_COMMITTED');
+  };
+  await assert.rejects(entry.local.publish({ hash: hasher }), { code: 'LOCAL_IO' });
+  await assert.rejects(entry.local.cancel(), { code: 'LOCAL_RECOVERY_REQUIRED' });
+  await entry.local.close();
+  const recovered = setup.keep(await LocalDownload.reopenCommitted(entry.selection, entry.binding, { hash: hasher }));
+  assert.equal(recovered.snapshot().state, 'LOCAL_COMMITTED');
   assert.equal(scans, 2);
 });
 
