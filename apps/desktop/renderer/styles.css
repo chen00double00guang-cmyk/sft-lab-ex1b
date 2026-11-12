@@ -96,3 +96,49 @@ h2 { font-size: 14px; font-weight: 600; margin: 0; }
   .runtime-details dl { margin-top: 15px; gap: 12px; grid-template-columns: repeat(4, 1fr); }
 }
 @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+.connection-pill.connected { background: #eaf3e9; color: #367052; border-color: #cddfce; }
+.connection-section { margin-top: 27px; }
+.connection-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 17px; align-items: stretch; }
+.connection-card { min-width: 0; padding: 22px; border: 1px solid #dfe7dc; border-radius: 13px; background: #fff; }
+.step-heading { display: flex; align-items: center; gap: 10px; }
+.step-heading > span { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; font-size: 10px; color: #567a61; background: #edf4ea; font-variant-numeric: tabular-nums; }
+.step-heading h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.profile-summary { display: flex; flex-direction: column; gap: 9px; margin-top: 21px; padding: 18px 15px; border-radius: 8px; background: #f7f9f4; border: 1px solid #e9ede3; }
+.profile-summary strong { font-size: 14px; font-weight: 550; overflow-wrap: anywhere; }
+.profile-summary > span { font-size: 12px; color: #5f7867; font-variant-numeric: tabular-nums; }
+.profile-summary small { font-size: 10px; color: #8c9a85; line-height: 1.6; }
+.profile-summary.empty { border-style: dashed; }
+.profile-summary.empty strong { color: #7b8d7c; }
+.button-row { display: flex; align-items: center; flex-wrap: wrap; gap: 11px; margin-top: 18px; }
+.helper-text { color: #8a9881; font-size: 10px; line-height: 1.8; margin: 13px 0 0; }
+.login-form { margin-top: 18px; }
+.login-form label { display: block; color: #6d7e6c; font-size: 11px; margin: 13px 0 7px; }
+.login-form input { display: block; width: 100%; padding: 10px 11px; border: 1px solid #dce4d7; border-radius: 6px; background: #fcfdfb; color: #2e4938; font: inherit; font-size: 12px; }
+.login-form input::placeholder { color: #a6b09e; }
+.login-form input:focus-visible { outline: 2px solid #91c3b3; outline-offset: 1px; }
+.login-form input:disabled { opacity: .55; }
+.form-note { font-size: 10px; color: #91a087; }
+.login-placeholder { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 217px; color: #91a18b; text-align: center; }
+.login-placeholder svg { width: 35px; height: 35px; margin: 12px 0 16px; color: #9db69b; stroke-width: 1.1; }
+.login-placeholder strong { font-size: 13px; font-weight: 500; color: #7f9278; }
+.login-placeholder p { font-size: 10px; line-height: 1.8; max-width: 210px; }
+.account-summary { display: grid; grid-template-columns: 43px 1fr; gap: 0 12px; margin-top: 24px; }
+.account-avatar { width: 43px; height: 43px; display: grid; place-items: center; border-radius: 50%; background: #e7f0e3; color: #4b7551; font-size: 19px; }
+.account-summary > div:nth-child(2) { display: flex; flex-direction: column; justify-content: center; gap: 8px; min-width: 0; }
+.account-summary strong { font-size: 14px; font-weight: 550; overflow-wrap: anywhere; }
+.account-summary > div > span { font-size: 10px; color: #83957c; }
+.account-summary > p, .account-summary .root-list, .account-summary .button-row { grid-column: 1 / -1; }
+.account-summary > p { font-size: 11px; color: #8a9b81; margin: 20px 0 9px; }
+.root-list { display: flex; gap: 6px; flex-wrap: wrap; }
+.root-list > span { padding: 5px 9px; border-radius: 5px; background: #f1f5ed; font-size: 11px; color: #658257; overflow-wrap: anywhere; }
+.diagnostics { margin-top: 19px; border: 1px solid #dfe6d9; padding: 14px 17px; border-radius: 9px; color: #86947b; font-size: 10px; }
+.diagnostics summary { cursor: pointer; color: #788c70; font-size: 11px; }
+.diagnostics dl { display: flex; flex-wrap: wrap; gap: 17px 24px; margin: 16px 0; }
+.diagnostics dt { color: #90a085; font-size: 9px; }
+.diagnostics dd { margin: 5px 0 0; color: #617953; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.local-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 7px 15px; }
+.local-tools > span { font-size: 10px; overflow-wrap: anywhere; }
+.diagnostics p { line-height: 1.8; color: #94a08a; }
+.diagnostic-code { display: inline-block; margin-left: 10px; font-size: 9px; opacity: .7; }
+.status-card > strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1050px) { .connection-card { padding: 17px; } .connection-grid { gap: 12px; } .hero > p { max-width: 540px; } }

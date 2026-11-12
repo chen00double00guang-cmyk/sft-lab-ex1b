@@ -11,23 +11,37 @@ import {
   type UtilityProcess,
 } from "electron";
 import { randomUUID } from "node:crypto";
-import { lstat, readFile, readdir, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, readFile, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadClientProfile, type ClientProfile } from "../../../packages/config/src/config.js";
+import { terminateOwnedAgent, type TerminationResult } from "./agent-termination.js";
 import {
   IPC,
+  actionError,
+  emptySession,
   isAgentStatusMessage,
+  validCredentials,
+  type ActionResult,
+  type AgentReply,
+  type AgentRequest,
   type AgentRuntime,
   type FileSelection,
+  type ProfileResult,
+  type ProfileSummary,
   type RuntimeSnapshot,
   type SelectionResult,
+  type SmokeBootstrap,
 } from "./shared.js";
 
 const APP_URL = "app://bundle/index.html";
 const APP_ORIGIN = "app://bundle";
 const outputDirectory = path.dirname(fileURLToPath(import.meta.url));
 const rendererDirectory = path.join(outputDirectory, "renderer");
-const smokeMode = process.env.SFT_SMOKE === "1";
+const runtimeSmoke = process.env.SFT_SMOKE === "1";
+const loginSmoke = process.env.SFT_SMOKE === "g1";
+const smokeMode = runtimeSmoke || loginSmoke;
 const SELECTION_TTL_MS = 10 * 60_000;
 const MAX_SELECTIONS = 20;
 const CSP = [
@@ -70,6 +84,13 @@ let startupTimer: ReturnType<typeof setTimeout> | null = null;
 let smokeTimer: ReturnType<typeof setTimeout> | null = null;
 const restartTimes: number[] = [];
 const selections = new Map<string, SelectionGrant>();
+let currentSession = emptySession();
+let profileGrant: { profile: ClientProfile; summary: ProfileSummary } | null = null;
+const pendingRequests = new Map<string, { timer: ReturnType<typeof setTimeout>; resolve: (result: ActionResult) => void }>();
+const terminations = new Map<UtilityProcess, Promise<TerminationResult>>();
+let smokeCredentialsIssued = false;
+let smokeVerifiedReload = false;
+let smokeExpected: Extract<SmokeBootstrap, { phase: "verify" }> | null = null;
 let agentRuntime: AgentRuntime = {
   state: "starting",
   pid: null,
@@ -85,8 +106,10 @@ function snapshot(): RuntimeSnapshot {
   return {
     schemaVersion: 1,
     revision,
-    stage: "G0",
-    connection: "not-connected",
+    stage: "G1",
+    connection: currentSession.state === "disconnected" ? "not-connected" : currentSession.state === "connecting" ? "connecting" : "secure",
+    profile: profileGrant ? { ...profileGrant.summary } : null,
+    session: structuredClone(currentSession),
     main: {
       pid: process.pid,
       electronVersion: process.versions.electron ?? "unknown",
@@ -104,9 +127,9 @@ function snapshot(): RuntimeSnapshot {
     },
     capabilities: {
       nativeFileSelection: true,
-      authentication: false,
+      authentication: true,
       fileTransfer: false,
-      tlsConnection: false,
+      tlsConnection: true,
     },
   };
 }
@@ -120,7 +143,7 @@ function publishStatus(): void {
 }
 
 function finishSmokeIfReady(): void {
-  if (!smokeMode || smokeReported || !rendererReady || agentRuntime.state !== "ready") return;
+  if (!runtimeSmoke || smokeReported || !rendererReady || agentRuntime.state !== "ready") return;
   smokeReported = true;
   if (smokeTimer) clearTimeout(smokeTimer);
   process.stdout.write(`SFT_SMOKE ${JSON.stringify({
@@ -241,6 +264,128 @@ async function chooseFile(kind: FileSelection["kind"]): Promise<SelectionResult>
   }
 }
 
+function canReplaceProfile(): boolean {
+  return currentSession.state === "disconnected" && currentSession.retry.state !== "scheduled"
+    && currentSession.retry.state !== "connecting" && pendingRequests.size === 0;
+}
+
+async function acceptProfile(filename: string): Promise<ProfileSummary> {
+  const profile = await loadClientProfile(filename);
+  if (!canReplaceProfile()) throw Object.assign(new Error("Active connection"), { code: "BAD_STATE" });
+  const summary: ProfileSummary = { selectionId: randomUUID(), displayName: profile.displayName, host: profile.host, port: profile.port };
+  profileGrant = { profile, summary };
+  publishStatus();
+  return { ...summary };
+}
+
+async function importProfile(): Promise<ProfileResult> {
+  if (!window || window.isDestroyed() || shuttingDown) return actionError("UNAVAILABLE");
+  if (dialogOpen) return actionError("BUSY");
+  if (!canReplaceProfile()) return actionError("BAD_STATE");
+  dialogOpen = true;
+  try {
+    const selected = await dialog.showOpenDialog(window, {
+      title: "导入服务器连接配置", buttonLabel: "导入配置", filters: [{ name: "连接配置", extensions: ["json"] }],
+      properties: ["openFile", "dontAddToRecent"],
+    });
+    if (selected.canceled || !selected.filePaths[0] || shuttingDown) return { status: "cancelled" };
+    return { status: "selected", profile: await acceptProfile(selected.filePaths[0]) };
+  } catch (error) { return actionError(error); }
+  finally { dialogOpen = false; }
+}
+
+type Operation = { operation: "connect"; profile: ClientProfile } | { operation: "login"; username: string; password: string }
+  | { operation: "logout" | "disconnect" };
+
+function requestAgent(operation: Operation): Promise<ActionResult> {
+  const child = agent;
+  if (!child || agentRuntime.state !== "ready" || shuttingDown) return Promise.resolve(actionError("AGENT_UNAVAILABLE"));
+  if (pendingRequests.size >= 4) return Promise.resolve(actionError("BUSY"));
+  const requestId = randomUUID();
+  const command: AgentRequest = { version: 1, type: "request", requestId, ...operation };
+  return new Promise<ActionResult>(resolve => {
+    const timer = setTimeout(() => {
+      pendingRequests.delete(requestId);
+      resolve(actionError("OPERATION_TIMEOUT"));
+      if (agent === child) {
+        currentSession = emptySession("OPERATION_TIMEOUT"); agentRuntime = { ...agentRuntime, state: "restarting" }; publishStatus();
+        void terminateAgent(child, "REQUEST_TIMEOUT");
+      }
+    }, operation.operation === "login" ? 35_000 : operation.operation === "connect" ? 25_000 : 12_000);
+    pendingRequests.set(requestId, { timer, resolve });
+    try { child.postMessage(command); }
+    catch {
+      clearTimeout(timer); pendingRequests.delete(requestId); resolve(actionError("AGENT_UNAVAILABLE"));
+    } finally { if (command.operation === "login") command.password = ""; if (operation.operation === "login") operation.password = ""; }
+  });
+}
+
+function rejectPending(code: string): void {
+  for (const request of pendingRequests.values()) { clearTimeout(request.timer); request.resolve(actionError(code)); }
+  pendingRequests.clear();
+}
+
+function terminateAgent(child: UtilityProcess, reason: string, graceful = false): Promise<TerminationResult> {
+  const existing = terminations.get(child);
+  if (existing) return existing;
+  const result = terminateOwnedAgent({
+    pid: () => child.pid,
+    isCurrent: () => agent === child,
+    requestStop: () => { if (graceful) child.postMessage({ version: 1, type: "shutdown" }); else child.kill(); },
+    onExit: listener => { child.once("exit", listener); return () => child.removeListener("exit", listener); },
+  }, {
+    forceKill: pid => { process.kill(pid, "SIGKILL"); },
+    graceMs: graceful ? 7_000 : 1_000,
+    confirmMs: 2_000,
+  }).then(outcome => {
+    terminations.delete(child);
+    if (!outcome.exited) {
+      exitCode = 1;
+      process.stderr.write(`SFT_AGENT_TERMINATION ${JSON.stringify({ code: "AGENT_EXIT_UNCONFIRMED", reason })}\n`);
+      if (agent === child && !shuttingDown) { agentRuntime = { ...agentRuntime, state: "failed" }; publishStatus(); failSmoke("AGENT_EXIT_UNCONFIRMED"); }
+    }
+    return outcome;
+  });
+  terminations.set(child, result);
+  return result;
+}
+
+/** Explicit smoke mode only: read a bounded private fixture, never an arbitrary renderer path. */
+async function smokeBootstrap(): Promise<SmokeBootstrap> {
+  if (smokeExpected) {
+    if (smokeVerifiedReload || currentSession.state !== "authenticated" || agentRuntime.pid !== smokeExpected.agentPid
+      || currentSession.connectionId !== smokeExpected.connectionId || currentSession.user?.userId !== smokeExpected.userId) throw new Error("Smoke reload mismatch");
+    smokeVerifiedReload = true;
+    return { ...smokeExpected };
+  }
+  if (smokeCredentialsIssued || agentRuntime.state !== "ready") throw new Error("Smoke unavailable");
+  smokeCredentialsIssued = true;
+  const profileFile = process.env.SFT_SMOKE_PROFILE;
+  const accountsFile = process.env.SFT_SMOKE_ACCOUNTS;
+  if (!profileFile || !accountsFile || !path.isAbsolute(profileFile) || !path.isAbsolute(accountsFile)) throw new Error("Smoke fixtures missing");
+  const profile = await acceptProfile(profileFile);
+  const file = await open(accountsFile, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let bytes: Buffer | undefined;
+  try {
+    const before = await file.stat();
+    if (!before.isFile() || (before.mode & 0o077) !== 0 || before.size < 1 || before.size > 16_384) throw new Error("Smoke fixture unsafe");
+    bytes = Buffer.alloc(before.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const result = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (result.bytesRead === 0) break;
+      offset += result.bytesRead;
+    }
+    const after = await file.stat();
+    if (offset !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) throw new Error("Smoke fixture changed");
+    const value = JSON.parse(bytes.subarray(0, offset).toString("utf8")) as { schemaVersion?: unknown; accounts?: unknown };
+    if (value.schemaVersion !== 1 || !Array.isArray(value.accounts)) throw new Error("Smoke fixture invalid");
+    const first = value.accounts[0] as { username?: unknown; password?: unknown } | undefined;
+    if (!first || typeof first.password !== "string" || !validCredentials(first.username, first.password)) throw new Error("Smoke account invalid");
+    return { phase: "authenticate", profile, username: first.username, password: first.password };
+  } finally { bytes?.fill(0); await file.close(); }
+}
+
 function registerIpc(): void {
   ipcMain.handle(IPC.snapshot, (event, ...args: unknown[]) => {
     validateInvocation(event, args);
@@ -251,6 +396,51 @@ function registerIpc(): void {
     rendererReady = true;
     publishStatus();
   });
+  ipcMain.handle(IPC.importProfile, (event, ...args: unknown[]) => {
+    validateInvocation(event, args); return importProfile();
+  });
+  ipcMain.handle(IPC.connect, (event, ...args: unknown[]) => {
+    validateInvocation(event, args, 1);
+    if (dialogOpen) return actionError("BUSY");
+    if (typeof args[0] !== "string" || !profileGrant || args[0] !== profileGrant.summary.selectionId) return actionError("PROFILE_REQUIRED");
+    if (currentSession.state !== "disconnected" || pendingRequests.size > 0) return actionError("BAD_STATE");
+    return requestAgent({ operation: "connect", profile: profileGrant.profile });
+  });
+  ipcMain.handle(IPC.loginPassword, (event, ...args: unknown[]) => {
+    validateInvocation(event, args, 2);
+    const username = args[0];
+    const password = args[1];
+    args[1] = "";
+    if (typeof password !== "string" || !validCredentials(username, password)) return actionError("INVALID_INPUT");
+    if (currentSession.state !== "awaiting-auth" || pendingRequests.size > 0) return actionError("BAD_STATE");
+    const result = requestAgent({ operation: "login", username, password });
+    return result;
+  });
+  for (const operation of ["logout", "disconnect"] as const) {
+    ipcMain.handle(IPC[operation], (event, ...args: unknown[]) => { validateInvocation(event, args); return requestAgent({ operation }); });
+  }
+  if (loginSmoke) {
+    ipcMain.handle(IPC.smokeBootstrap, async (event, ...args: unknown[]) => {
+      validateInvocation(event, args);
+      try { return await smokeBootstrap(); }
+      catch { failSmoke("SMOKE_BOOTSTRAP_FAILED"); throw new Error("Smoke bootstrap unavailable"); }
+    });
+    ipcMain.handle(IPC.smokeStep, (event, ...args: unknown[]) => {
+      validateInvocation(event, args, 1);
+      if (args[0] === "authenticated" && !smokeExpected && currentSession.state === "authenticated"
+        && currentSession.connectionId && currentSession.user && agentRuntime.pid) {
+        smokeExpected = { phase: "verify", agentPid: agentRuntime.pid, connectionId: currentSession.connectionId, userId: currentSession.user.userId };
+        setTimeout(() => window?.webContents.reload(), 25);
+      } else if (args[0] === "finished" && smokeVerifiedReload && smokeExpected && currentSession.state === "disconnected"
+        && currentSession.code === "LOGOUT" && agentRuntime.pid === smokeExpected.agentPid && !smokeReported) {
+        smokeReported = true;
+        if (smokeTimer) clearTimeout(smokeTimer);
+        process.stdout.write(`SFT_SMOKE ${JSON.stringify({ result: "g1-login-reload-logout", rendererReady: true,
+          tlsVerified: true, passwordLogin: true, sessionSurvivedReload: true, loggedOut: true, agentPid: agentRuntime.pid, transfersStarted: 0 })}\n`);
+        app.quit();
+      } else failSmoke("SMOKE_FLOW_FAILED");
+    });
+  }
   ipcMain.handle(IPC.selectSource, (event, ...args: unknown[]) => {
     validateInvocation(event, args);
     return chooseFile("source");
@@ -306,7 +496,7 @@ async function rendererAssets(): Promise<Map<string, { file: string; type: strin
 function startAgent(): void {
   if (agent || shuttingDown) return;
   const child = utilityProcess.fork(path.join(outputDirectory, "agent.js"), [], {
-    serviceName: "SFT G0 Agent",
+    serviceName: "SFT Session Agent",
     stdio: "ignore",
     env: Object.fromEntries(
       ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ"]
@@ -318,10 +508,20 @@ function startAgent(): void {
   agentRuntime = { ...agentRuntime, state: restartTimes.length ? "restarting" : "starting", pid: null };
   publishStatus();
   startupTimer = setTimeout(() => {
-    if (agent === child && agentRuntime.state !== "ready") child.kill();
+    if (agent === child && agentRuntime.state !== "ready") void terminateAgent(child, "STARTUP_TIMEOUT");
   }, 10_000);
   child.on("message", (message: unknown) => {
-    if (agent !== child || shuttingDown || !isAgentStatusMessage(message) || message.pid !== child.pid) return;
+    if (agent !== child || shuttingDown || terminations.has(child) || typeof message !== "object" || message === null) return;
+    const reply = message as Partial<AgentReply>;
+    if (reply.version === 1 && reply.type === "reply" && typeof reply.requestId === "string") {
+      const pending = pendingRequests.get(reply.requestId);
+      if (!pending) return;
+      clearTimeout(pending.timer); pendingRequests.delete(reply.requestId);
+      pending.resolve(reply.result?.status === "ok" ? { status: "ok" }
+        : actionError(reply.result?.status === "error" ? reply.result.code : "UNAVAILABLE"));
+      return;
+    }
+    if (!isAgentStatusMessage(message) || message.pid !== child.pid) return;
     if (startupTimer) clearTimeout(startupTimer);
     agentRuntime = {
       state: "ready",
@@ -333,6 +533,7 @@ function startAgent(): void {
       uptimeSeconds: message.uptimeSeconds,
       restartCount: restartTimes.length,
     };
+    currentSession = message.session;
     publishStatus();
   });
   child.on("error", () => {
@@ -345,6 +546,8 @@ function startAgent(): void {
   child.on("exit", () => {
     if (agent !== child) return;
     agent = null;
+    rejectPending("AGENT_UNAVAILABLE");
+    currentSession = emptySession("AGENT_RESTARTED");
     if (startupTimer) clearTimeout(startupTimer);
     if (shuttingDown) {
       agentRuntime = { ...agentRuntime, state: "stopped", pid: null };
@@ -372,28 +575,12 @@ async function shutdownAndQuit(): Promise<void> {
   if (startupTimer) clearTimeout(startupTimer);
   if (smokeTimer) clearTimeout(smokeTimer);
   selections.clear();
+  profileGrant = null;
+  rejectPending("AGENT_UNAVAILABLE");
   const child = agent;
   if (child) {
-    await new Promise<void>((resolve) => {
-      const hardStop = setTimeout(() => {
-        child.kill();
-      }, 1_500);
-      const deadline = setTimeout(() => {
-        child.kill();
-        exitCode = 1;
-        resolve();
-      }, 4_000);
-      child.once("exit", () => {
-        clearTimeout(hardStop);
-        clearTimeout(deadline);
-        resolve();
-      });
-      try {
-        child.postMessage({ version: 1, type: "shutdown" });
-      } catch {
-        child.kill();
-      }
-    });
+    const outcome = await terminateAgent(child, "APP_QUIT", true);
+    if (!outcome.exited) exitCode = 1;
   }
   shutdownComplete = true;
   app.exit(exitCode);
@@ -401,7 +588,7 @@ async function shutdownAndQuit(): Promise<void> {
 
 async function createWindow(): Promise<void> {
   const assets = await rendererAssets();
-  const isolatedSession = session.fromPartition("sft-g0");
+  const isolatedSession = session.fromPartition("sft");
   isolatedSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   isolatedSession.setPermissionCheckHandler(() => false);
   isolatedSession.setSpellCheckerEnabled(false);
@@ -446,6 +633,7 @@ async function createWindow(): Promise<void> {
       allowRunningInsecureContent: false,
       webviewTag: false,
       spellcheck: false,
+      additionalArguments: loginSmoke ? ["--sft-g1-smoke"] : [],
     },
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -477,11 +665,12 @@ process.on("SIGTERM", () => app.quit());
 void app.whenReady().then(async () => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: app.name, submenu: [{ role: "about" }, { type: "separator" }, { role: "quit", label: "退出 SFT" }] },
-    { label: "编辑", submenu: [{ role: "copy", label: "复制" }, { role: "selectAll", label: "全选" }] },
+    { label: "编辑", submenu: [{ role: "undo", label: "撤销" }, { role: "redo", label: "重做" }, { type: "separator" },
+      { role: "cut", label: "剪切" }, { role: "copy", label: "复制" }, { role: "paste", label: "粘贴" }, { role: "selectAll", label: "全选" }] },
     { label: "窗口", submenu: [{ role: "reload", label: "重新加载界面" }, { role: "minimize", label: "最小化" }] },
   ]));
   registerIpc();
-  if (smokeMode) smokeTimer = setTimeout(() => failSmoke("STARTUP_TIMEOUT"), 20_000);
+  if (smokeMode) smokeTimer = setTimeout(() => failSmoke("STARTUP_TIMEOUT"), loginSmoke ? 60_000 : 20_000);
   startAgent();
   await createWindow();
 }).catch(() => {
