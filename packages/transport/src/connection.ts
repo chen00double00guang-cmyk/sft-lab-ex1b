@@ -15,6 +15,17 @@ export interface FrameOptions {
   readonly offset?: bigint;
 }
 
+export interface RequestOptions extends FrameOptions {
+  readonly timeoutMs?: number;
+  /**
+   * Runs synchronously after correlation/transfer-ID checks and before the
+   * Promise resolves or another frame is decoded. Use for response validation
+   * and route registration; handle ordinary business ERROR frames without
+   * throwing. A throw or returned thenable closes this connection.
+   */
+  readonly onResponse?: (frame: Frame) => void;
+}
+
 export interface WireConnectionOptions {
   readonly onRequest: (frame: Frame, connection: WireConnection) => void | Promise<void>;
   readonly onEvent?: (frame: Frame, connection: WireConnection) => void | Promise<void>;
@@ -52,6 +63,8 @@ interface WriteJob {
 }
 
 interface PendingReply {
+  readonly transferId: Uint8Array;
+  readonly onResponse: ((frame: Frame) => void) | undefined;
   readonly resolve: (frame: Frame) => void;
   readonly reject: (error: Error) => void;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -154,10 +167,12 @@ export class WireConnection {
     this.scheduleRead();
   }
 
-  request(type: MessageType, metadata: JsonObject, options: FrameOptions & { readonly timeoutMs?: number } = {}): Promise<Frame> {
+  request(type: MessageType, metadata: JsonObject, options: RequestOptions = {}): Promise<Frame> {
     try {
       this.assertOpen();
       const timeoutMs = limit(options.timeoutMs, this.config.requestTimeoutMs, 60_000);
+      const onResponse = options.onResponse;
+      if (onResponse !== undefined && typeof onResponse !== 'function') throw new TransportError('INVALID_RESPONSE_HOOK');
       // Validate/encode and check admission before allocating a ledger entry.
       const encoded = encodeFrame({ type, flags: FrameFlag.REQUEST, requestId: this.role === 'client' ? 1n : 2n, metadata,
         ...(options.transferId === undefined ? {} : { transferId: options.transferId }),
@@ -167,9 +182,11 @@ export class WireConnection {
       const id = this.ledger!.allocate(type, timeoutMs);
       const header = encoded.parts[0]!;
       new DataView(header.buffer, header.byteOffset, header.byteLength).setBigUint64(16, id, false);
+      // Copy the actual wire ID, not the caller's mutable Uint8Array view.
+      const transferId = header.slice(24, 40);
       return new Promise<Frame>((resolve, reject) => {
         const timer = setTimeout(() => this.expireRequests(), timeoutMs);
-        this.pending.set(id, { resolve, reject, timer, deadlineMs: performance.now() + timeoutMs });
+        this.pending.set(id, { transferId, onResponse, resolve, reject, timer, deadlineMs: performance.now() + timeoutMs });
         // No asynchronous boundary separates admission, ledger allocation and enqueue.
         void this.enqueue(encoded, false, id).catch(error => {
           if (errorCode(error, '') !== 'REQUEST_TIMEOUT') this.close(errorCode(error, 'WRITE_FAILED'));
@@ -334,6 +351,31 @@ export class WireConnection {
       }
       const waiter = this.pending.get(result.request.requestId);
       if (!waiter) throw new TransportError('UNEXPECTED_RESPONSE');
+      const begin = (result.request.type === MessageType.UPLOAD_BEGIN || result.request.type === MessageType.DOWNLOAD_BEGIN)
+        && frame.header.type !== MessageType.ERROR;
+      if (begin ? frame.header.transferId.every(byte => byte === 0)
+        : frame.header.transferId.some((byte, index) => byte !== waiter.transferId[index])) {
+        throw new TransportError('UNEXPECTED_RESPONSE');
+      }
+      // Keep this waiter registered until the hook succeeds: close() must still
+      // reject it if the hook throws, returns a thenable, or closes the wire.
+      if (waiter.onResponse) {
+        let outcome: unknown;
+        let then: unknown;
+        try {
+          outcome = waiter.onResponse(frame);
+          if (outcome !== null && (typeof outcome === 'object' || typeof outcome === 'function')) {
+            then = (outcome as { then?: unknown }).then;
+          }
+        } catch { throw new TransportError('RESPONSE_HOOK_FAILED'); }
+        if (typeof then === 'function') {
+          // Rejected async callbacks must not become unhandled rejections after
+          // the invalid hook has already caused synchronous connection closure.
+          void Promise.resolve(outcome).catch(() => undefined);
+          throw new TransportError('ASYNC_RESPONSE_HOOK');
+        }
+      }
+      if (this.closedCode !== null) return;
       this.pending.delete(result.request.requestId);
       clearTimeout(waiter.timer);
       waiter.resolve(frame);

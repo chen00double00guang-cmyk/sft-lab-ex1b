@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   encodeFrame, FrameDecoder, FrameFlag, MessageType, type Frame,
 } from '../packages/protocol/src/index.js';
-import { WireConnection, type WireConnectionOptions } from '../packages/transport/src/connection.js';
+import { WireConnection, type RequestOptions, type WireConnectionOptions } from '../packages/transport/src/connection.js';
 
 class MemorySocket extends Duplex {
   peer: MemorySocket | undefined;
@@ -70,8 +70,8 @@ async function until(predicate: () => boolean, timeoutMs = 1500): Promise<void> 
   }
 }
 
-function serialized(type: MessageType, flags: FrameFlag, requestId: bigint, metadata: Record<string, string | number | boolean> = {}): Uint8Array {
-  return Buffer.concat(encodeFrame({ type, flags, requestId, metadata }).parts);
+function serialized(type: MessageType, flags: FrameFlag, requestId: bigint, metadata: Record<string, string | number | boolean> = {}, transferId?: Uint8Array): Uint8Array {
+  return Buffer.concat(encodeFrame({ type, flags, requestId, metadata, ...(transferId === undefined ? {} : { transferId }) }).parts);
 }
 
 function decodeWrites(socket: MemorySocket): Frame[] {
@@ -325,4 +325,224 @@ test('transport socket errors release callback/drain waiters and notify closure 
   assert.equal(a.listenerCount('readable'), 0);
   assert.equal(client.stats().controlBytes, 0);
   assert.equal(client.stats().pendingRequests, 0);
+});
+
+test('task responses and ERRORs match the original transfer ID in either request direction', { timeout: 3000 }, async () => {
+  const task = new Uint8Array(16).fill(1);
+  for (const role of ['client', 'server'] as const) {
+    const type = role === 'client' ? MessageType.TASK_STATUS : MessageType.FINISH;
+    const requestId = role === 'client' ? 1n : 2n;
+    for (const responseType of [type, MessageType.ERROR]) {
+      const [a, b] = pair();
+      let observed: Frame | undefined;
+      const connection = wire(a, role);
+      const pending = connection.request(type, {}, { transferId: task, onResponse: frame => { observed = frame; } });
+      b.write(serialized(responseType, FrameFlag.RESPONSE, requestId, { ok: responseType !== MessageType.ERROR }, task.slice()));
+      const response = await pending;
+      assert.equal(response, observed);
+      assert.deepEqual(response.header.transferId, task);
+      assert.equal(connection.stats().closed, false);
+      assert.equal(connection.stats().pendingRequests, 0);
+    }
+  }
+});
+
+test('wrong transfer IDs reject before the response hook and close only the affected connection', { timeout: 3000 }, async () => {
+  const task = new Uint8Array(16).fill(1), otherTask = new Uint8Array(16).fill(2);
+  const [healthySocket, healthyPeer] = pair();
+  const healthy = wire(healthySocket, 'client');
+  wire(healthyPeer, 'server');
+  for (const responseType of [MessageType.TASK_STATUS, MessageType.ERROR]) {
+    for (const receivedId of responseType === MessageType.ERROR ? [otherTask, new Uint8Array(16)] : [otherTask]) {
+      const [a, b] = pair();
+      let hookCalls = 0, closures = 0;
+      const affected = wire(a, 'client', { onClose: () => { closures++; } });
+      const pending = affected.request(MessageType.TASK_STATUS, {}, { transferId: task, onResponse: () => { hookCalls++; } });
+      const rejected = assert.rejects(pending, { code: 'UNEXPECTED_RESPONSE' });
+      b.write(serialized(responseType, FrameFlag.RESPONSE, 1n, { ok: responseType !== MessageType.ERROR }, receivedId));
+      await rejected;
+      assert.equal(hookCalls, 0);
+      assert.equal(closures, 1);
+      assert.equal(affected.stats().pendingRequests, 0);
+      assert.equal(affected.stats().recvOwnBytes, 0);
+      assert.equal((await healthy.request(MessageType.PING, {})).metadata.ok, true);
+    }
+  }
+  // A connection-scoped G1 request cannot receive an ERROR for an unrelated task.
+  const [a, b] = pair();
+  const client = wire(a, 'client');
+  const pending = client.request(MessageType.PING, {});
+  const rejected = assert.rejects(pending, { code: 'UNEXPECTED_RESPONSE' });
+  b.write(serialized(MessageType.ERROR, FrameFlag.RESPONSE, 1n, { ok: false }, task));
+  await rejected;
+});
+
+test('pending correlation owns the encoded transfer ID even if the caller mutates a Buffer subview', { timeout: 3000 }, async () => {
+  for (const useOriginal of [true, false]) {
+    const [a, b] = pair();
+    const client = wire(a, 'client');
+    const backing = Buffer.alloc(32, 7);
+    const task = backing.subarray(8, 24);
+    const original = Uint8Array.from(task);
+    const pending = client.request(MessageType.TASK_STATUS, {}, { transferId: task });
+    const outcome = useOriginal ? pending : assert.rejects(pending, { code: 'UNEXPECTED_RESPONSE' });
+    backing.fill(9);
+    await until(() => client.stats().controlFrames === 0);
+    assert.deepEqual(decodeWrites(a)[0]!.header.transferId, original);
+    b.write(serialized(MessageType.TASK_STATUS, FrameFlag.RESPONSE, 1n, { ok: true }, useOriginal ? original : task));
+    await outcome;
+    assert.equal(client.stats().closed, !useOriginal);
+  }
+});
+
+test('BEGIN hooks register the returned task before a WINDOW in the same input chunk or Promise continuation', { timeout: 3000 }, async () => {
+  for (const type of [MessageType.UPLOAD_BEGIN, MessageType.DOWNLOAD_BEGIN]) {
+    const [a, b] = pair();
+    const task = new Uint8Array(16).fill(3);
+    const routes = new Set<string>(), order: string[] = [];
+    const client = wire(a, 'client', { onEvent: frame => {
+      assert.equal(frame.header.type, MessageType.WINDOW);
+      assert(routes.has(Buffer.from(frame.header.transferId).toString('hex')));
+      order.push('window');
+    } });
+    const pending = client.request(type, {}, { onResponse: frame => {
+      routes.add(Buffer.from(frame.header.transferId).toString('hex'));
+      order.push('hook');
+    } }).then(frame => { order.push('resolved'); return frame; });
+    b.write(Buffer.concat([
+      serialized(type, FrameFlag.RESPONSE, 1n, { ok: true }, task),
+      serialized(MessageType.WINDOW, FrameFlag.EVENT, 0n, { leaseEpoch: '1', sendLimit: '100' }, task),
+    ]));
+    assert.deepEqual((await pending).header.transferId, task);
+    assert.deepEqual(order, ['hook', 'window', 'resolved']);
+    assert.equal(client.stats().closed, false);
+  }
+});
+
+test('BEGIN allows a new task on success but ERROR must retain the zero request transfer ID', { timeout: 3000 }, async () => {
+  for (const type of [MessageType.UPLOAD_BEGIN, MessageType.DOWNLOAD_BEGIN]) {
+    for (const changedId of [false, true]) {
+      const [a, b] = pair();
+      let hookCalls = 0;
+      const client = wire(a, 'client');
+      const pending = client.request(type, {}, { onResponse: frame => {
+        // Business rejection remains a normal correlated response, not a hook exception.
+        assert.equal(frame.header.type, MessageType.ERROR);
+        assert.equal(frame.metadata.code, 'NAME_CONFLICT');
+        hookCalls++;
+      } });
+      const outcome = changedId ? assert.rejects(pending, { code: 'UNEXPECTED_RESPONSE' }) : pending;
+      b.write(serialized(MessageType.ERROR, FrameFlag.RESPONSE, 1n, { ok: false, code: 'NAME_CONFLICT' }, new Uint8Array(16).fill(changedId ? 4 : 0)));
+      await outcome;
+      assert.equal(hookCalls, changedId ? 0 : 1);
+      assert.equal(client.stats().closed, changedId);
+    }
+    const [a, b] = pair();
+    const client = wire(a, 'client');
+    const pending = client.request(type, {});
+    const rejected = assert.rejects(pending, { code: 'BAD_FRAME' });
+    const invalid = serialized(type, FrameFlag.RESPONSE, 1n, { ok: true }, new Uint8Array(16).fill(1));
+    invalid.fill(0, 24, 40);
+    b.write(invalid);
+    await rejected;
+  }
+});
+
+test('a thrown response hook rejects all waiting work and blocks following frames without leaking its exception', { timeout: 3000 }, async () => {
+  const [a, b] = pair();
+  let events = 0, closures = 0;
+  const client = wire(a, 'client', { onEvent: () => { events++; }, onClose: () => { closures++; } });
+  const first = client.request(MessageType.UPLOAD_BEGIN, {}, { onResponse: () => { throw new Error('private hook diagnostic'); } });
+  const second = client.request(MessageType.PING, {});
+  const rejected = Promise.all([
+    assert.rejects(first, { code: 'RESPONSE_HOOK_FAILED', message: 'RESPONSE_HOOK_FAILED' }),
+    assert.rejects(second, { code: 'RESPONSE_HOOK_FAILED' }),
+  ]);
+  const task = new Uint8Array(16).fill(5);
+  b.write(Buffer.concat([
+    serialized(MessageType.UPLOAD_BEGIN, FrameFlag.RESPONSE, 1n, { ok: true }, task),
+    serialized(MessageType.WINDOW, FrameFlag.EVENT, 0n, { sendLimit: '10' }, task),
+  ]));
+  await rejected;
+  assert.equal(events, 0);
+  assert.equal(closures, 1);
+  assert.equal(client.stats().pendingRequests, 0);
+  assert.equal(client.stats().activeHandlers, 0);
+  assert.equal(client.stats().recvOwnBytes, 0);
+  assert.equal(client.signal.aborted, true);
+});
+
+test('async response hooks and custom thenables are rejected synchronously without unhandled rejections', { timeout: 3000 }, async () => {
+  const outcomes: Array<() => unknown> = [
+    () => Promise.resolve(),
+    () => Promise.reject(new Error('async hook rejected')),
+    () => ({ then: (_resolve: (value?: unknown) => void, reject: (error: Error) => void) => reject(new Error('thenable rejected')) }),
+    () => Object.assign(() => {}, { then: (resolve: (value?: unknown) => void) => resolve() }),
+  ];
+  for (const onResponse of outcomes) {
+    const [a, b] = pair();
+    let events = 0;
+    const client = wire(a, 'client', { onEvent: () => { events++; } });
+    const pending = client.request(MessageType.PING, {}, { onResponse });
+    const rejected = assert.rejects(pending, { code: 'ASYNC_RESPONSE_HOOK' });
+    b.write(Buffer.concat([
+      serialized(MessageType.PING, FrameFlag.RESPONSE, 1n, { ok: true }),
+      serialized(MessageType.WINDOW, FrameFlag.EVENT, 0n, {}, new Uint8Array(16).fill(1)),
+    ]));
+    await rejected;
+    await delay(2);
+    assert.equal(events, 0);
+    assert.equal(client.stats().pendingRequests, 0);
+  }
+});
+
+test('a throwing then getter and a hook that closes its wire both reject instead of resolving', { timeout: 3000 }, async () => {
+  for (const closes of [false, true]) {
+    const [a, b] = pair();
+    const client = wire(a, 'client');
+    const pending = client.request(MessageType.PING, {}, { onResponse: () => {
+      if (closes) { client.close('HOOK_CLOSED'); return; }
+      return { get then(): unknown { throw new Error('getter failed'); } };
+    } });
+    const rejected = assert.rejects(pending, { code: closes ? 'HOOK_CLOSED' : 'RESPONSE_HOOK_FAILED' });
+    b.write(serialized(MessageType.PING, FrameFlag.RESPONSE, 1n, { ok: true }));
+    await rejected;
+    assert.equal(client.stats().pendingRequests, 0);
+    assert.equal(client.stats().closed, true);
+  }
+});
+
+test('response hooks are captured at admission, run once, and do not run for late or duplicate responses', { timeout: 3000 }, async () => {
+  const [a, b] = pair();
+  let accepted = 0, late = 0;
+  const client = wire(a, 'client');
+  const timedOut = client.request(MessageType.PING, {}, { timeoutMs: 25, onResponse: () => { late++; } });
+  await assert.rejects(timedOut, { code: 'REQUEST_TIMEOUT' });
+  const options = { onResponse: () => { accepted++; } };
+  const pending = client.request(MessageType.HELLO, {}, options);
+  options.onResponse = () => { throw new Error('caller replaced hook after admission'); };
+  b.write(Buffer.concat([
+    serialized(MessageType.PING, FrameFlag.RESPONSE, 1n, { ok: true }),
+    serialized(MessageType.HELLO, FrameFlag.RESPONSE, 3n, { ok: true }),
+    serialized(MessageType.HELLO, FrameFlag.RESPONSE, 3n, { ok: true }),
+  ]));
+  await pending;
+  await until(() => client.stats().duplicateResponses === 1);
+  assert.equal(accepted, 1);
+  assert.equal(late, 0);
+  assert.equal(client.stats().lateResponses, 1);
+  assert.equal(client.stats().closed, false);
+});
+
+test('invalid response hook options fail before admission without consuming a request ID', { timeout: 2000 }, async () => {
+  const [a, b] = pair();
+  const client = wire(a, 'client');
+  wire(b, 'server');
+  for (const onResponse of [null, 1, 'hook', {}, []]) {
+    await assert.rejects(client.request(MessageType.PING, {}, { onResponse } as unknown as RequestOptions), { code: 'INVALID_RESPONSE_HOOK' });
+  }
+  assert.equal(client.stats().pendingRequests, 0);
+  assert.equal(client.stats().controlFrames, 0);
+  assert.equal((await client.request(MessageType.PING, {})).header.requestId, 1n);
+  assert.equal(client.stats().closed, false);
 });
