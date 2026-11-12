@@ -1,0 +1,607 @@
+import { createHash, randomUUID, type Hash } from 'node:crypto';
+import { constants, type BigIntStats } from 'node:fs';
+import fs, { type FileHandle } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { LIMITS } from '../../domain/src/limits.js';
+import { parseStrictJson } from '../../protocol/src/strict-json.js';
+import type { ReceiptProof } from '../../protocol/src/transfer-messages.js';
+import type { FileIdentity } from './server-files.js';
+
+export type LocalFileErrorCode = 'LOCAL_BAD_INPUT' | 'LOCAL_UNSAFE' | 'LOCAL_CHANGED' | 'LOCAL_NOT_FOUND'
+  | 'LOCAL_CONFLICT' | 'LOCAL_IO' | 'LOCAL_CLOSED' | 'LOCAL_CANCELLED' | 'LOCAL_BUSY' | 'LOCAL_ABORTED'
+  | 'LOCAL_HASH_MISMATCH' | 'LOCAL_SIZE_MISMATCH' | 'LOCAL_RECOVERY_REQUIRED' | 'DISK_FULL';
+/** Public errors never include a selected local path or a native error message. */
+export class LocalFileError extends Error {
+  constructor(readonly code: LocalFileErrorCode) { super(code); this.name = 'LocalFileError'; }
+}
+
+export interface NativeFileIdentity { readonly dev: string; readonly ino: string }
+export interface LocalHashResult { readonly size: number; readonly sha256: string; readonly identity: FileIdentity }
+/** Receives a fresh read-only handle and assumes responsibility for closing it, including on rejection. */
+export type LocalFileHasher = (ownedHandle: FileHandle, expectedIdentity: FileIdentity) => Promise<LocalHashResult>;
+export interface DownloadBinding {
+  readonly profileId: string;
+  readonly serverIdentity: string;
+  readonly userId: string;
+  readonly transferId: string;
+  readonly clientOperationId: string;
+  readonly objectId: string;
+  readonly version: string;
+  readonly size: number;
+  readonly sha256: string;
+}
+export interface DownloadSelection {
+  readonly destinationPath: string;
+  readonly parentIdentity: NativeFileIdentity;
+}
+export type LocalDownloadState = 'RECEIVING' | 'COMMITTING' | 'LOCAL_COMMITTED' | 'CANCELLED';
+export interface LocalDownloadSnapshot {
+  readonly state: LocalDownloadState;
+  readonly receivedBytes: number;
+  readonly durableOffset: number;
+  readonly durablePrefixSha256: string;
+  readonly receipt: ReceiptProof | null;
+  readonly receiptAcknowledged: boolean;
+  readonly expiresAtMs: number;
+}
+interface Manifest {
+  schemaVersion: 1;
+  binding: DownloadBinding;
+  destinationName: string;
+  parentIdentity: NativeFileIdentity;
+  partIdentity: NativeFileIdentity;
+  state: LocalDownloadState;
+  receivedBytes: number;
+  durableOffset: number;
+  durablePrefixSha256: string;
+  receiptId: string | null;
+  receiptAcknowledged: boolean;
+  expiresAtMs: number;
+}
+interface Directory { path: string; file: FileHandle; identity: NativeFileIdentity; private: boolean }
+const chunkBytes = 64 * 1024;
+const maxQueued = 16;
+const manifestLimit = 16 * 1024;
+const emptyHash = createHash('sha256').digest('hex');
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const hashPattern = /^[0-9a-f]{64}$/;
+const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const writableFlags = constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+const newFlags = writableFlags | constants.O_CREAT | constants.O_EXCL;
+
+function fail(code: LocalFileErrorCode): never { throw new LocalFileError(code); }
+function translate(error: unknown): LocalFileError {
+  if (error instanceof LocalFileError) return error;
+  switch ((error as NodeJS.ErrnoException | null)?.code) {
+    case 'ENOENT': return new LocalFileError('LOCAL_NOT_FOUND');
+    case 'EEXIST': return new LocalFileError('LOCAL_CONFLICT');
+    case 'ELOOP': case 'ENOTDIR': case 'EISDIR': case 'EXDEV': case 'EACCES': case 'EPERM':
+      return new LocalFileError('LOCAL_UNSAFE');
+    case 'ENOSPC': case 'EDQUOT': return new LocalFileError('DISK_FULL');
+    default: return new LocalFileError('LOCAL_IO');
+  }
+}
+function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && uuidPattern.test(value) && value !== '00000000-0000-0000-0000-000000000000';
+}
+function isIdentity(value: unknown): value is NativeFileIdentity {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const identity = value as NativeFileIdentity;
+  return typeof identity.dev === 'string' && /^\d{1,30}$/.test(identity.dev)
+    && typeof identity.ino === 'string' && /^\d{1,30}$/.test(identity.ino)
+    && Object.keys(value).sort().join(',') === 'dev,ino';
+}
+function inode(stat: BigIntStats): NativeFileIdentity { return { dev: String(stat.dev), ino: String(stat.ino) }; }
+function sameInode(a: NativeFileIdentity, b: NativeFileIdentity): boolean { return a.dev === b.dev && a.ino === b.ino; }
+function identity(stat: BigIntStats): FileIdentity {
+  return Object.freeze({ ...inode(stat), size: Number(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) });
+}
+function sameIdentity(a: FileIdentity, b: FileIdentity): boolean {
+  return sameInode(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+function regular(stat: BigIntStats, privateFile = false): void {
+  if (!stat.isFile() || stat.nlink < 1n) fail('LOCAL_UNSAFE');
+  if (stat.size < 0n || stat.size > BigInt(LIMITS.maxFileBytes)) fail('LOCAL_SIZE_MISMATCH');
+  if (privateFile && (stat.uid !== BigInt(process.geteuid!()) || (stat.mode & 0o7777n) !== 0o600n
+    || stat.nlink > 2n)) fail('LOCAL_UNSAFE');
+}
+function unchanged(before: BigIntStats, after: BigIntStats): void {
+  regular(after);
+  if (!sameIdentity(identity(before), identity(after)) || before.mode !== after.mode
+    || before.uid !== after.uid || before.nlink !== after.nlink) fail('LOCAL_CHANGED');
+}
+function aborted(signal?: AbortSignal): void { if (signal?.aborted) fail('LOCAL_ABORTED'); }
+function safeSize(size: number): boolean { return Number.isSafeInteger(size) && size >= 0 && size <= LIMITS.maxFileBytes; }
+function checkPath(path: string): string {
+  if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0') || !process.geteuid) fail('LOCAL_BAD_INPUT');
+  const canonical = resolve(path);
+  if (canonical !== path || canonical === dirname(canonical)) fail('LOCAL_UNSAFE');
+  return canonical;
+}
+function checkName(name: string): void {
+  if (name.length === 0 || name === '.' || name === '..' || name.length > 255 || Buffer.byteLength(name) > 255
+    || /[/\\\p{C}]/u.test(name)) fail('LOCAL_BAD_INPUT');
+}
+async function checkNamedFile(path: string, file: FileHandle, expected?: NativeFileIdentity,
+  privateFile = false): Promise<BigIntStats> {
+  const stat = await file.stat({ bigint: true }); regular(stat, privateFile);
+  const named = await fs.lstat(path, { bigint: true }); regular(named, privateFile);
+  if ((expected && !sameInode(expected, inode(stat))) || !sameInode(inode(stat), inode(named))) fail('LOCAL_CHANGED');
+  unchanged(stat, named); return stat;
+}
+async function checkDirectory(directory: Directory): Promise<void> {
+  const [opened, named] = await Promise.all([directory.file.stat({ bigint: true }), fs.lstat(directory.path, { bigint: true })]);
+  for (const stat of [opened, named]) {
+    if (!stat.isDirectory() || stat.isSymbolicLink()) fail('LOCAL_UNSAFE');
+    if (directory.private && (stat.uid !== BigInt(process.geteuid!()) || (stat.mode & 0o7777n) !== 0o700n)) fail('LOCAL_UNSAFE');
+    if (!sameInode(directory.identity, inode(stat))) fail('LOCAL_CHANGED');
+  }
+  if (await fs.realpath(directory.path) !== directory.path) fail('LOCAL_UNSAFE');
+}
+async function openDirectory(path: string, expected?: NativeFileIdentity, privateDirectory = false): Promise<Directory> {
+  const file = await fs.open(path, readFlags | constants.O_DIRECTORY);
+  try {
+    const stat = await file.stat({ bigint: true });
+    const directory = { path, file, identity: expected ?? inode(stat), private: privateDirectory };
+    await checkDirectory(directory); return directory;
+  } catch (error) { await file.close(); throw error; }
+}
+async function scan(file: FileHandle, options: { size?: number; signal?: AbortSignal } = {}): Promise<LocalHashResult> {
+  aborted(options.signal);
+  const before = await file.stat({ bigint: true }); regular(before);
+  const size = options.size ?? Number(before.size);
+  if (!safeSize(size)) fail('LOCAL_BAD_INPUT');
+  if (size > Number(before.size)) fail('LOCAL_SIZE_MISMATCH');
+  const buffer = Buffer.allocUnsafe(chunkBytes), hash = createHash('sha256');
+  try {
+    let offset = 0;
+    while (offset < size) {
+      aborted(options.signal);
+      const length = Math.min(chunkBytes, size - offset);
+      const { bytesRead } = await file.read(buffer, 0, length, offset);
+      if (!Number.isInteger(bytesRead) || bytesRead <= 0 || bytesRead > length) fail('LOCAL_CHANGED');
+      hash.update(buffer.subarray(0, bytesRead)); offset += bytesRead;
+    }
+    aborted(options.signal); unchanged(before, await file.stat({ bigint: true }));
+    return { size, sha256: hash.digest('hex'), identity: identity(before) };
+  } finally { buffer.fill(0); }
+}
+const defaultHasher: LocalFileHasher = async (file, expected) => {
+  try {
+    const result = await scan(file);
+    if (!sameIdentity(result.identity, expected)) fail('LOCAL_CHANGED');
+    return result;
+  } finally { await file.close(); }
+};
+
+/** Trusted native selections only. Ordinary readable files (including mode 0644) are supported.
+ * Paths are never supplied by renderer IPC. Callers bound hash concurrency with their Worker pool.
+ */
+export class SourceFile {
+  private closed = false;
+  private constructor(private readonly path: string, private readonly file: FileHandle, private readonly baseline: BigIntStats) {}
+  get identity(): FileIdentity { return identity(this.baseline); }
+  get size(): number { return Number(this.baseline.size); }
+
+  static async open(path: string, expected: NativeFileIdentity): Promise<SourceFile> {
+    let file: FileHandle | undefined;
+    try {
+      checkPath(path); if (!isIdentity(expected)) fail('LOCAL_BAD_INPUT');
+      if (await fs.realpath(dirname(path)) !== dirname(path)) fail('LOCAL_UNSAFE');
+      const before = await fs.lstat(path, { bigint: true }); regular(before);
+      if (!sameInode(expected, inode(before))) fail('LOCAL_CHANGED');
+      file = await fs.open(path, readFlags);
+      const opened = await checkNamedFile(path, file, expected);
+      unchanged(before, opened); return new SourceFile(path, file, opened);
+    } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
+  }
+
+  async verifyUnchanged(): Promise<void> {
+    try {
+      if (this.closed) fail('LOCAL_CLOSED');
+      if (await fs.realpath(dirname(this.path)) !== dirname(this.path)) fail('LOCAL_UNSAFE');
+      unchanged(this.baseline, await checkNamedFile(this.path, this.file, inode(this.baseline)));
+    } catch (error) { throw translate(error); }
+  }
+
+  /** Fresh descriptor for a Worker. Ownership transfers to the caller; the main source stays open. */
+  async openReader(): Promise<FileHandle> {
+    let file: FileHandle | undefined;
+    try {
+      await this.verifyUnchanged(); file = await fs.open(this.path, readFlags);
+      unchanged(this.baseline, await checkNamedFile(this.path, file, inode(this.baseline)));
+      return file;
+    } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
+  }
+
+  /** Reads an exact bounded range; an EOF before the selected length is a source-change error. */
+  async read(offset: number, length: number, options: { signal?: AbortSignal } = {}): Promise<Buffer> {
+    let buffer: Buffer | undefined;
+    try {
+      if (!safeSize(offset) || !Number.isSafeInteger(length) || length < 0 || length > chunkBytes
+        || offset + length > this.size) fail('LOCAL_BAD_INPUT');
+      aborted(options.signal); await this.verifyUnchanged(); buffer = Buffer.allocUnsafe(length);
+      let done = 0;
+      while (done < length) {
+        aborted(options.signal);
+        const { bytesRead } = await this.file.read(buffer, done, length - done, offset + done);
+        if (!Number.isInteger(bytesRead) || bytesRead <= 0 || bytesRead > length - done) fail('LOCAL_CHANGED');
+        done += bytesRead;
+      }
+      aborted(options.signal); await this.verifyUnchanged(); return buffer;
+    } catch (error) { buffer?.fill(0); throw translate(error); }
+  }
+
+  /** Omitted size hashes the whole file; size explicitly hashes a prefix. */
+  async hash(options: { size?: number; signal?: AbortSignal } = {}): Promise<LocalHashResult> {
+    try {
+      await this.verifyUnchanged(); const result = await scan(this.file, options);
+      await this.verifyUnchanged(); return result;
+    } catch (error) { throw translate(error); }
+  }
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try { await this.file.close(); } catch (error) { throw translate(error); }
+  }
+}
+
+function validateBinding(value: unknown): DownloadBinding {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail('LOCAL_BAD_INPUT');
+  const data = value as DownloadBinding;
+  if (Object.keys(data).sort().join(',') !== 'clientOperationId,objectId,profileId,serverIdentity,sha256,size,transferId,userId,version'
+    || ![data.profileId, data.userId, data.transferId, data.clientOperationId, data.objectId].every(isUuid)
+    || typeof data.serverIdentity !== 'string' || !hashPattern.test(data.serverIdentity)
+    || typeof data.sha256 !== 'string' || !hashPattern.test(data.sha256) || !safeSize(data.size)
+    || typeof data.version !== 'string' || !/^[1-9][0-9]{0,19}$/.test(data.version)
+    || BigInt(data.version) > 0xffffffffffffffffn) fail('LOCAL_BAD_INPUT');
+  return Object.freeze({ profileId: data.profileId, serverIdentity: data.serverIdentity, userId: data.userId,
+    transferId: data.transferId, clientOperationId: data.clientOperationId, objectId: data.objectId,
+    version: data.version, size: data.size, sha256: data.sha256 });
+}
+function proof(record: Manifest): ReceiptProof | null {
+  return record.receiptId ? { receiptId: record.receiptId, objectId: record.binding.objectId,
+    version: record.binding.version, size: String(record.binding.size), sha256: record.binding.sha256 } : null;
+}
+function parseManifest(bytes: Uint8Array, selection: DownloadSelection, expected: DownloadBinding): Manifest {
+  try {
+    const data = parseStrictJson(bytes, { maxBytes: manifestLimit, maxDepth: 4, maxNodes: 64 });
+    if (Object.keys(data).sort().join(',') !== 'binding,destinationName,durableOffset,durablePrefixSha256,expiresAtMs,parentIdentity,partIdentity,receiptAcknowledged,receiptId,receivedBytes,schemaVersion,state'
+      || data.schemaVersion !== 1 || data.destinationName !== basename(selection.destinationPath)
+      || !isIdentity(data.parentIdentity) || !sameInode(data.parentIdentity, selection.parentIdentity)
+      || !isIdentity(data.partIdentity) || typeof data.state !== 'string'
+      || !['RECEIVING', 'COMMITTING', 'LOCAL_COMMITTED', 'CANCELLED'].includes(data.state)
+      || typeof data.receivedBytes !== 'number' || !safeSize(data.receivedBytes)
+      || typeof data.durableOffset !== 'number' || !safeSize(data.durableOffset)
+      || data.durableOffset > data.receivedBytes || data.receivedBytes > expected.size
+      || typeof data.durablePrefixSha256 !== 'string' || !hashPattern.test(data.durablePrefixSha256)
+      || (data.receiptId !== null && !isUuid(data.receiptId)) || typeof data.receiptAcknowledged !== 'boolean'
+      || typeof data.expiresAtMs !== 'number' || !Number.isSafeInteger(data.expiresAtMs) || data.expiresAtMs <= 0) fail('LOCAL_UNSAFE');
+    const binding = validateBinding(data.binding);
+    if (JSON.stringify(binding) !== JSON.stringify(expected)) fail('LOCAL_CHANGED');
+    if ((data.state === 'COMMITTING' || data.state === 'LOCAL_COMMITTED')
+      && (data.receiptId === null || data.receivedBytes !== expected.size || data.durableOffset !== expected.size
+        || data.durablePrefixSha256 !== expected.sha256)) fail('LOCAL_UNSAFE');
+    if (data.receiptAcknowledged && data.state !== 'LOCAL_COMMITTED') fail('LOCAL_UNSAFE');
+    return data as unknown as Manifest;
+  } catch (error) {
+    if (error instanceof LocalFileError) throw error;
+    fail('LOCAL_UNSAFE');
+  }
+}
+
+/**
+ * Single download writer with a bounded FIFO. Each data buffer is borrowed until
+ * its write promise settles; callers must not mutate it. Sixteen admitted jobs
+ * hold at most 1 MiB of DATA, with separate reserved cancel/close barriers.
+ *
+ * All files are inside a private, same-volume task directory. COMMITTING and a
+ * stable receipt are durable before link publication. An existing destination
+ * is never overwritten. Cancellation never unlinks the destination, even after
+ * a post-link sync failure. This module does not resume RECEIVING data (G4).
+ * Indexing/expiry and eventual removal of committed task metadata belong to the
+ * app-private task registry; until then the part is just a second hard link.
+ */
+export class LocalDownload {
+  private tail: Promise<unknown> = Promise.resolve();
+  private queued = 0;
+  private closing = false;
+  private closed = false;
+  private cancellationRequested = false;
+  private cancelPending: Promise<LocalDownloadSnapshot> | undefined;
+  private closePending: Promise<void> | undefined;
+  private faulted = false;
+  private rolling: Hash = createHash('sha256');
+  private observed: FileIdentity | undefined;
+  private hasher: LocalFileHasher = defaultHasher;
+  private manifestIdentity: NativeFileIdentity | undefined;
+  private constructor(private readonly selection: DownloadSelection, private readonly parent: Directory,
+    private readonly workspace: Directory, private readonly part: FileHandle, private record: Manifest) {}
+
+  static async create(options: DownloadSelection & { binding: DownloadBinding; expiresAtMs?: number; hash?: LocalFileHasher }): Promise<LocalDownload> {
+    let parent: Directory | undefined, workspace: Directory | undefined, part: FileHandle | undefined;
+    try {
+      const destinationPath = checkPath(options.destinationPath); checkName(basename(destinationPath));
+      if (!isIdentity(options.parentIdentity)) fail('LOCAL_BAD_INPUT');
+      const binding = validateBinding(options.binding), expiresAtMs = options.expiresAtMs ?? Date.now() + 24 * 60 * 60 * 1000;
+      if (!Number.isSafeInteger(expiresAtMs) || expiresAtMs <= 0) fail('LOCAL_BAD_INPUT');
+      const selection = { destinationPath, parentIdentity: Object.freeze({ ...options.parentIdentity }) };
+      parent = await openDirectory(dirname(destinationPath), selection.parentIdentity);
+      const workspacePath = join(parent.path, `.sft-${binding.transferId}`);
+      await fs.mkdir(workspacePath, { mode: 0o700 });
+      workspace = await openDirectory(workspacePath, undefined, true);
+      if (workspace.identity.dev !== parent.identity.dev) fail('LOCAL_UNSAFE');
+      await workspace.file.sync(); await parent.file.sync();
+      part = await fs.open(join(workspacePath, 'content.part'), newFlags, 0o600);
+      const stat = await checkNamedFile(join(workspacePath, 'content.part'), part, undefined, true);
+      if (stat.nlink !== 1n || stat.size !== 0n || String(stat.dev) !== parent.identity.dev) fail('LOCAL_UNSAFE');
+      await part.sync(); await workspace.file.sync();
+      const record: Manifest = { schemaVersion: 1, binding, destinationName: basename(destinationPath),
+        parentIdentity: selection.parentIdentity, partIdentity: inode(stat), state: 'RECEIVING', receivedBytes: 0,
+        durableOffset: 0, durablePrefixSha256: emptyHash, receiptId: null, receiptAcknowledged: false, expiresAtMs };
+      const result = new LocalDownload(selection, parent, workspace, part, record);
+      result.observed = identity(stat);
+      result.hasher = options.hash ?? defaultHasher;
+      await result.persist(record); return result;
+    } catch (error) {
+      await Promise.allSettled([parent?.file.close(), workspace?.file.close(), part?.close()]);
+      // A failed initialization leaves only its exclusive task directory. The
+      // task registry may inspect/clean it; never reuse or recursively erase it.
+      throw translate(error);
+    }
+  }
+
+  /** Only receipt recovery for an already published file. No data resume/truncate/epoch reset. */
+  static async reopenCommitted(selection: DownloadSelection, expected: DownloadBinding,
+    options: { hash?: LocalFileHasher } = {}): Promise<LocalDownload> {
+    let parent: Directory | undefined, workspace: Directory | undefined, part: FileHandle | undefined;
+    try {
+      const destinationPath = checkPath(selection.destinationPath); checkName(basename(destinationPath));
+      if (!isIdentity(selection.parentIdentity)) fail('LOCAL_BAD_INPUT');
+      const binding = validateBinding(expected);
+      const trusted = { destinationPath, parentIdentity: Object.freeze({ ...selection.parentIdentity }) };
+      parent = await openDirectory(dirname(destinationPath), trusted.parentIdentity);
+      workspace = await openDirectory(join(parent.path, `.sft-${binding.transferId}`), undefined, true);
+      if (workspace.identity.dev !== parent.identity.dev) fail('LOCAL_UNSAFE');
+      const path = join(workspace.path, 'state.json'), stateFile = await fs.open(path, readFlags);
+      let record: Manifest, stateIdentity: NativeFileIdentity;
+      try {
+        const before = await checkNamedFile(path, stateFile, undefined, true);
+        if (before.size > BigInt(manifestLimit) || before.nlink !== 1n) fail('LOCAL_UNSAFE');
+        const bytes = Buffer.alloc(Number(before.size)); let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await stateFile.read(bytes, offset, bytes.length - offset, offset);
+          if (bytesRead <= 0 || bytesRead > bytes.length - offset) fail('LOCAL_CHANGED'); offset += bytesRead;
+        }
+        unchanged(before, await checkNamedFile(path, stateFile, inode(before), true));
+        record = parseManifest(bytes, trusted, binding); stateIdentity = inode(before);
+      } finally { await stateFile.close(); }
+      if (record.state !== 'COMMITTING' && record.state !== 'LOCAL_COMMITTED') fail('LOCAL_RECOVERY_REQUIRED');
+      part = await fs.open(join(workspace.path, 'content.part'), readFlags);
+      await checkNamedFile(join(workspace.path, 'content.part'), part, record.partIdentity, true);
+      const result = new LocalDownload(trusted, parent, workspace, part, record);
+      result.manifestIdentity = stateIdentity;
+      result.hasher = options.hash ?? defaultHasher;
+      if (!await result.existingFinal()) fail('LOCAL_RECOVERY_REQUIRED');
+      await result.finishExisting(result.hasher);
+      return result;
+    } catch (error) {
+      await Promise.allSettled([parent?.file.close(), workspace?.file.close(), part?.close()]);
+      throw translate(error);
+    }
+  }
+
+  snapshot(): LocalDownloadSnapshot {
+    return Object.freeze({ state: this.record.state, receivedBytes: this.record.receivedBytes,
+      durableOffset: this.record.durableOffset, durablePrefixSha256: this.record.durablePrefixSha256,
+      receipt: this.record.state === 'LOCAL_COMMITTED' ? Object.freeze(proof(this.record)!) : null,
+      receiptAcknowledged: this.record.receiptAcknowledged, expiresAtMs: this.record.expiresAtMs });
+  }
+  private run<T>(action: () => Promise<T>, reserved = false): Promise<T> {
+    if (this.closed || (this.closing && !reserved)) return Promise.reject(new LocalFileError('LOCAL_CLOSED'));
+    if (!reserved && this.queued >= maxQueued) return Promise.reject(new LocalFileError('LOCAL_BUSY'));
+    if (!reserved) this.queued++;
+    const result = this.tail.then(action).catch((error: unknown) => { throw translate(error); });
+    this.tail = result.then(() => undefined, () => undefined);
+    return result.finally(() => { if (!reserved) this.queued--; });
+  }
+  private async checkedPart(writable = false, compareReceived = true): Promise<BigIntStats> {
+    await checkDirectory(this.parent); await checkDirectory(this.workspace);
+    const stat = await checkNamedFile(join(this.workspace.path, 'content.part'), this.part, this.record.partIdentity, true);
+    if (String(stat.dev) !== this.parent.identity.dev || (writable && stat.nlink !== 1n)) fail('LOCAL_UNSAFE');
+    if (compareReceived && this.record.state === 'RECEIVING' && this.observed
+      && !sameIdentity(this.observed, identity(stat))) fail('LOCAL_CHANGED');
+    return stat;
+  }
+  private receiving(): void {
+    if (this.record.state === 'CANCELLED') fail('LOCAL_CANCELLED');
+    if (this.record.state !== 'RECEIVING' || this.faulted) fail('LOCAL_RECOVERY_REQUIRED');
+  }
+
+  /** Admitted synchronously so FINISH cannot overtake queued DATA. */
+  write(offset: number, bytes: Uint8Array): Promise<number> {
+    if (this.cancellationRequested) return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
+    if (!safeSize(offset) || !(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > chunkBytes
+      || offset + bytes.byteLength > this.record.binding.size) return Promise.reject(new LocalFileError('LOCAL_BAD_INPUT'));
+    return this.run(async () => {
+      this.receiving();
+      if (offset !== this.record.receivedBytes) fail('LOCAL_BAD_INPUT');
+      try {
+        const before = await this.checkedPart(true);
+        if (Number(before.size) !== offset) fail('LOCAL_CHANGED');
+        let written = 0;
+        while (written < bytes.byteLength) {
+          const length = bytes.byteLength - written;
+          const { bytesWritten } = await this.part.write(bytes, written, length, offset + written);
+          if (!Number.isInteger(bytesWritten) || bytesWritten <= 0 || bytesWritten > length) fail('LOCAL_IO');
+          written += bytesWritten;
+        }
+        const after = await this.checkedPart(true, false);
+        if (Number(after.size) !== offset + written) fail('LOCAL_CHANGED');
+        this.observed = identity(after);
+        this.rolling.update(bytes); this.record.receivedBytes += written; return this.record.receivedBytes;
+      } catch (error) { this.faulted = true; throw error; }
+    });
+  }
+
+  checkpoint(): Promise<LocalDownloadSnapshot> {
+    if (this.cancellationRequested) return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
+    return this.run(async () => {
+      this.receiving();
+      const before = await this.checkedPart(true);
+      if (Number(before.size) !== this.record.receivedBytes) { this.faulted = true; fail('LOCAL_CHANGED'); }
+      await this.part.sync(); unchanged(before, await this.checkedPart(true));
+      await this.persist({ ...this.record, durableOffset: this.record.receivedBytes,
+        durablePrefixSha256: this.rolling.copy().digest('hex') });
+      return this.snapshot();
+    });
+  }
+
+  publish(options: { hash?: LocalFileHasher } = {}): Promise<ReceiptProof> {
+    if (this.cancellationRequested && this.record.state !== 'LOCAL_COMMITTED') return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
+    return this.run(async () => {
+      if (this.record.state === 'LOCAL_COMMITTED') return proof(this.record)!;
+      if (this.record.state === 'CANCELLED') fail('LOCAL_CANCELLED');
+      if (this.faulted) fail('LOCAL_RECOVERY_REQUIRED');
+      if (this.record.receivedBytes !== this.record.binding.size) fail('LOCAL_SIZE_MISMATCH');
+      this.hasher = options.hash ?? this.hasher;
+      const hasher = this.hasher;
+      if (this.record.state === 'COMMITTING' && await this.existingFinal()) return this.finishExisting(hasher);
+      const before = await this.checkedPart(true);
+      await this.verifyContent(before, hasher);
+      await this.part.sync(); unchanged(before, await this.checkedPart(true));
+      // Keep the in-memory terminal barrier and receipt even if intent fsync
+      // fails. A retry must never return to data reception or mint a new ID.
+      this.record.state = 'COMMITTING'; this.record.receiptId ??= randomUUID();
+      await this.persist({ ...this.record, durableOffset: this.record.binding.size,
+        durablePrefixSha256: this.record.binding.sha256 });
+      unchanged(before, await this.checkedPart(true));
+      try { await fs.link(join(this.workspace.path, 'content.part'), this.selection.destinationPath); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !await this.existingFinal()) throw error;
+      }
+      await this.parent.file.sync();
+      const linked = await this.checkedPart();
+      // link() changes ctime/nlink; content length and mtime must still match
+      // the fully verified and synchronized inode.
+      if (linked.size !== before.size || linked.mtimeNs !== before.mtimeNs || linked.nlink !== 2n) fail('LOCAL_CHANGED');
+      if (!await this.existingFinal()) fail('LOCAL_CHANGED');
+      await this.persist({ ...this.record, state: 'LOCAL_COMMITTED' });
+      return proof(this.record)!;
+    });
+  }
+
+  /** Cancellation and publication share one queue. Successful publication always wins over later cancel. */
+  cancel(): Promise<LocalDownloadSnapshot> {
+    if (this.cancelPending) return this.cancelPending;
+    if (this.closing || this.closed) return Promise.reject(new LocalFileError('LOCAL_CLOSED'));
+    this.cancellationRequested = true;
+    const pending = this.run(async () => {
+      if (this.record.state === 'LOCAL_COMMITTED') return this.snapshot();
+      if (this.record.state === 'COMMITTING' && await this.existingFinal()) {
+        await this.finishExisting(this.hasher); return this.snapshot();
+      }
+      this.record.state = 'CANCELLED';
+      await this.persist({ ...this.record, receiptAcknowledged: false });
+      const partPath = join(this.workspace.path, 'content.part');
+      let present = true;
+      try { await fs.lstat(partPath); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') present = false; else throw error; }
+      if (present) {
+        const stat = await this.checkedPart();
+        if (stat.nlink !== 1n) fail('LOCAL_UNSAFE');
+        await fs.unlink(partPath);
+      }
+      await this.workspace.file.sync(); return this.snapshot();
+    }, true);
+    this.cancelPending = pending;
+    void pending.catch(() => { this.cancelPending = undefined; });
+    return pending;
+  }
+
+  markReceiptAcknowledged(receiptId: string): Promise<LocalDownloadSnapshot> {
+    return this.run(async () => {
+      if (this.record.state !== 'LOCAL_COMMITTED' || receiptId !== this.record.receiptId || !isUuid(receiptId)) fail('LOCAL_BAD_INPUT');
+      if (!this.record.receiptAcknowledged) await this.persist({ ...this.record, receiptAcknowledged: true });
+      return this.snapshot();
+    });
+  }
+
+  close(): Promise<void> {
+    if (this.closePending) return this.closePending;
+    this.closing = true;
+    this.closePending = this.run(async () => {
+      this.closed = true;
+      const results = await Promise.allSettled([this.part.close(), this.workspace.file.close(), this.parent.file.close()]);
+      const error = results.find(result => result.status === 'rejected');
+      if (error?.status === 'rejected') throw error.reason;
+    }, true);
+    return this.closePending;
+  }
+
+  private async verifyContent(before: BigIntStats, hasher: LocalFileHasher): Promise<void> {
+    if (Number(before.size) !== this.record.binding.size) fail('LOCAL_SIZE_MISMATCH');
+    const file = await fs.open(join(this.workspace.path, 'content.part'), readFlags);
+    try { unchanged(before, await checkNamedFile(join(this.workspace.path, 'content.part'), file, this.record.partIdentity, true)); }
+    catch (error) { await file.close(); throw error; }
+    const result = await hasher(file, identity(before));
+    if (!sameIdentity(result.identity, identity(before))) fail('LOCAL_CHANGED');
+    if (result.size !== this.record.binding.size) fail('LOCAL_SIZE_MISMATCH');
+    if (result.sha256 !== this.record.binding.sha256) fail('LOCAL_HASH_MISMATCH');
+    unchanged(before, await this.checkedPart());
+  }
+  /** An unrelated existing target is a conflict; symlinks never establish ownership. */
+  private async existingFinal(): Promise<boolean> {
+    await checkDirectory(this.parent); await checkDirectory(this.workspace);
+    let stat: BigIntStats;
+    try { stat = await fs.lstat(this.selection.destinationPath, { bigint: true }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+    if (!stat.isFile() || !sameInode(inode(stat), this.record.partIdentity)) return false;
+    regular(stat, true);
+    if (Number(stat.size) !== this.record.binding.size) fail('LOCAL_CHANGED');
+    return true;
+  }
+  private async finishExisting(hasher: LocalFileHasher): Promise<ReceiptProof> {
+    const before = await this.checkedPart(); await this.verifyContent(before, hasher);
+    if (!await this.existingFinal()) fail('LOCAL_CHANGED');
+    await this.parent.file.sync();
+    unchanged(before, await this.checkedPart());
+    await this.persist({ ...this.record, state: 'LOCAL_COMMITTED', durableOffset: this.record.binding.size,
+      durablePrefixSha256: this.record.binding.sha256 });
+    return proof(this.record)!;
+  }
+
+  private async persist(next: Manifest): Promise<void> {
+    await checkDirectory(this.parent); await checkDirectory(this.workspace);
+    const path = join(this.workspace.path, 'state.json');
+    if (this.manifestIdentity) {
+      const existing = await fs.open(path, readFlags);
+      try {
+        const stat = await checkNamedFile(path, existing, this.manifestIdentity, true);
+        if (stat.nlink !== 1n || stat.size > BigInt(manifestLimit)) fail('LOCAL_UNSAFE');
+      } finally { await existing.close(); }
+    }
+    const bytes = Buffer.from(JSON.stringify(next));
+    if (bytes.length > manifestLimit) fail('LOCAL_BAD_INPUT');
+    const temporaryPath = join(this.workspace.path, `.state-${randomUUID()}.tmp`);
+    const temporary = await fs.open(temporaryPath, newFlags, 0o600);
+    try {
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesWritten } = await temporary.write(bytes, offset, bytes.length - offset, offset);
+        if (bytesWritten <= 0 || bytesWritten > bytes.length - offset) fail('LOCAL_IO'); offset += bytesWritten;
+      }
+      await temporary.sync(); await checkDirectory(this.workspace);
+      if (this.manifestIdentity) await fs.rename(temporaryPath, path);
+      else await fs.link(temporaryPath, path);
+      // Record the new inode immediately, even if the following fsync fails.
+      this.manifestIdentity = inode(await temporary.stat({ bigint: true }));
+      await fs.unlink(temporaryPath).catch((error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw error; });
+      await checkNamedFile(path, temporary, this.manifestIdentity, true);
+      await this.workspace.file.sync(); this.record = next;
+    } finally {
+      await temporary.close();
+      await fs.unlink(temporaryPath).catch(() => undefined);
+    }
+  }
+}
