@@ -4,7 +4,8 @@ import { mkdir } from 'node:fs/promises';
 
 await mkdir('dist', { recursive: true });
 const common = { bundle: true, platform: 'node', target: 'node24', sourcemap: true, logLevel: 'info' };
-await build({ ...common, entryPoints: ['apps/server/src/main.ts', 'apps/server/src/db-worker.ts'], outdir: 'dist/server', format: 'esm', packages: 'external' });
+await build({ ...common, entryPoints: { main: 'apps/server/src/main.ts', 'db-worker': 'apps/server/src/db-worker.ts', 'database-worker': 'apps/server/src/db/worker.ts' }, outdir: 'dist/server', format: 'esm', packages: 'external' });
+await build({ ...common, entryPoints: ['tools/init-local.ts'], outdir: 'dist/tools', format: 'esm', packages: 'external' });
 await build({ ...common, entryPoints: ['apps/desktop/src/main.ts', 'apps/desktop/src/agent.ts'], outdir: 'dist/desktop', format: 'esm', external: ['electron'] });
 await build({ ...common, entryPoints: ['apps/desktop/src/preload.ts'], outfile: 'dist/desktop/preload.cjs', format: 'cjs', external: ['electron'] });
 await buildRenderer();

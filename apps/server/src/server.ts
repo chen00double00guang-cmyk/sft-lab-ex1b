@@ -1,0 +1,200 @@
+import tls from 'node:tls';
+import type { Socket } from 'node:net';
+import { AuthService, AuthError } from './auth/service.js';
+import { DatabaseClient } from './db/client.js';
+import { AdmissionController, TokenBucket } from './admission.js';
+import { createServerTlsOptions, PasswordService, type ServerIdentity } from '../../../packages/security/src/index.js';
+import { WireConnection } from '../../../packages/transport/src/connection.js';
+import { Heartbeat } from '../../../packages/transport/src/heartbeat.js';
+import { MessageType, ProtocolError, G1_DEFAULT_LIMITS, G1_HEARTBEAT, createSuccessMetadata as successMetadata, validateG1Request, type Frame, type JsonObject } from '../../../packages/protocol/src/index.js';
+
+interface Peer {
+  id: string; raw: Socket; wire: WireConnection | null; hello: boolean;
+  controller: AbortController; heartbeat: Heartbeat | null; requests: TokenBucket;
+  closed: Promise<void>;
+  handshakeTimer: ReturnType<typeof setTimeout>;
+}
+export interface ServerOptions {
+  identity: ServerIdentity;
+  database: DatabaseClient;
+  host?: '127.0.0.1' | '::1';
+  port?: number;
+  log?: (entry: { event: string; code: string; connectionId?: string }) => void;
+}
+
+const publicErrors: Record<string, string> = {
+  AUTH_FAILED: '账号或凭据无效。', AUTH_REQUIRED: '请先登录。', AUTH_TIMEOUT: '登录已超时，请重新连接。',
+  AUTH_IN_PROGRESS: '正在验证身份，请稍候。', ALREADY_AUTHENTICATED: '当前连接已登录。',
+  SESSION_LIMIT: '此账号已达到连接数量上限。', RATE_LIMITED: '请求过于频繁，请稍后重试。',
+  SERVER_BUSY: '服务繁忙，请稍后重试。', BAD_STATE: '当前连接状态不允许此操作。',
+  UNSUPPORTED_OPERATION: '当前阶段尚未提供此操作。', AUTH_UNAVAILABLE: '身份服务暂不可用，请联系维护者。',
+  SERVICE_MAINTENANCE: '服务正在维护，请稍后重试。',
+};
+
+/** G1 listening service: only HELLO, password login, heartbeat and logout are advertised. */
+export class SftServer {
+  readonly auth: AuthService;
+  private readonly passwords = new PasswordService();
+  private readonly admission = new AdmissionController();
+  private readonly peers = new Map<string, Peer>();
+  private readonly socketKeys = new Map<string, string>();
+  private readonly server: tls.Server;
+  private stopPromise: Promise<void> | null = null;
+  private startPromise: Promise<{ host: string; port: number }> | null = null;
+  private stopping = false;
+  private ready = false;
+
+  constructor(private readonly options: ServerOptions) {
+    this.auth = new AuthService({ database: options.database, passwords: this.passwords,
+      onInvalidated: (id, code) => this.peers.get(id)?.wire?.close(code) });
+    this.server = tls.createServer(createServerTlsOptions(options.identity));
+    this.server.on('connection', raw => this.accept(raw));
+    this.server.on('secureConnection', socket => this.secure(socket));
+    this.server.on('tlsClientError', (_error, socket) => { socket.destroy(); this.log('TLS_REJECTED', 'TLS_REJECTED'); });
+    this.server.on('error', () => this.log('LISTENER_ERROR', 'SERVER_UNAVAILABLE'));
+  }
+
+  start(): Promise<{ host: string; port: number }> {
+    if (this.stopping) return Promise.reject(new Error('Server lifecycle violation'));
+    this.startPromise ??= this.startListening();
+    return this.startPromise;
+  }
+
+  private async startListening(): Promise<{ host: string; port: number }> {
+    // Startup health check precedes public admission.
+    await this.options.database.call('health', {});
+    if (this.stopping) throw new Error('Server startup cancelled');
+    await new Promise<void>((resolve, reject) => {
+      const error = (failure: Error): void => { this.server.off('listening', listening); reject(failure); };
+      const listening = (): void => { this.server.off('error', error); resolve(); };
+      this.server.once('error', error); this.server.once('listening', listening);
+      this.server.listen({ host: this.options.host ?? '127.0.0.1', port: this.options.port ?? 7443 });
+    });
+    if (this.stopping) throw new Error('Server startup cancelled');
+    this.ready = true;
+    const address = this.server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing server address');
+    this.log('SERVER_READY', 'OK');
+    return { host: address.address, port: address.port };
+  }
+
+  private accept(raw: Socket): void {
+    let id: string;
+    try { id = this.admission.acquire(raw.remoteAddress ?? ''); }
+    catch { raw.destroy(); this.log('ADMISSION_REJECTED', 'SERVER_BUSY'); return; }
+    raw.setKeepAlive(true, 30_000);
+    raw.setNoDelay(true);
+    const key = `${raw.remoteAddress}:${raw.remotePort}`;
+    let finishClose!: () => void;
+    const closed = new Promise<void>(resolve => { finishClose = resolve; });
+    // Absolute admission deadline: trickling bytes cannot extend the TLS budget.
+    const handshakeTimer = setTimeout(() => raw.destroy(), 10_000);
+    handshakeTimer.unref();
+    const peer: Peer = { id, raw, wire: null, hello: false, controller: new AbortController(), heartbeat: null, requests: new TokenBucket(20, 40), closed, handshakeTimer };
+    this.peers.set(id, peer); this.socketKeys.set(key, id);
+    raw.on('error', () => {});
+    raw.once('close', () => {
+      clearTimeout(peer.handshakeTimer);
+      peer.heartbeat?.stop(); peer.controller.abort(); peer.wire?.close('CONNECTION_CLOSED');
+      this.auth.disconnect(id); this.admission.release(id); this.peers.delete(id); this.socketKeys.delete(key);
+      finishClose();
+    });
+  }
+
+  private secure(socket: tls.TLSSocket): void {
+    const id = this.socketKeys.get(`${socket.remoteAddress}:${socket.remotePort}`);
+    const peer = id ? this.peers.get(id) : undefined;
+    if (!peer || this.stopPromise) { socket.destroy(); return; }
+    clearTimeout(peer.handshakeTimer);
+    socket.setKeepAlive(true, 30_000);
+    socket.setNoDelay(true);
+    try { this.auth.register({ connectionId: peer.id, remoteAddress: socket.remoteAddress!, deadlineMs: performance.now() + 30_000, signal: peer.controller.signal }); }
+    catch { socket.destroy(); return; }
+    peer.wire = new WireConnection(socket, 'server', {
+      onRequest: frame => this.request(peer, frame),
+      onEvent: () => { throw new ProtocolError('BAD_FRAME', 'No client event is supported before transfer implementation'); },
+      onClose: code => { peer.heartbeat?.stop(); this.auth.disconnect(peer.id); peer.controller.abort(); peer.raw.destroy(); this.log('CONNECTION_CLOSED', code, peer.id); },
+    });
+    this.log('TLS_CONNECTED', 'OK', peer.id);
+  }
+
+  private async request(peer: Peer, frame: Frame): Promise<void> {
+    const wire = peer.wire;
+    if (!wire) return;
+    if (!peer.requests.take()) { await wire.respond(frame, this.error('RATE_LIMITED'), { type: MessageType.ERROR }); wire.close('RATE_LIMITED'); return; }
+    // Known future operations receive an explicit error, not a fabricated success.
+    if (![MessageType.HELLO, MessageType.AUTH_PASSWORD, MessageType.PING, MessageType.LOGOUT].some(type => type === frame.header.type)) {
+      await wire.respond(frame, this.error(this.auth.principal(peer.id) ? 'UNSUPPORTED_OPERATION' : 'AUTH_REQUIRED'), { type: MessageType.ERROR }); return;
+    }
+    const message = validateG1Request(frame, 'client');
+    try {
+      if (message.type === MessageType.HELLO) {
+        if (peer.hello) throw new AuthError('INVALID_INPUT');
+        peer.hello = true;
+        await wire.respond(frame, { ...successMetadata('连接已建立。'), version: 1, connectionId: peer.id,
+          capabilities: ['password'], limits: { ...G1_DEFAULT_LIMITS }, heartbeat: { ...G1_HEARTBEAT } });
+        if (!wire.stats().closed) peer.heartbeat = new Heartbeat(wire, 'client');
+      } else {
+        if (!peer.hello) { await wire.respond(frame, this.error('BAD_STATE'), { type: MessageType.ERROR }); return; }
+        if (message.type === MessageType.PING) await wire.respond(frame, { ...successMetadata(), nonce: message.metadata.nonce });
+        else if (message.type === MessageType.AUTH_PASSWORD) {
+          const password = Buffer.from(message.metadata.password, 'utf8');
+          message.metadata.password = '';
+          frame.metadata.password = '';
+          try {
+            const principal = await this.auth.loginPassword(peer.id, { username: message.metadata.username, password });
+            this.admission.promote(peer.id);
+            await wire.respond(frame, { ...successMetadata('登录成功。'), user: { userId: principal.userId, username: principal.username }, roots: [], session: { authMethod: 'password', maxConnections: 2 } });
+            this.log('AUTHENTICATED', 'OK', peer.id);
+          } finally { password.fill(0); }
+        } else if (message.type === MessageType.LOGOUT) {
+          this.auth.disconnect(peer.id);
+          await wire.respond(frame, successMetadata('已退出。'));
+          wire.close('LOGOUT');
+        }
+      }
+    } catch (error) {
+      if (!(error instanceof AuthError)) throw error;
+      await wire.respond(frame, this.error(error.code, error.retryAfterMs), { type: MessageType.ERROR });
+      if (['SERVICE_MAINTENANCE', 'AUTH_UNAVAILABLE', 'AUTH_TIMEOUT'].includes(error.code)) wire.close(error.code);
+    }
+  }
+
+  private error(code: string, retryAfterMs?: number): JsonObject {
+    return { ok: false, code, message: publicErrors[code] ?? '请求未完成，请重新连接后重试。',
+      retryable: ['SERVER_BUSY', 'RATE_LIMITED', 'SERVICE_MAINTENANCE'].includes(code),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs: Math.min(300_000, retryAfterMs) }) };
+  }
+
+  private log(event: string, code: string, connectionId?: string): void {
+    try { this.options.log?.({ event, code, ...(connectionId === undefined ? {} : { connectionId }) }); } catch { /* Observational callbacks cannot alter protocol state. */ }
+  }
+
+  stats(): { ready: boolean; admission: ReturnType<AdmissionController['stats']>; authentication: ReturnType<AuthService['stats']>; peers: { connectionId: string; hello: boolean; heartbeat: ReturnType<Heartbeat['stats']> | null }[] } {
+    return { ready: this.ready && !this.stopPromise, admission: this.admission.stats(), authentication: this.auth.stats(),
+      peers: [...this.peers.values()].map(peer => ({ connectionId: peer.id, hello: peer.hello, heartbeat: peer.heartbeat?.stats() ?? null })) };
+  }
+
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
+    this.stopping = true;
+    this.admission.drain();
+    this.stopPromise = (async () => {
+      // A pending health check must never reopen the listener after stop resolves.
+      await this.startPromise?.catch(() => {});
+      const closed = this.server.listening ? new Promise<void>(resolve => this.server.close(() => resolve())) : Promise.resolve();
+      const peers = [...this.peers.values()];
+      await Promise.allSettled(peers.map(async peer => {
+        peer.heartbeat?.stop();
+        try { if (peer.hello && peer.wire) await peer.wire.request(MessageType.GOAWAY, { reason: 'SERVER_SHUTDOWN', retryAfterMs: 1000 }, { timeoutMs: 1000 }); }
+        finally { peer.wire?.close('SERVER_SHUTDOWN'); peer.raw.destroy(); }
+      }));
+      this.auth.close(); this.passwords.close();
+      // The listener callback may precede individual socket close handlers.
+      await Promise.all([closed, ...peers.map(peer => peer.closed)]);
+      this.ready = false;
+      this.log('SERVER_STOPPED', 'OK');
+    })();
+    return this.stopPromise;
+  }
+}
