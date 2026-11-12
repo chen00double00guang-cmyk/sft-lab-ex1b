@@ -148,7 +148,7 @@ for (const reason of ['cancelled', 'revoked', 'expired'] as const) {
       try { raw.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(seeded.transferId); } finally { raw.close(); }
     }
     await f.launch();
-    assert.equal((await f.task(seeded)).state, reason === 'cancelled' ? 'CANCELLED' : 'FAILED');
+    assert.equal((await f.task(seeded)).state, reason === 'cancelled' ? 'CANCELLED' : reason === 'expired' ? 'EXPIRED' : 'FAILED');
     await absent(f.staging(seeded)); await absent(f.object(seeded));
     assert.deepEqual((await f.visible()).entries, []);
     await settled(f, 0);
@@ -267,7 +267,7 @@ for (const reason of ['cancelled', 'expired'] as const) {
     }
     await f.launch();
     const ended = await f.task(seeded);
-    assert.equal(ended.state, reason === 'cancelled' ? 'CANCELLED' : 'FAILED');
+    assert.equal(ended.state, reason === 'cancelled' ? 'CANCELLED' : 'EXPIRED');
     assert.equal(ended.durableOffset, String(confirmed)); assert.equal(ended.durablePrefixSha256, digest(content.subarray(0, confirmed)));
     assert.deepEqual((await f.visible()).entries, []);
     await absent(f.staging(seeded)); await settled(f, 0);

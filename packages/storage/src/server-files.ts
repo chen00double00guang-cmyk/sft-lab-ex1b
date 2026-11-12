@@ -210,6 +210,48 @@ export class ServerFiles {
     return this.staging(transferId, false, options.readOnly === true);
   }
 
+  /** Read-only absence evidence under the original root/staging capabilities.
+   * A present entry is not permission to use it; openStaging still validates the file.
+   */
+  async stagingPresence(transferId: string): Promise<'absent' | 'present'> {
+    try {
+      uuid(transferId);
+      return await this.inDirectory('staging', async directory => {
+        try { await fs.lstat(join(directory.path, `${transferId}.part`)); return 'present' as const; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+          // inDirectory rechecks both anchored ancestors before accepting this absence.
+          return 'absent' as const;
+        }
+      });
+    } catch (error) {
+      const translated = translate(error);
+      // Ancestor disappearance must never look like an absent staging leaf.
+      if (translated.code === 'STORAGE_NOT_FOUND') throw new StorageError('STORAGE_CHANGED');
+      throw translated;
+    }
+  }
+
+  /** The object leaf may be absent only inside a verified existing shard.
+   * Missing or replaced root/objects/shard directories are capability failures.
+   */
+  async objectPresence(objectId: string): Promise<'absent' | 'present'> {
+    try {
+      uuid(objectId);
+      return await this.inObjectDirectory(objectId, false, async directory => {
+        try { await fs.lstat(join(directory.path, objectId)); return 'present' as const; }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+          return 'absent' as const;
+        }
+      });
+    } catch (error) {
+      const translated = translate(error);
+      if (translated.code === 'STORAGE_NOT_FOUND') throw new StorageError('STORAGE_CHANGED');
+      throw translated;
+    }
+  }
+
   /** The coordinator must persist RESETTING and drain/close the previous writer first.
    * Verify before truncation, sync, then reconstruct and recheck the prefix. Failure
    * closes our descriptor but leaves the fragment for replay of the durable intent.

@@ -8,6 +8,7 @@ import { ServerFiles, StorageError } from '../../../../packages/storage/src/serv
 import { HashPool } from '../../../../packages/storage/src/hash-pool.js';
 import { UploadWriter } from './upload-writer.js';
 import { DownloadCoordinator } from './downloads.js';
+import { StartupRecovery } from './recovery.js';
 import { bytes, codeOf, idOf, terminal, transferError, type TransferPeer } from './common.js';
 export type { TransferPeer } from './common.js';
 export { transferError } from './common.js';
@@ -306,10 +307,18 @@ export class TransferCoordinator {
   }
 
   private async recover(): Promise<void> {
+    const recovery = new StartupRecovery(this.db, this.files, this.hashes);
+    await recovery.expire();
     let cursor: string | undefined;
     do {
       const page = await this.db.call('tasks.recovery', { ...(cursor ? { cursor } : {}), limit: 20 });
-      for (const record of page.tasks) await this.recoverTask(record);
+      for (const record of page.tasks) {
+        if (!terminal(record.task)) await recovery.checkExpiry(record);
+        if (record.resumable && ['PREPARING', 'READY', 'TRANSFERRING', 'PAUSING', 'PAUSED', 'INTERRUPTED'].includes(record.task.state)) {
+          const failed = await recovery.retain(record);
+          if (failed) await this.cleanup(failed, record.commitIntent);
+        } else await this.recoverTask(record);
+      }
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
   }
