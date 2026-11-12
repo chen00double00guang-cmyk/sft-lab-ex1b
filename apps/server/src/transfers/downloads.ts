@@ -1,4 +1,4 @@
-import { createHash, type Hash } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { DatabaseClient } from '../db/client.js';
@@ -9,14 +9,15 @@ import { MessageType, ProtocolError, EMPTY_SHA256, createSuccessMetadata, valida
   type DownloadBeginRequestMetadata, type DownloadTaskSnapshot, type Frame, type ReceiptProof, type TaskSnapshot } from '../../../../packages/protocol/src/index.js';
 import { HashPool } from '../../../../packages/storage/src/hash-pool.js';
 import { ServerFiles, type FileIdentity } from '../../../../packages/storage/src/server-files.js';
-import { bytes, codeOf, idOf, terminal, transferError, type TransferPeer } from './common.js';
+import { bytes, codeOf, idOf, leaseKey, terminal, transferError, type TransferPeer } from './common.js';
 
 interface Point { hash: string; written: Promise<void> }
 interface Download {
   peer: TransferPeer; actor: TaskLeaseActor; task: DownloadTaskSnapshot; controller: AbortController;
+  readonly creditId: string;
   file: FileHandle | null; identity: FileIdentity | null; hash: Hash; points: Map<number, Point>;
   sent: number; durable: number; seenDurable: number; seenHash: string; limit: number; windowSeen: boolean;
-  permitted: boolean; responseReady: boolean; announced: boolean; stopping: boolean; admitted: boolean; finishSent: boolean; lastProgressAt: number;
+  permitted: boolean; responseReady: boolean; announced: boolean; stopping: boolean; admitted: boolean; detached: boolean; finishSent: boolean; lastProgressAt: number;
   lane: Promise<void>; preparing: Promise<void> | null; pumping: Promise<void> | null; retiring: Promise<void> | null;
   decision: Promise<void> | null; disconnect(): void;
 }
@@ -54,7 +55,9 @@ export class DownloadCoordinator {
     this.chunkBytes = Math.min(64 * 1024, this.db.resources.maxPayloadBytes);
     this.credit = options.credit; this.log = options.log ?? (() => {});
   }
-  owns(transferId: string): boolean { return this.downloads.has(transferId) || this.retired.has(transferId); }
+  owns(transferId: string): boolean {
+    return this.downloads.has(transferId) || [...this.retired.values()].some(value => value.actor.transferId === transferId);
+  }
   stats() { return { downloads: this.downloads.size, pending: this.pending.size }; }
   private track(job: Promise<void>): Promise<void> {
     this.pending.add(job); void job.finally(() => this.pending.delete(job)).catch(() => {}); return job;
@@ -91,15 +94,15 @@ export class DownloadCoordinator {
       } else await response;
       return;
     }
-    const value: Download = { peer, actor: { ...actor, transferId: task.transferId, leaseEpoch: '0' }, task,
+    const value: Download = { peer, actor: { ...actor, transferId: task.transferId, leaseEpoch: '0' }, task, creditId: randomUUID(),
       controller: new AbortController(), file: null, identity: null, hash: createHash('sha256'), points: new Map(),
       sent: 0, durable: 0, seenDurable: 0, seenHash: EMPTY_SHA256, limit: 0, windowSeen: false,
-      permitted: false, responseReady: false, announced: false, stopping: false, admitted: false, finishSent: false, lastProgressAt: performance.now(),
+      permitted: false, responseReady: false, announced: false, stopping: false, admitted: false, detached: false, finishSent: false, lastProgressAt: performance.now(),
       lane: Promise.resolve(), preparing: null, pumping: null, retiring: null, decision: null,
       disconnect: () => { void this.stop(value, 'CONNECTION_CLOSED', true).catch(error => this.log('DOWNLOAD_STOP_FAILED', codeOf(error))); } };
     this.downloads.set(task.transferId, value); peer.wire.signal.addEventListener('abort', value.disconnect, { once: true });
     try {
-      this.actor(peer); this.credit.admit(task.transferId, actor.connectionId, actor.userId); value.admitted = true;
+      this.actor(peer); this.credit.admit(value.creditId, actor.connectionId, actor.userId); value.admitted = true;
       // Register PREPARING before starting any work that could emit a task event.
       const response = peer.wire.respond(frame, { ...createSuccessMetadata(), task, lease: null }, { transferId: bytes(task.transferId) });
       value.announced = true; await response;
@@ -131,7 +134,7 @@ export class DownloadCoordinator {
     const message = validateG2Event(frame, 'client');
     if (message.type !== MessageType.WINDOW && message.type !== MessageType.CHECKPOINT) throw new ProtocolError('BAD_FRAME', 'Unexpected download event');
     const value = this.downloads.get(idOf(frame));
-    if (!value) return this.retiredEvent(peer, frame);
+    if (!value || value.actor.connectionId !== peer.connectionId || value.actor.leaseEpoch !== message.metadata.leaseEpoch) return this.retiredEvent(peer, frame);
     this.owned(value.actor, peer, message.metadata.leaseEpoch);
     if (!value.permitted) throw new ProtocolError('BAD_FRAME', 'Download lease has not been returned');
     if (message.type === MessageType.WINDOW) {
@@ -155,15 +158,17 @@ export class DownloadCoordinator {
       await point.written;
       if (value.stopping || terminal(value.task)) return;
       value.task = downloadTask(await this.db.call('tasks.checkpoint', { ...value.actor, durableOffset: String(offset), durablePrefixSha256: hash }));
-      if (value.admitted) this.credit.release(value.task.transferId, offset - value.durable);
+      if (value.admitted) this.credit.release(value.creditId, offset - value.durable);
       value.durable = offset; value.lastProgressAt = performance.now();
       this.releaseAcknowledged(value);
     }).then(() => { this.kickAll(); }, error => this.stop(value, codeOf(error)));
     return this.track(job);
   }
   private retiredEvent(peer: TransferPeer, frame: Frame): Promise<void> {
-    const old = this.retired.get(idOf(frame)), message = validateG2Event(frame, 'client');
-    if (!old || old.expiresAt < performance.now() || (message.type !== MessageType.WINDOW && message.type !== MessageType.CHECKPOINT)) {
+    const message = validateG2Event(frame, 'client');
+    if (message.type !== MessageType.WINDOW && message.type !== MessageType.CHECKPOINT) throw new ProtocolError('BAD_FRAME', 'Unexpected download event');
+    const old = this.retired.get(leaseKey(idOf(frame), peer.connectionId, message.metadata.leaseEpoch));
+    if (!old || old.expiresAt < performance.now()) {
       throw new ProtocolError('BAD_FRAME', 'Unknown download lease');
     }
     this.owned(old.actor, peer, message.metadata.leaseEpoch);
@@ -182,12 +187,14 @@ export class DownloadCoordinator {
   }
   private kickAll(): void { for (const value of this.downloads.values()) this.kick(value); }
   private kick(value: Download): void {
-    if (value.pumping || value.stopping || !value.responseReady || !value.windowSeen || value.task.state !== 'TRANSFERRING') return;
+    if (this.downloads.get(value.task.transferId) !== value || value.pumping || value.stopping
+      || !value.responseReady || !value.windowSeen || value.task.state !== 'TRANSFERRING') return;
     value.pumping = this.track(this.pump(value).finally(() => {
       value.pumping = null;
       if (value.stopping || value.task.state === 'AWAITING_RECEIPT') this.retire(value);
-      else if (value.sent < Number(value.task.size) && value.sent + Math.min(this.chunkBytes, Number(value.task.size) - value.sent) <= value.limit
-        && value.admitted && this.credit.available(value.task.transferId) >= Math.min(this.chunkBytes, Number(value.task.size) - value.sent)) this.kick(value);
+      else if (this.downloads.get(value.task.transferId) === value && value.sent < Number(value.task.size)
+        && value.sent + Math.min(this.chunkBytes, Number(value.task.size) - value.sent) <= value.limit
+        && value.admitted && this.credit.available(value.creditId) >= Math.min(this.chunkBytes, Number(value.task.size) - value.sent)) this.kick(value);
     }));
   }
   private async current(value: Download): Promise<void> {
@@ -202,7 +209,7 @@ export class DownloadCoordinator {
     try {
       while (!value.stopping && value.sent < Number(value.task.size)) {
         const count = Math.min(this.chunkBytes, Number(value.task.size) - value.sent);
-        if (value.sent + count > value.limit || !value.admitted || !this.credit.reserve(value.task.transferId, count)) return;
+        if (value.sent + count > value.limit || !value.admitted || !this.credit.reserve(value.creditId, count)) return;
         // Recheck on every chunk, bounding post-revocation reads to at most 64 KiB.
         await this.current(value);
         if (value.stopping) return;
@@ -250,7 +257,7 @@ export class DownloadCoordinator {
       if (response.metadata.state === 'LOCAL_COMMITTED') await this.complete(value.peer, value.task.transferId, response.metadata.receipt);
     } catch (error) {
       if (value.peer.wire.signal.aborted || codeOf(error) === 'REQUEST_TIMEOUT') return; // Durable receipt can arrive on a later connection.
-      if (error instanceof ProtocolError) value.peer.wire.close('BAD_FRAME');
+      if (error instanceof ProtocolError && this.downloads.get(value.task.transferId) === value) value.peer.wire.close('BAD_FRAME');
       throw error;
     }
   }
@@ -280,36 +287,45 @@ export class DownloadCoordinator {
       value.task = downloadTask(await this.db.call('tasks.terminate', { transferId: value.task.transferId,
         connectionId: value.actor.connectionId, leaseEpoch: value.actor.leaseEpoch, state: 'FAILED', error: transferError(code) }));
       await this.notify(value);
-    }).catch(error => { this.log('DOWNLOAD_STOP_FAILED', codeOf(error)); value.peer.wire.close('TRANSFER_UNAVAILABLE'); });
+    }).catch(error => {
+      this.log('DOWNLOAD_STOP_FAILED', codeOf(error));
+      if (this.downloads.get(value.task.transferId) === value) value.peer.wire.close('TRANSFER_UNAVAILABLE');
+    });
     this.retire(value); return value.decision;
   }
   private async notify(value: Download): Promise<void> {
-    if (value.announced && !value.peer.wire.signal.aborted && value.peer.principal()?.userId === value.actor.userId) {
+    if (this.downloads.get(value.task.transferId) === value && value.announced
+      && !value.peer.wire.signal.aborted && value.peer.principal()?.userId === value.actor.userId) {
       await value.peer.wire.event(MessageType.TASK_EVENT, { task: value.task }, { transferId: bytes(value.task.transferId) }).catch(() => {});
     }
   }
   private releaseAcknowledged(value: Download): void {
     if (value.admitted && value.task.state === 'AWAITING_RECEIPT' && value.durable === Number(value.task.size)) {
-      this.credit.remove(value.task.transferId); value.admitted = false;
+      this.credit.remove(value.creditId); value.admitted = false;
     }
   }
   private retire(value: Download): void {
-    if (value.retiring) return;
+    if (value.retiring || value.detached) return;
     value.retiring = this.track((async () => {
       await Promise.allSettled([value.preparing, value.pumping]); await value.lane;
       // Disk close failures are observable, but cannot strand a drained task's memory budget.
       try { await value.file?.close(); }
       catch (error) { this.log('DOWNLOAD_CLEANUP_FAILED', codeOf(error)); }
       finally { value.file = null; }
-      if (value.admitted && (value.stopping || terminal(value.task))) { this.credit.remove(value.task.transferId); value.admitted = false; }
+      if (value.admitted && (value.stopping || terminal(value.task))) { this.credit.remove(value.creditId); value.admitted = false; }
       else this.releaseAcknowledged(value);
       if (value.stopping || terminal(value.task)) {
         if (!value.peer.wire.signal.aborted && value.permitted) {
           if (this.retired.size >= 64) this.retired.delete(this.retired.keys().next().value!);
-          this.retired.set(value.task.transferId, { actor: { ...value.actor }, sent: value.sent, seenDurable: value.seenDurable,
+          this.retired.set(leaseKey(value.task.transferId, value.actor.connectionId, value.actor.leaseEpoch), {
+            actor: { ...value.actor }, sent: value.sent, seenDurable: value.seenDurable,
             seenHash: value.seenHash, limit: value.limit, size: Number(value.task.size), points: value.points, expiresAt: performance.now() + 30_000 });
         }
-        value.peer.wire.signal.removeEventListener('abort', value.disconnect); this.downloads.delete(value.task.transferId);
+        value.peer.wire.signal.removeEventListener('abort', value.disconnect);
+        if (this.downloads.get(value.task.transferId) === value) this.downloads.delete(value.task.transferId);
+        // A late retire must not recreate the old lease or roll back its drained ACKs.
+        // AWAITING_RECEIPT keeps this false until the final receipt/abort detaches it.
+        value.detached = true;
       }
     })().catch(error => this.log('DOWNLOAD_CLEANUP_FAILED', codeOf(error))).finally(() => {
       value.retiring = null;

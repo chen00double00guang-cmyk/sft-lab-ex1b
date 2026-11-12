@@ -9,6 +9,8 @@ export interface TransferPeer {
 }
 export const terminal = (task: TaskSnapshot): boolean => ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'].includes(task.state);
 export const bytes = (id: string): Buffer => Buffer.from(id.replaceAll('-', ''), 'hex');
+/** Internal routing only; protocol IDs and credit UUIDs remain separate. */
+export const leaseKey = (transferId: string, connectionId: string, leaseEpoch: string): string => `${transferId}:${connectionId}:${leaseEpoch}`;
 export function idOf(frame: Frame): string {
   const hex = Buffer.from(frame.header.transferId).toString('hex');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
