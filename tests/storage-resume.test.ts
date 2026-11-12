@@ -147,6 +147,73 @@ test('staging reset rejects invalid bounds, missing files, short fragments and o
   assert.deepEqual(await fs.readFile(path), bytes); assert(captured.opened.every(file => file.fd === -1));
 });
 
+test('staging reset captures offset before scan so later option changes cannot expand the fragment', async t => {
+  const f = await fixture(t), { files, staging } = await f.server(), bytes = Buffer.from('durable prefix and unconfirmed tail');
+  const { id, path } = await staging(bytes), offset = 8;
+  const options = { offset, expectedPrefixSha256: digest(bytes.subarray(0, offset)), expectedSize: bytes.length };
+  const captured = captureResetHandles(t, files, file => {
+    const original = file.read.bind(file);
+    t.mock.method(file, 'read', async (buffer: Buffer, start: number, length: number, position: number) => {
+      const result = await original(buffer, start, length, position);
+      options.offset = bytes.length + 128;
+      return result;
+    });
+  });
+  const reset = await files.resetStaging(id, options); f.keep(reset.file);
+  const stored = await fs.readFile(path);
+  assert.equal(stored.length, offset, 'the original validated target must be used for truncate');
+  assert.deepEqual(stored, bytes.subarray(0, offset));
+  assert.equal(reset.offset, offset); assert.equal(reset.identity.size, offset);
+  assert.equal(reset.sha256, digest(stored));
+  assert.equal(reset.hash.update(bytes.subarray(offset)).digest('hex'), digest(bytes));
+  await reset.file.close(); assert.equal(captured.opened[0]!.fd, -1);
+});
+
+test('staging reset captures size, prefix and signal before opening its file', async t => {
+  const f = await fixture(t), { files, staging } = await f.server(), bytes = Buffer.from('original input snapshot');
+  const { id, path } = await staging(bytes), offset = 8, controller = new AbortController(), substituted = new AbortController();
+  const options = { offset, expectedPrefixSha256: digest(bytes.subarray(0, offset)), expectedSize: bytes.length, signal: controller.signal };
+  const pending = files.resetStaging(id, options);
+  options.offset = bytes.length + 1; options.expectedSize = 0; options.expectedPrefixSha256 = 'f'.repeat(64);
+  substituted.abort(); options.signal = substituted.signal;
+  const reset = await pending; f.keep(reset.file);
+  assert.equal(reset.offset, offset); assert.equal(reset.sha256, digest(bytes.subarray(0, offset)));
+  assert.deepEqual(await fs.readFile(path), bytes.subarray(0, offset));
+  assert.equal(reset.hash.update(bytes.subarray(offset)).digest('hex'), digest(bytes));
+});
+
+test('staging reset cannot bypass its captured size or prefix checks by changing caller options', async t => {
+  const f = await fixture(t), { files, staging } = await f.server(), bytes = Buffer.from('actual prefix and length');
+  const { id, path } = await staging(bytes), offset = 8;
+  const sizeOptions = { offset, expectedPrefixSha256: digest(bytes.subarray(0, offset)), expectedSize: bytes.length - 1 };
+  const sizeCheck = files.resetStaging(id, sizeOptions); sizeOptions.expectedSize = bytes.length;
+  await assert.rejects(sizeCheck, { code: 'STORAGE_SIZE_MISMATCH' });
+  const prefixOptions = { offset, expectedPrefixSha256: 'f'.repeat(64), expectedSize: bytes.length };
+  const captured = captureResetHandles(t, files, file => {
+    const read = file.read.bind(file);
+    t.mock.method(file, 'read', async (buffer: Buffer, start: number, length: number, position: number) => {
+      const result = await read(buffer, start, length, position);
+      prefixOptions.expectedPrefixSha256 = digest(bytes.subarray(0, offset)); return result;
+    });
+  });
+  await assert.rejects(files.resetStaging(id, prefixOptions), { code: 'STORAGE_HASH_MISMATCH' });
+  assert.deepEqual(await fs.readFile(path), bytes); assert(captured.opened.every(file => file.fd === -1));
+});
+
+test('staging reset retains the original abort signal when options replace it during truncate', async t => {
+  const f = await fixture(t), { files, staging } = await f.server(), bytes = Buffer.from('abort between truncate and sync');
+  const { id, path } = await staging(bytes), offset = 8, originalController = new AbortController(), replacement = new AbortController();
+  const options = { offset, expectedPrefixSha256: digest(bytes.subarray(0, offset)), expectedSize: bytes.length, signal: originalController.signal };
+  const captured = captureResetHandles(t, files, file => {
+    const truncate = file.truncate.bind(file);
+    t.mock.method(file, 'truncate', async (length: number) => {
+      await truncate(length); options.signal = replacement.signal; originalController.abort();
+    });
+  });
+  await assert.rejects(files.resetStaging(id, options), { code: 'STORAGE_ABORTED' });
+  assert.equal(captured.opened[0]!.fd, -1); assert.deepEqual(await fs.readFile(path), bytes.subarray(0, offset));
+});
+
 test('staging reset rejects a changed target prefix before truncate and retains the fragment', async t => {
   const f = await fixture(t), { files, staging } = await f.server(), bytes = Buffer.from('verified bytes then stale tail');
   const { id, path } = await staging(bytes), captured = captureResetHandles(t, files);

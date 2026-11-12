@@ -220,35 +220,39 @@ export class ServerFiles {
     let file: FileHandle | undefined;
     try {
       uuid(transferId);
-      if (!options || !Number.isSafeInteger(options.offset) || options.offset < 0
-        || !Number.isSafeInteger(options.expectedSize) || options.expectedSize < 0 || options.expectedSize > LIMITS.maxFileBytes
-        || options.offset > options.expectedSize || typeof options.expectedPrefixSha256 !== 'string'
-        || !/^[0-9a-f]{64}$/.test(options.expectedPrefixSha256)
-        || (options.signal !== undefined && !(options.signal instanceof AbortSignal))) throw new StorageError('STORAGE_BAD_INPUT');
-      aborted(options.signal); file = await this.openStaging(transferId);
+      if (!options) throw new StorageError('STORAGE_BAD_INPUT');
+      // Validate and retain one input snapshot before the first asynchronous step.
+      // Caller-owned options must never change the checked truncation target.
+      const { offset, expectedPrefixSha256, expectedSize, signal } = options;
+      if (!Number.isSafeInteger(offset) || offset < 0
+        || !Number.isSafeInteger(expectedSize) || expectedSize < 0 || expectedSize > LIMITS.maxFileBytes
+        || offset > expectedSize || typeof expectedPrefixSha256 !== 'string'
+        || !/^[0-9a-f]{64}$/.test(expectedPrefixSha256)
+        || (signal !== undefined && !(signal instanceof AbortSignal))) throw new StorageError('STORAGE_BAD_INPUT');
+      aborted(signal); file = await this.openStaging(transferId);
       const owned = file;
       const result = await this.inDirectory('staging', async (directory, root) => {
         const path = join(directory.path, `${transferId}.part`);
         const before = await checkFilePath(path, owned, directory.identity.dev, true);
-        if (before.size < BigInt(options.offset) || before.size > BigInt(options.expectedSize)) throw new StorageError('STORAGE_SIZE_MISMATCH');
-        const scanOptions = { size: options.offset, ...(options.signal ? { signal: options.signal } : {}) };
+        if (before.size < BigInt(offset) || before.size > BigInt(expectedSize)) throw new StorageError('STORAGE_SIZE_MISMATCH');
+        const scanOptions = { size: offset, ...(signal ? { signal } : {}) };
         const prefix = await hashFile(owned, scanOptions);
-        if (prefix.sha256 !== options.expectedPrefixSha256) throw new StorageError('STORAGE_HASH_MISMATCH');
+        if (prefix.sha256 !== expectedPrefixSha256) throw new StorageError('STORAGE_HASH_MISMATCH');
         await checkDirectory(root); await checkDirectory(directory);
         unchangedFile(before, await checkFilePath(path, owned, directory.identity.dev, true));
-        aborted(options.signal);
-        if (before.size !== BigInt(options.offset)) await owned.truncate(options.offset);
-        aborted(options.signal); await owned.sync(); aborted(options.signal);
+        aborted(signal);
+        if (before.size !== BigInt(offset)) await owned.truncate(offset);
+        aborted(signal); await owned.sync(); aborted(signal);
         await checkDirectory(root); await checkDirectory(directory);
         const truncated = await checkFilePath(path, owned, directory.identity.dev, true);
-        if (!sameInode(before, truncated) || truncated.size !== BigInt(options.offset)) throw new StorageError('STORAGE_CHANGED');
+        if (!sameInode(before, truncated) || truncated.size !== BigInt(offset)) throw new StorageError('STORAGE_CHANGED');
         const rebuilt = await hashFileState(owned, scanOptions);
-        if (rebuilt.sha256 !== options.expectedPrefixSha256) throw new StorageError('STORAGE_HASH_MISMATCH');
+        if (rebuilt.sha256 !== expectedPrefixSha256) throw new StorageError('STORAGE_HASH_MISMATCH');
         unchangedFile(truncated, await checkFilePath(path, owned, directory.identity.dev, true));
-        aborted(options.signal);
-        return { file: owned, hash: rebuilt.hash, identity: rebuilt.identity, offset: options.offset, sha256: rebuilt.sha256 };
+        aborted(signal);
+        return { file: owned, hash: rebuilt.hash, identity: rebuilt.identity, offset, sha256: rebuilt.sha256 };
       });
-      aborted(options.signal);
+      aborted(signal);
       file = undefined; // The successfully verified file now belongs to the caller.
       return result;
     } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
