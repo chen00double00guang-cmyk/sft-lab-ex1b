@@ -1,0 +1,11 @@
+node_modules
+.git
+.runtime
+.cache
+test-results
+coverage
+*.key
+*.pem
+*.db*
+*.log
+.env*

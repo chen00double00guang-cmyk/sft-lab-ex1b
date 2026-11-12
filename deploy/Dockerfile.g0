@@ -1,0 +1,11 @@
+# Official Node 24 image resolved on 2026-11-12; immutable multi-platform digest.
+FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54
+WORKDIR /app
+COPY package.json package-lock.json .npmrc ./
+RUN npm ci --omit=dev --ignore-scripts --cache /tmp/npm-cache && rm -rf /tmp/npm-cache
+RUN groupadd -g 10001 sft && useradd -u 10001 -g 10001 --no-create-home sft && mkdir /data && chown 10001:10001 /data && chmod 700 /data
+COPY dist/server/ ./dist/server/
+COPY tools/g0-container-probe.mjs ./tools/g0-container-probe.mjs
+USER 10001:10001
+ENV SFT_DATA_DIR=/data
+CMD ["node", "tools/g0-container-probe.mjs"]
