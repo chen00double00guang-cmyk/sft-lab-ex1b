@@ -1,11 +1,14 @@
 import { SessionClient, type SessionSnapshot, type TransferSession } from "../../../packages/client/src/session.js";
 import { TransferClient } from "../../../packages/client/src/transfers.js";
 import { DesktopUploadController } from "./upload-controller.js";
+import { DesktopDownloadController } from "./download-controller.js";
+import { HashPool } from "../../../packages/storage/src/hash-pool.js";
+import type { DownloadIdentity, DownloadIndexPort } from "./download-index.js";
 import type { ClientProfile } from "../../../packages/config/src/config.js";
 import { loadClientTrust, type ClientTrust, type VerifiedTlsConnectionOptions } from "../../../packages/security/src/tls.js";
 import type { ListRequestMetadata, ListResponseMetadata } from "../../../packages/protocol/src/index.js";
 import { emptyDirectory, emptySession, safeCode, validCredentials, validDirectoryCommand, validDirectoryRequest,
-  type AuthorizedUpload, type DesktopSession, type DirectoryCommand, type SelectionScope, type TaskCommand } from "./shared.js";
+  type AuthorizedUpload, type AuthorizedDownload, type DownloadCommand, type DesktopSession, type DirectoryCommand, type SelectionScope, type TaskCommand } from "./shared.js";
 
 export interface SessionPort extends Partial<TransferSession> {
   snapshot(): SessionSnapshot;
@@ -21,6 +24,8 @@ export interface ControllerOptions {
   now?: () => number; random?: () => number;
   setTimer?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+  downloadIndex?: DownloadIndexPort;
+  downloadIndexCode?: string;
 }
 const retryable = new Set(["ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EHOSTUNREACH",
   "ENETUNREACH", "ENETDOWN", "EPIPE", "ENOTFOUND", "EAI_AGAIN", "CONNECTION_CLOSED", "CONNECTION_TIMEOUT",
@@ -53,8 +58,12 @@ export class AgentSessionController {
   private directoryNextCursor: string | null = null;
   private directoryHistory: (string | undefined)[] = [];
   private uploads: DesktopUploadController | null = null;
+  private downloads: DesktopDownloadController | null = null;
+  private transfer: TransferClient | null = null;
+  private hashPool: HashPool | null = null;
+  private transferPublishTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(private readonly onState: (snapshot: DesktopSession) => void, options: ControllerOptions = {}) {
+  constructor(private readonly onState: (snapshot: DesktopSession) => void, private readonly options: ControllerOptions = {}) {
     this.now = options.now ?? Date.now; this.random = options.random ?? Math.random;
     this.setTimer = options.setTimer ?? setTimeout; this.clearTimer = options.clearTimer ?? clearTimeout;
     this.trust = options.loadTrust ?? loadClientTrust;
@@ -62,20 +71,39 @@ export class AgentSessionController {
     if (this.session.acquireTransferChannel && this.session.attachTransferHandler) {
       const transferSession: TransferSession = { acquireTransferChannel: this.session.acquireTransferChannel.bind(this.session),
         attachTransferHandler: this.session.attachTransferHandler.bind(this.session) };
-      this.uploads = new DesktopUploadController({ scope: () => this.uploadScope(), onChange: () => this.publish(),
-        createEngine: onProgress => new TransferClient(transferSession, { onProgress }) });
+      const hashPool = new HashPool(); this.hashPool = hashPool;
+      this.uploads = new DesktopUploadController({ scope: () => this.uploadScope(), onChange: () => this.publishTransfers(),
+        hashPool: { hash: hashPool.hash.bind(hashPool), close: async () => undefined },
+        createEngine: onProgress => {
+          const transfer = new TransferClient(transferSession, { onProgress, onDownloadProgress: value => this.downloads?.progress(value) });
+          this.transfer = transfer;
+          return { upload: transfer.upload.bind(transfer), close: async () => undefined };
+        } });
+      if (options.downloadIndex) this.downloads = new DesktopDownloadController({ scope: () => this.uploadScope(),
+        identity: () => this.downloadIdentity(), engine: this.transfer!, index: options.downloadIndex, hashPool,
+        onChange: () => this.publishTransfers() });
     }
   }
   snapshot(): DesktopSession {
     const value = this.session.snapshot();
     return { ...value, state: this.connecting && value.state === "disconnected" ? "connecting" : value.state,
       code: this.code ?? value.code, retry: { ...this.retry }, requiresLoginAgain: this.requiresLoginAgain,
-      directory: structuredClone(this.directory), uploads: this.uploads?.snapshot() ?? [], uploadAvailable: this.uploads !== null };
+      directory: structuredClone(this.directory), uploads: this.uploads?.snapshot() ?? [], uploadAvailable: this.uploads !== null,
+      downloads: this.downloads?.snapshot() ?? [], downloadAvailable: this.downloads?.available() ?? false,
+      downloadRecoveryCode: this.options.downloadIndexCode ?? this.downloads?.code() ?? null };
   }
   private publish(): void { this.onState(this.snapshot()); }
+  private publishTransfers(): void {
+    if (this.transferPublishTimer) return;
+    // Both transfer directions share one five-per-second summary stream.
+    this.transferPublishTimer = setTimeout(() => { this.transferPublishTimer = null; this.publish(); }, 200);
+  }
   private changed(value: SessionSnapshot): void {
     const key = value.state === "authenticated" && value.user && value.connectionId ? `${value.connectionId}:${value.user.userId}` : null;
-    if (key !== this.directorySessionKey) { this.resetDirectory(); this.uploads?.reset(); this.directorySessionKey = key; }
+    if (key !== this.directorySessionKey) {
+      this.resetDirectory(); this.uploads?.reset(); this.downloads?.reset(); this.directorySessionKey = key;
+      if (key) void this.downloads?.restore();
+    }
     if (value.state === "authenticated") { this.loggedInBefore = true; this.requiresLoginAgain = false; }
     if (value.state === "disconnected" && this.profile && !this.connecting) {
       this.code = safeCode(value.code, "CONNECTION_CLOSED");
@@ -88,16 +116,48 @@ export class AgentSessionController {
     return this.profile && session.state === "authenticated" && session.user && session.connectionId
       ? { profileId: this.profile.id, connectionId: session.connectionId, userId: session.user.userId, agentPid: process.pid } : null;
   }
+  private downloadIdentity(): DownloadIdentity | null {
+    const scope = this.uploadScope();
+    if (!scope || !this.session.acquireTransferChannel) return null;
+    try {
+      const serverIdentity = this.session.acquireTransferChannel().serverIdentity;
+      return serverIdentity && /^[a-f0-9]{64}$/.test(serverIdentity)
+        ? { profileId: scope.profileId, serverIdentity, userId: scope.userId } : null;
+    } catch { return null; }
+  }
+  private checkTransferQueue(): void {
+    const queued = [...(this.uploads?.snapshot() ?? []), ...(this.downloads?.snapshot() ?? [])].filter(task => task.phase === "QUEUED").length;
+    if (queued >= 20) throw failure("TRANSFER_QUEUE_FULL");
+  }
   acceptUpload(input: AuthorizedUpload): void {
     if (!this.uploads) throw failure("UPLOAD_UNAVAILABLE");
     if (this.directory.state !== "ready" || this.directory.dirId !== input.dirId || !this.directory.actions.includes("WRITE")) throw failure("INVALID_UPLOAD");
+    this.checkTransferQueue();
     this.uploads.accept(input);
+  }
+  acceptDownload(input: AuthorizedDownload): void {
+    if (!this.downloads) throw failure("DOWNLOAD_UNAVAILABLE");
+    const entry = this.directory.entries.find(entry => entry.kind === "file" && entry.file.fileId === input?.file?.fileId);
+    if (this.directory.state !== "ready" || entry?.kind !== "file" || !entry.actions.includes("READ")
+      || JSON.stringify(entry.file) !== JSON.stringify(input.file)) throw failure("INVALID_DOWNLOAD");
+    this.checkTransferQueue(); this.downloads.accept(input);
+  }
+  downloadCommand(command: DownloadCommand): void {
+    if (!this.downloads) throw failure("DOWNLOAD_UNAVAILABLE");
+    if (command.action === "recover") this.checkTransferQueue();
+    this.downloads.command(command);
   }
   taskCommand(command: TaskCommand): void {
     if (!this.uploads) throw failure("UPLOAD_UNAVAILABLE");
     this.uploads.command(command);
   }
-  async close(): Promise<void> { await this.uploads?.close(); }
+  async close(): Promise<void> {
+    try { await this.transfer?.close(); await Promise.all([this.uploads?.close(), this.downloads?.close()]); }
+    finally {
+      if (this.transferPublishTimer) clearTimeout(this.transferPublishTimer); this.transferPublishTimer = null;
+      await this.hashPool?.close(); await this.options.downloadIndex?.close();
+    }
+  }
   private resetDirectory(): void {
     this.directorySequence += 1; this.directoryPending = null; this.directorySessionKey = null;
     this.directory = emptyDirectory(); this.directoryCursor = undefined; this.directoryNextCursor = null; this.directoryHistory = [];
@@ -250,13 +310,13 @@ export class AgentSessionController {
     finally { if (generation === this.generation) { this.loginPending = false; this.publish(); } }
   }
   disconnect(code = "USER_DISCONNECT"): void {
-    this.resetDirectory(); this.uploads?.reset();
+    this.resetDirectory(); this.uploads?.reset(); this.downloads?.reset();
     this.profile = null; this.generation += 1; this.cancelTimer(); this.cancelRecovery(); this.connecting = false; this.loginPending = false;
     this.retry = emptySession().retry; this.requiresLoginAgain = false; this.loggedInBefore = false; this.code = code;
     this.session.disconnect(code); this.publish();
   }
   async logout(): Promise<void> {
-    this.resetDirectory(); this.uploads?.reset(); this.publish();
+    this.resetDirectory(); this.uploads?.reset(); this.downloads?.reset(); this.publish();
     this.profile = null; this.cancelTimer(); this.cancelRecovery(); this.retry = emptySession().retry;
     if (this.connecting || this.loginPending || this.session.snapshot().state === "disconnected") { this.disconnect("LOGOUT"); return; }
     const generation = this.generation;

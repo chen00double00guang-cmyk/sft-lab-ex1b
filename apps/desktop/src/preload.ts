@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import { IPC, actionError, validCredentials, validDirectoryCommand, validUploadInput, validTaskCommand, type ActionResult, type DesktopApi, type FileSelection, type ProfileResult, type RuntimeSnapshot, type SelectionResult, type SmokeBootstrap, type UploadResult } from "./shared.js";
+import { IPC, actionError, validCredentials, validDirectoryCommand, validDirectoryId, validDownloadInput, validDownloadCommand, validUploadInput, validTaskCommand, type ActionResult, type DesktopApi, type FileSelection, type ProfileResult, type RuntimeSnapshot, type SelectionResult, type SmokeBootstrap, type UploadResult } from "./shared.js";
 
 const api: DesktopApi = {
   getSnapshot: () => ipcRenderer.invoke(IPC.snapshot) as Promise<RuntimeSnapshot>,
@@ -18,8 +18,15 @@ const api: DesktopApi = {
     : Promise.resolve(actionError("INVALID_UPLOAD")),
   taskCommand: command => validTaskCommand(command) ? ipcRenderer.invoke(IPC.taskCommand, command) as Promise<ActionResult>
     : Promise.resolve(actionError("INVALID_INPUT")),
+  startDownload: input => validDownloadInput(input) ? ipcRenderer.invoke(IPC.startDownload, input) as Promise<UploadResult>
+    : Promise.resolve(actionError("INVALID_DOWNLOAD")),
+  downloadCommand: command => validDownloadCommand(command) ? ipcRenderer.invoke(IPC.downloadCommand, command) as Promise<ActionResult>
+    : Promise.resolve(actionError("INVALID_INPUT")),
   selectSource: () => ipcRenderer.invoke(IPC.selectSource) as Promise<SelectionResult>,
-  selectDestination: () => ipcRenderer.invoke(IPC.selectDestination) as Promise<SelectionResult>,
+  selectDestination: fileId => validDirectoryId(fileId) ? ipcRenderer.invoke(IPC.selectDestination, fileId) as Promise<SelectionResult>
+    : Promise.resolve({ status: "error", code: "UNAVAILABLE", message: "请选择当前可读取的文件。" }),
+  selectDownloadRetry: operationId => validDirectoryId(operationId) ? ipcRenderer.invoke(IPC.selectDownloadRetry, operationId) as Promise<SelectionResult>
+    : Promise.resolve({ status: "error", code: "UNAVAILABLE", message: "请选择可从头重试的下载任务。" }),
   releaseSelection: selectionId => ipcRenderer.invoke(IPC.releaseSelection, selectionId) as Promise<boolean>,
   onStatusChanged(listener) {
     const receive = (_event: Electron.IpcRendererEvent, snapshot: RuntimeSnapshot): void => { listener(snapshot); };
@@ -27,11 +34,12 @@ const api: DesktopApi = {
     return () => ipcRenderer.removeListener(IPC.statusChanged, receive);
   },
 };
-if (process.argv.includes("--sft-g1-smoke") || process.argv.includes("--sft-g2-directory-smoke") || process.argv.includes("--sft-g2-upload-smoke")) {
+if (process.argv.includes("--sft-g1-smoke") || process.argv.includes("--sft-g2-directory-smoke") || process.argv.includes("--sft-g2-upload-smoke") || process.argv.includes("--sft-g2-download-smoke")) {
   api.smoke = Object.freeze({
     bootstrap: () => ipcRenderer.invoke(IPC.smokeBootstrap) as Promise<SmokeBootstrap>,
     step: (stage: "authenticated" | "finished" | "failed") => ipcRenderer.invoke(IPC.smokeStep, stage) as Promise<void>,
     ...(process.argv.includes("--sft-g2-upload-smoke") ? { prepareUploadSource: () => ipcRenderer.invoke(IPC.smokeSource) as Promise<FileSelection> } : {}),
+    ...(process.argv.includes("--sft-g2-download-smoke") ? { prepareDownloadDestination: () => ipcRenderer.invoke(IPC.smokeDestination) as Promise<{ selection: FileSelection; fileId: string }> } : {}),
   });
 }
 contextBridge.exposeInMainWorld("sftDesktop", Object.freeze(api));

@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { validDirectoryId, type FileSelection, type SelectionScope } from "./shared.js";
+import type { TransferFile } from "../../../packages/protocol/src/index.js";
 
 export interface SelectionGrant {
   selection: FileSelection; selectedPath: string; identity: { dev: string; ino: string };
   expiresAt: number; scope: SelectionScope | null;
+  file?: TransferFile;
 }
 function failure(code: string): Error & { code: string } { return Object.assign(new Error(code), { code }); }
 export function sameSelectionScope(left: SelectionScope | null | undefined, right: SelectionScope | null | undefined): boolean {
@@ -22,7 +24,7 @@ export class SelectionGrants {
     const selection: FileSelection = { selectionId: randomUUID(), kind: input.kind, name: input.name,
       sizeBytes: input.sizeBytes, expiresAt: new Date(expiresAt).toISOString() };
     this.grants.set(selection.selectionId, { selection, selectedPath: input.selectedPath, identity: { ...input.identity },
-      scope: input.scope ? { ...input.scope } : null, expiresAt });
+      scope: input.scope ? { ...input.scope } : null, expiresAt, ...(input.file ? { file: structuredClone(input.file) } : {}) });
     return { ...selection };
   }
   consumeSource(id: string, scope: SelectionScope): SelectionGrant {
@@ -32,6 +34,14 @@ export class SelectionGrants {
     this.grants.delete(id);
     if (grant.selection.kind !== "source" || !grant.scope || !sameSelectionScope(grant.scope, scope)) throw failure("SELECTION_SCOPE");
     return grant;
+  }
+  consumeDestination(id: string, fileId: string, scope: SelectionScope): SelectionGrant & { file: TransferFile } {
+    this.prune(); const grant = validDirectoryId(id) ? this.grants.get(id) : undefined;
+    if (!grant) throw failure("SELECTION_EXPIRED");
+    this.grants.delete(id);
+    if (grant.selection.kind !== "destination" || !grant.scope || !sameSelectionScope(grant.scope, scope)
+      || !grant.file || grant.file.fileId !== fileId) throw failure("SELECTION_SCOPE");
+    return grant as SelectionGrant & { file: TransferFile };
   }
   release(id: string): boolean { return this.grants.delete(id); }
   clear(): void { this.grants.clear(); }

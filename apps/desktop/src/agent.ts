@@ -1,5 +1,6 @@
 import { AgentSessionController } from "./session-controller.js";
-import { actionError, validDirectoryCommand, validDirectoryId, type AgentCommand, type AgentMessage, type AgentRequest } from "./shared.js";
+import { DownloadTaskIndex } from "./download-index.js";
+import { actionError, safeCode, validDirectoryCommand, validDirectoryId, type AgentCommand, type AgentMessage, type AgentRequest } from "./shared.js";
 
 interface ParentPort {
   postMessage(message: AgentMessage): void;
@@ -9,7 +10,15 @@ const parentPort = (process as NodeJS.Process & { parentPort?: ParentPort | null
 if (!parentPort) throw new Error("The session agent requires an Electron utility process.");
 const startedAt = new Date().toISOString();
 let stopping = false;
-const controller = new AgentSessionController(() => publishStatus());
+let downloadIndex: DownloadTaskIndex | undefined;
+let downloadIndexCode: string | undefined;
+try {
+  const indexRoot = process.argv.find(argument => argument.startsWith("--task-index="))?.slice("--task-index=".length);
+  if (!indexRoot) throw Object.assign(new Error("Missing private task index"), { code: "TASK_INDEX_UNAVAILABLE" });
+  downloadIndex = await DownloadTaskIndex.open(indexRoot);
+} catch (error) { downloadIndexCode = safeCode(error, "TASK_INDEX_UNAVAILABLE"); }
+const controller = new AgentSessionController(() => publishStatus(), { ...(downloadIndex ? { downloadIndex } : {}),
+  ...(downloadIndexCode ? { downloadIndexCode } : {}) });
 
 function publishStatus(): void {
   if (stopping || !parentPort) return;
@@ -41,6 +50,8 @@ async function request(command: AgentRequest): Promise<void> {
         await controller.browseDirectory(command.command); break;
       }
       case "upload": controller.acceptUpload(command.upload); break;
+      case "download": controller.acceptDownload(command.download); break;
+      case "download-task": controller.downloadCommand(command.command); break;
       case "task": controller.taskCommand(command.command); break;
       default: throw Object.assign(new Error("Invalid request"), { code: "INVALID_INPUT" });
     }

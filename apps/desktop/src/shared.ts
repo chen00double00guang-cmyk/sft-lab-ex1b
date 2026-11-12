@@ -1,6 +1,8 @@
 import type { SessionSnapshot } from "../../../packages/client/src/session.js";
 import type { ClientProfile } from "../../../packages/config/src/config.js";
-import type { DirectoryEntry, ListRequestMetadata, TransferAction } from "../../../packages/protocol/src/index.js";
+import type { DirectoryEntry, ListRequestMetadata, TransferAction, TransferFile } from "../../../packages/protocol/src/index.js";
+import type { DownloadPhase } from "../../../packages/client/src/transfers.js";
+import type { DownloadSelection } from "../../../packages/storage/src/client-files.js";
 
 export const IPC = {
   snapshot: "sft:snapshot", statusChanged: "sft:status-changed", rendererReady: "sft:renderer-ready",
@@ -9,6 +11,9 @@ export const IPC = {
   logout: "sft:logout", disconnect: "sft:disconnect", smokeBootstrap: "sft:smoke-bootstrap", smokeStep: "sft:smoke-step",
   directory: "sft:directory",
   startUpload: "sft:start-upload", taskCommand: "sft:task-command",
+  startDownload: "sft:start-download", downloadCommand: "sft:download-command",
+  selectDownloadRetry: "sft:select-download-retry",
+  smokeDestination: "sft:smoke-destination",
   smokeSource: "sft:smoke-source",
 } as const;
 
@@ -40,11 +45,15 @@ export interface DesktopSession extends SessionSnapshot {
   directory: DesktopDirectory;
   uploads: UploadTaskView[];
   uploadAvailable: boolean;
+  downloads: DownloadTaskView[];
+  downloadAvailable: boolean;
+  downloadRecoveryCode: string | null;
   retry: { state: "idle" | "scheduled" | "connecting" | "exhausted"; attempt: number; nextRetryAt: number | null; deadline: number | null };
 }
 export function emptySession(code: string | null = null): DesktopSession {
   return { state: "disconnected", connectionId: null, user: null, roots: [], code, heartbeat: null,
     requiresLoginAgain: false, directory: emptyDirectory(), uploads: [], uploadAvailable: false,
+    downloads: [], downloadAvailable: false, downloadRecoveryCode: null,
     retry: { state: "idle", attempt: 0, nextRetryAt: null, deadline: null } };
 }
 export interface RuntimeSnapshot {
@@ -53,11 +62,25 @@ export interface RuntimeSnapshot {
   main: { pid: number; electronVersion: string; nodeVersion: string; chromiumVersion: string; platform: string; arch: string };
   agent: AgentRuntime;
   security: { sandbox: true; contextIsolation: true; nodeIntegration: false; packagedContentOnly: true };
-  capabilities: { nativeFileSelection: true; authentication: true; directoryBrowsing: true; upload: boolean; download: false; fileTransfer: false; tlsConnection: true };
+  capabilities: { nativeFileSelection: true; authentication: true; directoryBrowsing: true; upload: boolean; download: boolean; fileTransfer: boolean; tlsConnection: true };
 }
 export interface SelectionScope { profileId: string; connectionId: string; userId: string; agentPid: number }
 export interface UploadInput { selectionId: string; dirId: string; name: string }
 export interface TaskCommand { operationId: string; action: "cancel" | "refresh" }
+export interface DownloadInput { selectionId: string; fileId: string }
+export interface DownloadCommand { operationId: string; action: "cancel" | "refresh" | "recover" | "cleanup" }
+export interface AuthorizedDownload {
+  operationId: string; selection: DownloadSelection; file: TransferFile; scope: SelectionScope;
+}
+export interface DownloadTaskView {
+  operationId: string; transferId: string | null; direction: "download"; name: string; localName: string;
+  file: TransferFile;
+  phase: DownloadPhase | "RECOVERY_REQUIRED";
+  sizeBytes: string; durableBytes: string; receivedBytes: string; speedBytesPerSecond: number;
+  code: string | null; commandCode: string | null; canCancel: boolean; canRefresh: boolean; refreshing: boolean;
+  localCommitted: boolean; receiptAcknowledged: boolean; canRecover: boolean; cleanupPending: boolean;
+  canRetry: boolean;
+}
 export interface AuthorizedUpload {
   operationId: string; dirId: string; name: string; path: string; identity: { dev: string; ino: string };
   size: number; scope: SelectionScope;
@@ -77,9 +100,9 @@ export type SelectionResult = { status: "selected"; selection: FileSelection } |
 export type ActionResult = { status: "ok" } | { status: "error"; code: string; message: string };
 export type ProfileResult = { status: "selected"; profile: ProfileSummary } | { status: "cancelled" }
   | { status: "error"; code: string; message: string };
-export type SmokeBootstrap = { flow: "g1" | "g2-directory" | "g2-upload" } & (
+export type SmokeBootstrap = { flow: "g1" | "g2-directory" | "g2-upload" | "g2-download" } & (
   { phase: "authenticate"; profile: ProfileSummary; username: string; password: string }
-  | { phase: "verify"; agentPid: number; connectionId: string; userId: string; uploadOperationId?: string });
+  | { phase: "verify"; agentPid: number; connectionId: string; userId: string; uploadOperationId?: string; downloadOperationId?: string });
 export interface DesktopApi {
   getSnapshot(): Promise<RuntimeSnapshot>; rendererReady(): Promise<void>;
   importProfile(): Promise<ProfileResult>; connect(selectionId: string): Promise<ActionResult>;
@@ -87,11 +110,14 @@ export interface DesktopApi {
   logout(): Promise<ActionResult>; disconnect(): Promise<ActionResult>;
   directory(command: DirectoryCommand): Promise<ActionResult>;
   startUpload(input: UploadInput): Promise<UploadResult>; taskCommand(command: TaskCommand): Promise<ActionResult>;
-  selectSource(): Promise<SelectionResult>; selectDestination(): Promise<SelectionResult>;
+  startDownload(input: DownloadInput): Promise<UploadResult>; downloadCommand(command: DownloadCommand): Promise<ActionResult>;
+  selectSource(): Promise<SelectionResult>; selectDestination(fileId: string): Promise<SelectionResult>;
+  selectDownloadRetry(operationId: string): Promise<SelectionResult>;
   releaseSelection(selectionId: string): Promise<boolean>;
   onStatusChanged(listener: (snapshot: RuntimeSnapshot) => void): () => void;
   smoke?: { bootstrap(): Promise<SmokeBootstrap>; step(stage: "authenticated" | "finished" | "failed"): Promise<void>;
-    prepareUploadSource?: () => Promise<FileSelection> };
+    prepareUploadSource?: () => Promise<FileSelection>;
+    prepareDownloadDestination?: () => Promise<{ selection: FileSelection; fileId: string }> };
 }
 export interface AgentStatusMessage {
   version: 1; type: "status"; pid: number; nodeVersion: string; platform: string; arch: string;
@@ -102,6 +128,8 @@ export type AgentRequest = { version: 1; type: "request"; requestId: string } & 
   | { operation: "login"; username: string; password: string }
   | { operation: "directory"; command: DirectoryCommand }
   | { operation: "upload"; upload: AuthorizedUpload }
+  | { operation: "download"; download: AuthorizedDownload }
+  | { operation: "download-task"; command: DownloadCommand }
   | { operation: "task"; command: TaskCommand }
   | { operation: "logout" | "disconnect" });
 export type AgentReply = { version: 1; type: "reply"; requestId: string; result: ActionResult };
@@ -120,7 +148,20 @@ export function isAgentStatusMessage(value: unknown): value is AgentStatusMessag
     && Array.isArray(session.roots) && typeof session.requiresLoginAgain === "boolean" && !!session.retry
     && !!session.directory && Array.isArray(session.directory.entries) && session.directory.entries.length <= 20
     && Array.isArray(session.directory.breadcrumbs) && session.directory.breadcrumbs.length <= 32
-    && typeof session.uploadAvailable === "boolean" && Array.isArray(session.uploads) && session.uploads.length <= 100;
+    && typeof session.uploadAvailable === "boolean" && Array.isArray(session.uploads) && session.uploads.length <= 100
+    && typeof session.downloadAvailable === "boolean" && Array.isArray(session.downloads) && session.downloads.length <= 100;
+}
+export function validDownloadInput(value: unknown): value is DownloadInput {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const input = value as Record<string, unknown>;
+  return Object.keys(input).length === 2 && Object.keys(input).every(key => ["selectionId", "fileId"].includes(key))
+    && validDirectoryId(input.selectionId) && validDirectoryId(input.fileId);
+}
+export function validDownloadCommand(value: unknown): value is DownloadCommand {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const input = value as Record<string, unknown>;
+  return Object.keys(input).length === 2 && Object.keys(input).every(key => ["operationId", "action"].includes(key))
+    && validDirectoryId(input.operationId) && ["cancel", "refresh", "recover", "cleanup"].includes(input.action as string);
 }
 export function validUploadName(value: unknown): value is string {
   return typeof value === "string" && value.length >= 1 && value.length <= 255 && value !== "." && value !== ".."
@@ -167,6 +208,21 @@ export function validCredentials(username: unknown, password: unknown): username
     });
 }
 const descriptions: Record<string, string> = {
+  DOWNLOAD_UNAVAILABLE: "下载功能尚未就绪，请等待本地任务检查完成。", INVALID_DOWNLOAD: "请选择当前目录中有读取权限的文件。",
+  DOWNLOAD_FAILED: "下载未完成，请检查任务状态；从头重试时重新选择保存位置。",
+  DOWNLOAD_BEGIN_UNCONFIRMED: "下载创建结果尚未确认，请重新登录并核实任务状态。",
+  DOWNLOAD_SCOPE: "服务器或账户身份与原任务不一致，无法恢复此任务。",
+  DOWNLOAD_RETRY_UNAVAILABLE: "此任务需要先核实本地结果或处理回执、清理记录，暂不能从头重试。",
+  DOWNLOAD_RETRY_DIRECTORY: "请先打开原下载目录并找到该文件，再点击任务中的从头重试。",
+  DOWNLOAD_RETRY_CHANGED: "原文件的内容版本或读取权限已变化，请刷新目录后重新选择文件下载。",
+  LOCAL_CONFLICT: "保存位置已有同名文件，请另选名称或位置。",
+  LOCAL_NOT_COMMITTED: "尚未核实已保存文件，无法补发回执；请检查本地结果后从头重试。",
+  LOCAL_RECOVERY_REQUIRED: "本地任务尚未满足安全清理条件，文件和任务记录已保留，请先核实本地结果。",
+  TASK_INDEX_UNSAFE: "本地任务索引校验失败，下载已暂停。请保留现有文件并检查应用数据目录。",
+  TASK_INDEX_FULL: "本地待处理任务记录已达上限，请先处理恢复或清理任务。",
+  TASK_INDEX_UNAVAILABLE: "无法保存本地任务记录，下载已暂停。请检查磁盘和访问权限。",
+  CLEANUP_REQUIRED: "文件结果已保留，但临时记录清理未完成，可稍后重试清理。",
+  RECOVERY_REQUIRED: "上次任务未正常结束，请核实本地结果；已保存文件只补发回执。",
   BAD_STATE: "当前状态无法执行此操作，请等待当前操作结束。", BUSY: "已有操作正在进行，请稍后再试。",
   INVALID_INPUT: "请输入有效的用户名和密码。", PROFILE_REQUIRED: "请先导入并选择连接配置。",
   CONFIG_UNREADABLE: "无法读取连接配置，请检查权限后重新导入。", CONFIG_FILE_UNSAFE: "连接配置的文件类型或权限不符合要求。",
@@ -206,9 +262,9 @@ const descriptions: Record<string, string> = {
   INVALID_CURSOR: "目录分页已失效，请刷新目录，从第一页重新浏览。",
   SELECTION_EXPIRED: "本地文件授权已失效，请重新选择文件。", SELECTION_SCOPE: "账号或连接已变化，请重新选择文件。",
   INVALID_UPLOAD: "请选择当前可写目录和有效文件名。", UPLOAD_UNAVAILABLE: "上传功能尚未就绪，请稍后重试。",
-  TRANSFER_QUEUE_FULL: "上传待处理队列已满，请等待已有任务完成。", TRANSFER_DUPLICATE: "此上传请求已经受理，请查看任务列表。",
+  TRANSFER_QUEUE_FULL: "传输待处理队列已满，请等待已有任务完成。", TRANSFER_DUPLICATE: "此传输请求已经受理，请查看任务列表。",
   TASK_NOT_FOUND: "当前会话中没有此任务。", TASK_NOT_STARTED: "任务正在准备，尚无服务端状态可查询。",
-  TRANSFER_FAILED: "上传未完成，请检查错误后重新选择文件，从头重试。", TRANSFER_CANCELLED: "上传已取消。",
+  TRANSFER_FAILED: "传输未完成，请检查错误后重新选择文件，从头重试。", TRANSFER_CANCELLED: "本次操作已取消。",
   CANCEL_UNCONFIRMED: "取消结果尚未确认，连接已停止；请重新登录核实任务状态。",
   UPLOAD_BEGIN_UNCONFIRMED: "上传创建结果尚未确认，请重新登录核实，避免重复提交。",
   LOCAL_CHANGED: "所选本地文件已改变，请重新选择后重试。", SOURCE_CHANGED: "上传源文件已改变，请重新选择后重试。",

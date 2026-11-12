@@ -12,13 +12,16 @@ import {
 } from "electron";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdtemp, open, readFile, readdir, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadClientProfile, type ClientProfile } from "../../../packages/config/src/config.js";
 import { terminateOwnedAgent, type TerminationResult } from "./agent-termination.js";
 import { DirectorySmokeTracker } from "./directory-smoke.js";
 import { UploadSmokeTracker } from "./upload-smoke.js";
+import { DownloadSmokeTracker } from "./download-smoke.js";
+import { resolveDownloadRetry } from "./download-retry.js";
+import type { TransferFile } from "../../../packages/protocol/src/index.js";
 import { SelectionGrants, sameSelectionScope } from "./selection-grants.js";
 import {
   IPC,
@@ -30,11 +33,15 @@ import {
   validDirectoryId,
   validTaskCommand,
   validUploadInput,
+  validDownloadInput,
+  validDownloadCommand,
   type ActionResult,
   type AgentReply,
   type AgentRequest,
   type AgentRuntime,
   type AuthorizedUpload,
+  type AuthorizedDownload,
+  type DownloadCommand,
   type DirectoryCommand,
   type FileSelection,
   type ProfileResult,
@@ -54,11 +61,13 @@ const runtimeSmoke = process.env.SFT_SMOKE === "1";
 const loginSmoke = process.env.SFT_SMOKE === "g1";
 const directorySmoke = process.env.SFT_SMOKE === "g2-directory";
 const uploadSmoke = process.env.SFT_SMOKE === "g2-upload";
-const sessionSmoke = loginSmoke || directorySmoke || uploadSmoke;
+const downloadSmoke = process.env.SFT_SMOKE === "g2-download";
+const sessionSmoke = loginSmoke || directorySmoke || uploadSmoke || downloadSmoke;
 const smokeMode = runtimeSmoke || sessionSmoke;
-const smokeFlow = uploadSmoke ? "g2-upload" : directorySmoke ? "g2-directory" : "g1";
+const smokeFlow = downloadSmoke ? "g2-download" : uploadSmoke ? "g2-upload" : directorySmoke ? "g2-directory" : "g1";
 const directorySmokeTracker = new DirectorySmokeTracker();
 const uploadSmokeTracker = new UploadSmokeTracker();
+const downloadSmokeTracker = new DownloadSmokeTracker();
 const MAX_SELECTIONS = 20;
 const CSP = [
   "default-src 'none'",
@@ -94,6 +103,7 @@ let smokeTimer: ReturnType<typeof setTimeout> | null = null;
 const restartTimes: number[] = [];
 const selections = new SelectionGrants();
 const uploadAdmissions = new Set<string>();
+const downloadAdmissions = new Set<string>();
 let quitPromptOpen = false;
 let currentSession = emptySession();
 let profileGrant: { profile: ClientProfile; summary: ProfileSummary } | null = null;
@@ -103,6 +113,9 @@ let smokeCredentialsIssued = false;
 let smokeVerifiedReload = false;
 let smokeExpected: Extract<SmokeBootstrap, { phase: "verify" }> | null = null;
 let smokeFixtureDirectory: string | null = null;
+let smokeDownloadPath: string | null = null;
+let smokeDownloadVerification: Promise<void> | null = null;
+let taskIndexRoot: string | null = null;
 let directoryRequestPending = false;
 let agentRuntime: AgentRuntime = {
   state: "starting",
@@ -143,8 +156,8 @@ function snapshot(): RuntimeSnapshot {
       authentication: true,
       directoryBrowsing: true,
       upload: currentSession.uploadAvailable,
-      download: false,
-      fileTransfer: false,
+      download: currentSession.downloadAvailable,
+      fileTransfer: currentSession.uploadAvailable && currentSession.downloadAvailable,
       tlsConnection: true,
     },
   };
@@ -172,7 +185,7 @@ function finishSmokeIfReady(): void {
   app.quit();
 }
 
-function failSmoke(code: string, detail?: ReturnType<UploadSmokeTracker["diagnostics"]>): void {
+function failSmoke(code: string, detail?: ReturnType<UploadSmokeTracker["diagnostics"]> | ReturnType<DownloadSmokeTracker["diagnostics"]>): void {
   if (!smokeMode || smokeReported) return;
   smokeReported = true;
   exitCode = 1;
@@ -206,7 +219,12 @@ function selectionScope(): SelectionScope | null {
   return profileGrant && currentSession.state === "authenticated" && currentSession.user && currentSession.connectionId && agentRuntime.pid
     ? { profileId: profileGrant.profile.id, connectionId: currentSession.connectionId, userId: currentSession.user.userId, agentPid: agentRuntime.pid } : null;
 }
-async function grantSelectedPath(kind: FileSelection["kind"], selectedPath: string, scope: SelectionScope | null): Promise<SelectionResult> {
+async function grantSelectedPath(kind: FileSelection["kind"], selectedPath: string, scope: SelectionScope | null, file?: TransferFile): Promise<SelectionResult> {
+  if (kind === "destination") {
+    if (!file || !scope) return { status: "error", code: "UNAVAILABLE", message: "请先选择当前可读取的文件。" };
+    try { await lstat(selectedPath); return { status: "error", code: "LOCAL_CONFLICT", message: "该位置已有同名文件，请另选名称或位置。" }; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
   const checkedPath = kind === "source" ? selectedPath : path.dirname(selectedPath);
   const info = await lstat(checkedPath, { bigint: true });
   if (info.isSymbolicLink() || (kind === "source" ? !info.isFile() : !info.isDirectory())) {
@@ -216,11 +234,16 @@ async function grantSelectedPath(kind: FileSelection["kind"], selectedPath: stri
   if (!sameSelectionScope(scope, selectionScope())) return { status: "error", code: "UNAVAILABLE", message: "账号或连接已变化，请重新选择文件。" };
   const selection = selections.add({ kind, name: path.basename(selectedPath), sizeBytes: kind === "source" ? info.size.toString() : null,
     selectedPath: kind === "source" ? canonical : path.join(canonical, path.basename(selectedPath)),
-    identity: { dev: info.dev.toString(), ino: info.ino.toString() }, scope });
+    identity: { dev: info.dev.toString(), ino: info.ino.toString() }, scope, ...(file ? { file } : {}) });
   return { status: "selected", selection };
 }
 
-async function chooseFile(kind: FileSelection["kind"]): Promise<SelectionResult> {
+function visibleDownload(fileId: string): TransferFile | null {
+  const entry = currentSession.directory.entries.find(entry => entry.kind === "file" && entry.file.fileId === fileId);
+  return currentSession.state === "authenticated" && currentSession.directory.state === "ready"
+    && entry?.kind === "file" && entry.actions.includes("READ") ? structuredClone(entry.file) : null;
+}
+async function chooseFile(kind: FileSelection["kind"], file?: TransferFile): Promise<SelectionResult> {
   if (!window || window.isDestroyed() || shuttingDown) {
     return { status: "error", code: "UNAVAILABLE", message: "窗口暂不可用，请重新打开应用。" };
   }
@@ -230,6 +253,7 @@ async function chooseFile(kind: FileSelection["kind"]): Promise<SelectionResult>
   }
   dialogOpen = true;
   const scope = selectionScope();
+  if (kind === "destination" && (!scope || !file)) { dialogOpen = false; return { status: "error", code: "UNAVAILABLE", message: "请先登录并选择可读取的文件。" }; }
   try {
     let selectedPath: string;
     if (kind === "source") {
@@ -244,7 +268,7 @@ async function chooseFile(kind: FileSelection["kind"]): Promise<SelectionResult>
       const result = await dialog.showSaveDialog(window, {
         title: "选择保存位置 · 此步骤不会创建文件",
         buttonLabel: "选择位置",
-        defaultPath: "实验文件.bin",
+        defaultPath: file!.name,
         properties: ["dontAddToRecent"],
       });
       if (result.canceled || !result.filePath) return { status: "cancelled" };
@@ -261,7 +285,7 @@ async function chooseFile(kind: FileSelection["kind"]): Promise<SelectionResult>
       }
     }
     if (shuttingDown || !window || window.isDestroyed()) return { status: "cancelled" };
-    return await grantSelectedPath(kind, selectedPath, scope);
+    return await grantSelectedPath(kind, selectedPath, scope, file);
   } catch {
     return {
       status: "error",
@@ -306,7 +330,8 @@ async function importProfile(): Promise<ProfileResult> {
 
 type Operation = { operation: "connect"; profile: ClientProfile } | { operation: "login"; username: string; password: string }
   | { operation: "logout" | "disconnect" } | { operation: "directory"; command: DirectoryCommand }
-  | { operation: "upload"; upload: AuthorizedUpload } | { operation: "task"; command: TaskCommand };
+  | { operation: "upload"; upload: AuthorizedUpload } | { operation: "task"; command: TaskCommand }
+  | { operation: "download"; download: AuthorizedDownload } | { operation: "download-task"; command: DownloadCommand };
 
 function requestAgent(operation: Operation): Promise<ActionResult> {
   const child = agent;
@@ -368,6 +393,7 @@ async function smokeBootstrap(): Promise<SmokeBootstrap> {
       || currentSession.connectionId !== smokeExpected.connectionId || currentSession.user?.userId !== smokeExpected.userId) throw new Error("Smoke reload mismatch");
     if (directorySmoke) directorySmokeTracker.markReload(currentSession);
     if (uploadSmoke) uploadSmokeTracker.markReload(currentSession);
+    if (downloadSmoke) downloadSmokeTracker.markReload(currentSession);
     smokeVerifiedReload = true;
     return { ...smokeExpected };
   }
@@ -419,6 +445,42 @@ async function prepareSmokeSource(): Promise<FileSelection> {
   return selected.selection;
 }
 
+async function prepareSmokeDestination(): Promise<{ selection: FileSelection; fileId: string }> {
+  const scope = selectionScope();
+  if (!downloadSmoke || !scope || smokeFixtureDirectory) throw new Error("Download smoke unavailable");
+  const digest = createHash("sha256").update(Buffer.alloc(8 * 1024 * 1024, 0x5a)).digest("hex");
+  const entry = currentSession.directory.entries.find(entry => entry.kind === "file" && entry.actions.includes("READ")
+    && /^00-上传验收-[0-9a-f-]+\.bin$/.test(entry.file.name) && entry.file.size === "8388608" && entry.file.sha256 === digest);
+  if (currentSession.directory.state !== "ready" || entry?.kind !== "file") throw new Error("Controlled remote fixture missing");
+  const expectedRoot = path.resolve(outputDirectory, "../../.runtime/local");
+  const root = await realpath(expectedRoot), info = await lstat(root);
+  if (root !== expectedRoot || !info.isDirectory() || (info.mode & 0o077) !== 0) throw new Error("Unsafe smoke directory");
+  smokeFixtureDirectory = await mkdtemp(path.join(root, "download-smoke-"));
+  smokeDownloadPath = path.join(smokeFixtureDirectory, entry.file.name);
+  const selected = await grantSelectedPath("destination", smokeDownloadPath, scope, entry.file);
+  if (selected.status !== "selected") throw new Error("Smoke destination selection failed");
+  downloadSmokeTracker.prepare(selected.selection, entry.file, currentSession);
+  return { selection: selected.selection, fileId: entry.file.fileId };
+}
+async function verifySmokeDownload(): Promise<void> {
+  if (!smokeDownloadPath) throw new Error("Missing smoke destination");
+  const file = await open(smokeDownloadPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await file.stat({ bigint: true });
+    if (!before.isFile() || before.size !== 8388608n) throw new Error("Unexpected smoke result");
+    const hash = createHash("sha256"); let offset = 0;
+    const block = Buffer.alloc(256 * 1024);
+    while (offset < Number(before.size)) {
+      const { bytesRead } = await file.read(block, 0, Math.min(block.length, Number(before.size) - offset), offset);
+      if (!bytesRead) throw new Error("Short smoke result"); hash.update(block.subarray(0, bytesRead)); offset += bytesRead;
+    }
+    const after = await file.stat({ bigint: true }), named = await lstat(smokeDownloadPath, { bigint: true });
+    if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs
+      || named.dev !== before.dev || named.ino !== before.ino) throw new Error("Changed smoke result");
+    downloadSmokeTracker.markLocalVerified(offset, hash.digest("hex"));
+  } finally { await file.close(); }
+}
+
 function registerIpc(): void {
   ipcMain.handle(IPC.snapshot, (event, ...args: unknown[]) => {
     validateInvocation(event, args);
@@ -456,6 +518,10 @@ function registerIpc(): void {
         try { uploadSmokeTracker.markLogoutRequested(currentSession); }
         catch { failSmoke("SMOKE_UPLOAD_LOGOUT_FAILED", uploadSmokeTracker.diagnostics(currentSession)); return actionError("UNAVAILABLE"); }
       }
+      if (downloadSmoke && operation === "logout") {
+        try { downloadSmokeTracker.markLogoutRequested(currentSession); }
+        catch { failSmoke("SMOKE_DOWNLOAD_LOGOUT_FAILED", downloadSmokeTracker.diagnostics(currentSession)); return actionError("UNAVAILABLE"); }
+      }
       selections.clear(); return requestAgent({ operation });
     });
   }
@@ -488,6 +554,33 @@ function registerIpc(): void {
     if (!currentSession.uploads.some(task => task.operationId === command.operationId)) return actionError("TASK_NOT_FOUND");
     return requestAgent({ operation: "task", command });
   });
+  ipcMain.handle(IPC.startDownload, async (event, ...args: unknown[]) => {
+    validateInvocation(event, args, 1);
+    const input = args[0], scope = selectionScope();
+    if (!validDownloadInput(input)) return actionError("INVALID_DOWNLOAD");
+    if (!scope) return actionError("AUTH_REQUIRED");
+    if (!currentSession.downloadAvailable) return actionError("DOWNLOAD_UNAVAILABLE");
+    if (dialogOpen || pendingRequests.size >= 4) return actionError("BUSY");
+    const file = visibleDownload(input.fileId);
+    if (!file) return actionError("INVALID_DOWNLOAD");
+    try {
+      const grant = selections.consumeDestination(input.selectionId, input.fileId, scope);
+      if (JSON.stringify(grant.file) !== JSON.stringify(file)) return actionError("INVALID_DOWNLOAD");
+      const operationId = randomUUID(); downloadAdmissions.add(operationId); const admittedAt = performance.now();
+      const result = await requestAgent({ operation: "download", download: { operationId, file: grant.file, scope,
+        selection: { destinationPath: grant.selectedPath, parentIdentity: grant.identity } } });
+      if (result.status === "error") { downloadAdmissions.delete(operationId); return result; }
+      if (downloadSmoke) downloadSmokeTracker.admitted(input, operationId, performance.now() - admittedAt, currentSession);
+      return { status: "accepted", operationId };
+    } catch (error) { return actionError(error); }
+  });
+  ipcMain.handle(IPC.downloadCommand, (event, ...args: unknown[]) => {
+    validateInvocation(event, args, 1); const command = args[0];
+    if (!validDownloadCommand(command)) return actionError("INVALID_INPUT");
+    if (!selectionScope()) return actionError("AUTH_REQUIRED");
+    if (!currentSession.downloads.some(task => task.operationId === command.operationId)) return actionError("TASK_NOT_FOUND");
+    return requestAgent({ operation: "download-task", command });
+  });
   ipcMain.handle(IPC.directory, async (event, ...args: unknown[]) => {
     validateInvocation(event, args, 1);
     const command = args[0];
@@ -506,6 +599,10 @@ function registerIpc(): void {
         try { uploadSmokeTracker.listedDirectory(currentSession); }
         catch { failSmoke("SMOKE_UPLOAD_LIST_FAILED"); return actionError("UNAVAILABLE"); }
       }
+      if (downloadSmoke && result.status === "ok") {
+        try { downloadSmokeTracker.listedDirectory(currentSession); }
+        catch { failSmoke("SMOKE_DOWNLOAD_LIST_FAILED"); return actionError("UNAVAILABLE"); }
+      }
       return result;
     }
     finally { directoryRequestPending = false; }
@@ -516,23 +613,33 @@ function registerIpc(): void {
       try { return await smokeBootstrap(); }
       catch { failSmoke("SMOKE_BOOTSTRAP_FAILED"); throw new Error("Smoke bootstrap unavailable"); }
     });
-    ipcMain.handle(IPC.smokeStep, (event, ...args: unknown[]) => {
+    ipcMain.handle(IPC.smokeStep, async (event, ...args: unknown[]) => {
       validateInvocation(event, args, 1);
+      if (downloadSmoke && args[0] === "authenticated") {
+        try {
+          downloadSmokeTracker.observe(currentSession);
+          smokeDownloadVerification ??= verifySmokeDownload();
+          await smokeDownloadVerification;
+        } catch { failSmoke("SMOKE_DOWNLOAD_LOCAL_VERIFY_FAILED", downloadSmokeTracker.diagnostics(currentSession)); return; }
+      }
       if (args[0] === "authenticated" && !smokeExpected && currentSession.state === "authenticated"
         && currentSession.connectionId && currentSession.user && agentRuntime.pid && (!directorySmoke || directorySmokeTracker.readyToReload)
-        && (!uploadSmoke || uploadSmokeTracker.readyToReload)) {
+        && (!uploadSmoke || uploadSmokeTracker.readyToReload) && (!downloadSmoke || downloadSmokeTracker.readyToReload)) {
         smokeExpected = { phase: "verify", flow: smokeFlow, agentPid: agentRuntime.pid, connectionId: currentSession.connectionId,
-          userId: currentSession.user.userId, ...(uploadSmoke ? { uploadOperationId: uploadSmokeTracker.operationId! } : {}) };
+          userId: currentSession.user.userId, ...(uploadSmoke ? { uploadOperationId: uploadSmokeTracker.operationId! } : {}),
+          ...(downloadSmoke ? { downloadOperationId: downloadSmokeTracker.operationId! } : {}) };
         setTimeout(() => window?.webContents.reload(), 25);
       } else if (args[0] === "finished" && smokeVerifiedReload && smokeExpected && currentSession.state === "disconnected"
         && currentSession.code === "LOGOUT" && agentRuntime.pid === smokeExpected.agentPid && !smokeReported
         && (!directorySmoke || directorySmokeTracker.complete && currentSession.directory.state === "idle")
-        && (!uploadSmoke || uploadSmokeTracker.complete && currentSession.uploads.length === 0)) {
+        && (!uploadSmoke || uploadSmokeTracker.complete && currentSession.uploads.length === 0)
+        && (!downloadSmoke || downloadSmokeTracker.complete && currentSession.downloads.length === 0)) {
         smokeReported = true;
         if (smokeTimer) clearTimeout(smokeTimer);
-        process.stdout.write(`SFT_SMOKE ${JSON.stringify({ result: uploadSmoke ? "g2-upload-completed-list-reload-logout" : directorySmoke ? "g2-directory-login-reload-logout" : "g1-login-reload-logout", rendererReady: true,
-          tlsVerified: true, passwordLogin: true, sessionSurvivedReload: true, loggedOut: true, agentPid: agentRuntime.pid, transfersStarted: uploadSmoke ? 1 : 0,
+        process.stdout.write(`SFT_SMOKE ${JSON.stringify({ result: downloadSmoke ? "g2-download-saved-receipt-reload-logout" : uploadSmoke ? "g2-upload-completed-list-reload-logout" : directorySmoke ? "g2-directory-login-reload-logout" : "g1-login-reload-logout", rendererReady: true,
+          tlsVerified: true, passwordLogin: true, sessionSurvivedReload: true, loggedOut: true, agentPid: agentRuntime.pid, transfersStarted: uploadSmoke || downloadSmoke ? 1 : 0,
           ...(uploadSmoke ? { uploadCompleted: true, ...uploadSmokeTracker.evidence() } : {}),
+          ...(downloadSmoke ? { downloadCompleted: true, ...downloadSmokeTracker.evidence() } : {}),
           ...(directorySmoke ? { rootsListed: true, childEntered: true, returnedToRoot: true, refreshed: true,
             directorySurvivedReload: true, listedAfterReload: true, directoryClearedOnLogout: true } : {}) })}\n`);
         app.quit();
@@ -544,13 +651,26 @@ function registerIpc(): void {
     try { return await prepareSmokeSource(); }
     catch { failSmoke("SMOKE_SOURCE_FAILED"); throw new Error("Smoke source unavailable"); }
   });
+  if (downloadSmoke) ipcMain.handle(IPC.smokeDestination, async (event, ...args: unknown[]) => {
+    validateInvocation(event, args);
+    try { return await prepareSmokeDestination(); }
+    catch { failSmoke("SMOKE_DESTINATION_FAILED"); throw new Error("Smoke destination unavailable"); }
+  });
   ipcMain.handle(IPC.selectSource, (event, ...args: unknown[]) => {
     validateInvocation(event, args);
     return chooseFile("source");
   });
   ipcMain.handle(IPC.selectDestination, (event, ...args: unknown[]) => {
-    validateInvocation(event, args);
-    return chooseFile("destination");
+    validateInvocation(event, args, 1);
+    const file = validDirectoryId(args[0]) ? visibleDownload(args[0]) : null;
+    if (!file || !currentSession.downloadAvailable) return { status: "error", code: "UNAVAILABLE", message: "请选择当前可读取的文件。" };
+    return chooseFile("destination", file);
+  });
+  ipcMain.handle(IPC.selectDownloadRetry, (event, ...args: unknown[]) => {
+    validateInvocation(event, args, 1);
+    if (!validDirectoryId(args[0]) || !currentSession.downloadAvailable) return { status: "error", code: "UNAVAILABLE", message: "请等待下载功能就绪。" };
+    try { return chooseFile("destination", resolveDownloadRetry(currentSession, args[0])); }
+    catch (error) { return { status: "error", code: "UNAVAILABLE", message: actionError(error).message }; }
   });
   ipcMain.handle(IPC.releaseSelection, (event, ...args: unknown[]) => {
     validateInvocation(event, args, 1);
@@ -598,7 +718,7 @@ async function rendererAssets(): Promise<Map<string, { file: string; type: strin
 
 function startAgent(): void {
   if (agent || shuttingDown) return;
-  const child = utilityProcess.fork(path.join(outputDirectory, "agent.js"), [], {
+  const child = utilityProcess.fork(path.join(outputDirectory, "agent.js"), taskIndexRoot ? [`--task-index=${taskIndexRoot}`] : [], {
     serviceName: "SFT Session Agent",
     stdio: "ignore",
     env: Object.fromEntries(
@@ -638,11 +758,16 @@ function startAgent(): void {
       restartCount: restartTimes.length,
     };
     currentSession = message.session;
-    if (!sameSelectionScope(beforeScope, selectionScope())) { selections.clear(); uploadAdmissions.clear(); }
+    if (!sameSelectionScope(beforeScope, selectionScope())) { selections.clear(); uploadAdmissions.clear(); downloadAdmissions.clear(); }
     for (const task of currentSession.uploads) uploadAdmissions.delete(task.operationId);
+    for (const task of currentSession.downloads) downloadAdmissions.delete(task.operationId);
     if (uploadSmoke) {
       try { uploadSmokeTracker.observe(currentSession); }
       catch { failSmoke("SMOKE_UPLOAD_STATE_FAILED", uploadSmokeTracker.diagnostics(currentSession)); }
+    }
+    if (downloadSmoke) {
+      try { downloadSmokeTracker.observe(currentSession); }
+      catch { failSmoke("SMOKE_DOWNLOAD_STATE_FAILED", downloadSmokeTracker.diagnostics(currentSession)); }
     }
     publishStatus();
   });
@@ -658,7 +783,7 @@ function startAgent(): void {
     agent = null;
     rejectPending("AGENT_UNAVAILABLE");
     currentSession = emptySession("AGENT_RESTARTED");
-    selections.clear(); uploadAdmissions.clear();
+    selections.clear(); uploadAdmissions.clear(); downloadAdmissions.clear();
     if (startupTimer) clearTimeout(startupTimer);
     if (shuttingDown) {
       agentRuntime = { ...agentRuntime, state: "stopped", pid: null };
@@ -698,16 +823,18 @@ async function shutdownAndQuit(): Promise<void> {
   app.exit(exitCode);
 }
 function hasActiveUploads(): boolean {
-  return uploadAdmissions.size > 0 || currentSession.uploads.some(task => !["COMPLETED", "FAILED", "CANCELLED"].includes(task.phase));
+  return uploadAdmissions.size > 0 || downloadAdmissions.size > 0
+    || currentSession.uploads.some(task => !["COMPLETED", "FAILED", "CANCELLED"].includes(task.phase))
+    || currentSession.downloads.some(task => !["COMPLETED", "LOCAL_COMMITTED", "FAILED", "CANCELLED", "RECOVERY_REQUIRED"].includes(task.phase));
 }
 async function requestQuit(): Promise<void> {
   if (shuttingDown || quitPromptOpen) return;
   if (!hasActiveUploads() || smokeMode || !window || window.isDestroyed()) { await shutdownAndQuit(); return; }
   quitPromptOpen = true;
   try {
-    const result = await dialog.showMessageBox(window, { type: "question", title: "上传尚未完成", message: "退出会中断当前上传任务。",
+    const result = await dialog.showMessageBox(window, { type: "question", title: "传输尚未完成", message: "退出会中断当前传输任务。",
       detail: "当前阶段不支持断点续传，未完成任务需要从头重试。已完成的文件会保留。",
-      buttons: ["继续运行", "中断上传并退出"], defaultId: 0, cancelId: 0, noLink: true });
+      buttons: ["继续运行", "中断传输并退出"], defaultId: 0, cancelId: 0, noLink: true });
     if (result.response === 1) await shutdownAndQuit();
   } finally { quitPromptOpen = false; }
 }
@@ -759,7 +886,7 @@ async function createWindow(): Promise<void> {
       allowRunningInsecureContent: false,
       webviewTag: false,
       spellcheck: false,
-      additionalArguments: sessionSmoke ? [uploadSmoke ? "--sft-g2-upload-smoke" : directorySmoke ? "--sft-g2-directory-smoke" : "--sft-g1-smoke"] : [],
+      additionalArguments: sessionSmoke ? [downloadSmoke ? "--sft-g2-download-smoke" : uploadSmoke ? "--sft-g2-upload-smoke" : directorySmoke ? "--sft-g2-directory-smoke" : "--sft-g1-smoke"] : [],
     },
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -792,6 +919,8 @@ process.on("SIGINT", () => app.quit());
 process.on("SIGTERM", () => app.quit());
 
 void app.whenReady().then(async () => {
+  await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
+  taskIndexRoot = path.join(await realpath(app.getPath("userData")), "sft-task-state");
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: app.name, submenu: [{ role: "about" }, { type: "separator" }, { role: "quit", label: "退出 SFT" }] },
     { label: "编辑", submenu: [{ role: "undo", label: "撤销" }, { role: "redo", label: "重做" }, { type: "separator" },
@@ -799,7 +928,7 @@ void app.whenReady().then(async () => {
     { label: "窗口", submenu: [{ role: "reload", label: "重新加载界面" }, { role: "minimize", label: "最小化" }] },
   ]));
   registerIpc();
-  if (smokeMode) smokeTimer = setTimeout(() => failSmoke("STARTUP_TIMEOUT"), uploadSmoke ? 120_000 : directorySmoke ? 90_000 : loginSmoke ? 60_000 : 20_000);
+  if (smokeMode) smokeTimer = setTimeout(() => failSmoke("STARTUP_TIMEOUT"), uploadSmoke || downloadSmoke ? 120_000 : directorySmoke ? 90_000 : loginSmoke ? 60_000 : 20_000);
   startAgent();
   await createWindow();
 }).catch(() => {
