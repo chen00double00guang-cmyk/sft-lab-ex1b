@@ -1,11 +1,12 @@
 import type Database from 'better-sqlite3';
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { LIMITS } from '../../../../packages/domain/src/limits.js';
 import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/domain/src/resources.js';
 import { createErrorMetadata, createSuccessMetadata, type ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
-import { EMPTY_SHA256, normalizeName, parseResumeRequestMetadata, type DownloadTaskSnapshot, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
+import { EMPTY_SHA256, normalizeName, parseResumeRequestMetadata, type DownloadTaskSnapshot, type ResumeRequestMetadata, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import { CatalogStore } from './catalog.js';
-import { DatabaseError, type CatalogActor, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
+import { DatabaseError, type CatalogActor, type ResumeEvidence, type ResumeLookupResult, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
 import { identifier, integer, object } from './validation.js';
 
 const TERMINAL = ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'];
@@ -44,6 +45,13 @@ function version(value: unknown): string {
 }
 function logicalName(value: unknown): string { try { return normalizeName(value); } catch { throw new DatabaseError('DB_BAD_REQUEST'); } }
 function failure(code: string, message: string): ErrorMetadata { return createErrorMetadata({ code, message, retryable: false }); }
+function failureMetadata(value: unknown): ErrorMetadata {
+  const details = object(value, ['ok', 'code', 'message', 'retryable'], ['retryAfterMs']);
+  if (details.ok !== false) throw new DatabaseError('DB_BAD_REQUEST');
+  try { return createErrorMetadata({ code: details.code as string, message: details.message as string, retryable: details.retryable as boolean,
+    ...(details.retryAfterMs === undefined ? {} : { retryAfterMs: details.retryAfterMs as number }) }); }
+  catch { throw new DatabaseError('DB_BAD_REQUEST'); }
+}
 function snapshot(row: TaskRow): TaskSnapshot {
   const common = { transferId: row.id, clientOperationId: row.client_operation_id, state: row.state, taskRevision: String(row.task_revision),
     name: row.name, size: String(row.expected_size), sha256: row.sha256, durableOffset: String(row.durable_offset),
@@ -131,9 +139,48 @@ export class TaskStore {
     if (TERMINAL.includes(row.state)) throw new DatabaseError('BAD_STATE');
   }
 
-  private replayResult(row: TaskRow, operation: ResumeOperationRow): TaskResetCommitResult {
-    if (operation.result_json === null) throw new DatabaseError('DB_CORRUPT');
-    const result = JSON.parse(operation.result_json) as TaskResetCommitResult;
+  private storedResume(operation: ResumeOperationRow, operationId: string): { request: ResumeRequestMetadata; evidence: ResumeEvidence } {
+    try {
+      if (typeof operation.request_fingerprint !== 'string' || Buffer.byteLength(operation.request_fingerprint) > 16 * 1024) throw new Error();
+      const data = object(JSON.parse(operation.request_fingerprint), ['request', 'targetOffset', 'targetPrefixSha256', 'verifiedSize', 'verifiedSha256']);
+      const request = parseResumeRequestMetadata(data.request);
+      const size = decimal(data.verifiedSize, LIMITS.maxFileBytes), offset = decimal(data.targetOffset, size);
+      const evidence = { targetOffset: String(offset), targetPrefixSha256: digest(data.targetPrefixSha256),
+        verifiedSize: String(size), verifiedSha256: digest(data.verifiedSha256) };
+      const epoch = integer(operation.old_lease_epoch, 0, Number.MAX_SAFE_INTEGER - 1);
+      integer(operation.prepared_revision, 1, Number.MAX_SAFE_INTEGER); identifier(operation.connection_id); identifier(operation.transfer_id);
+      if (request.resumeOperationId !== operationId || request.expectedLeaseEpoch !== String(epoch)
+        || request.size !== evidence.verifiedSize || request.sha256 !== evidence.verifiedSha256
+        || (offset === 0 && evidence.targetPrefixSha256 !== EMPTY_SHA256)
+        || (request.direction === 'download' && offset > decimal(request.durableOffset, size))
+        || JSON.stringify({ request, ...evidence }) !== operation.request_fingerprint) throw new Error();
+      return { request, evidence };
+    } catch { throw new DatabaseError('DB_CORRUPT'); }
+  }
+
+  private storedResult(row: TaskRow, operation: ResumeOperationRow, operationId: string): TaskResetCommitResult {
+    const { request, evidence } = this.storedResume(operation, operationId);
+    try {
+      integer(operation.prepared_revision, 1, Number.MAX_SAFE_INTEGER - 1);
+      this.resumeBinding(row, request);
+      if (typeof operation.result_json !== 'string' || Buffer.byteLength(operation.result_json) > 16 * 1024) throw new Error();
+      const data = object(JSON.parse(operation.result_json), ['task', 'lease']);
+      const current = snapshot(row), saved = object(data.task, Object.keys(current));
+      const updatedAtMs = integer(saved.updatedAtMs, row.created_at_ms, row.updated_at_ms);
+      const expiresAtMs = integer(saved.expiresAtMs, row.created_at_ms, Number.MAX_SAFE_INTEGER);
+      const task: TaskSnapshot = { ...current, state: data.lease === null ? 'INTERRUPTED' : 'READY',
+        taskRevision: String(operation.prepared_revision + 1), leaseEpoch: String(operation.old_lease_epoch + 1),
+        durableOffset: evidence.targetOffset, durablePrefixSha256: evidence.targetPrefixSha256, updatedAtMs, expiresAtMs, error: null };
+      const lease = data.lease === null ? null : { leaseEpoch: task.leaseEpoch, connectionId: operation.connection_id, startOffset: evidence.targetOffset };
+      const result = { task, lease };
+      // Every saved field is either immutable task identity, fixed reset evidence, or a validated original timestamp.
+      if (operation.transfer_id !== row.id || !isDeepStrictEqual(data, result)) throw new Error();
+      return result;
+    } catch { throw new DatabaseError('DB_CORRUPT'); }
+  }
+
+  private replayResult(row: TaskRow, operation: ResumeOperationRow, operationId: string): TaskResetCommitResult {
+    const result = this.storedResult(row, operation, operationId);
     // An old result is evidence of a prior reset, never authority to reinstall its runtime.
     if (row.lease_epoch !== Number(result.task.leaseEpoch)
       || (result.lease ? row.connection_id !== operation.connection_id || !['READY', 'TRANSFERRING'].includes(row.state)
@@ -141,6 +188,24 @@ export class TaskStore {
       throw new DatabaseError('STALE_LEASE');
     }
     return result;
+  }
+
+  private resumeBinding(row: TaskRow, request: ResumeRequestMetadata): void {
+    if (request.direction !== row.direction || request.clientOperationId !== row.client_operation_id) throw new DatabaseError('RESUME_MISMATCH');
+    if (request.size !== String(row.expected_size) || request.sha256 !== row.sha256) throw new DatabaseError('SOURCE_CHANGED');
+    if (request.direction === 'download') {
+      const file = snapshot(row).file!;
+      if (request.objectId !== file.objectId || request.version !== file.version) throw new DatabaseError('SOURCE_CHANGED');
+    }
+  }
+
+  private resumeContent(actor: Actor, row: TaskRow): void {
+    if (row.direction === 'upload') { this.reservation(row); return; }
+    const file = snapshot(row).file!;
+    const current = this.catalog.authorize({ userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion,
+      resourceKind: 'file', resourceId: row.file_id, action: 'READ' }).file!;
+    if (current.objectId !== file.objectId || current.version !== file.version || current.size !== file.size
+      || current.sha256 !== file.sha256) throw new DatabaseError('SOURCE_CHANGED');
   }
 
   private reservation(row: TaskRow): void {
@@ -327,6 +392,46 @@ export class TaskStore {
     }).immediate();
   }
 
+  resumeLookup(input: unknown): ResumeLookupResult {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'request']);
+    const connectionId = identifier(data.connectionId);
+    let request: ResumeRequestMetadata;
+    try { request = parseResumeRequestMetadata(data.request); } catch { throw new DatabaseError('DB_BAD_REQUEST'); }
+    const epoch = decimal(request.expectedLeaseEpoch, Number.MAX_SAFE_INTEGER);
+    return this.db.transaction((): ResumeLookupResult => {
+      const { actor, row } = this.owned(data), terminal = TERMINAL.includes(row.state);
+      if (!terminal) { this.resumable(row); this.active(actor, row); }
+      const operation = this.resumeOperation(actor.userId, request.resumeOperationId);
+      const stored = operation ? this.storedResume(operation, request.resumeOperationId) : null;
+      if (operation && (operation.transfer_id !== row.id || !isDeepStrictEqual(stored!.request, request))) throw new DatabaseError('IDEMPOTENCY_CONFLICT');
+      this.resumeBinding(row, request);
+      // A tombstone is an owned fact, even after ACL/auth-version/lease changes; it never supplies a lease.
+      if (terminal) return { kind: 'terminal', task: snapshot(row), lease: null };
+      this.resumeContent(actor, row);
+      if (!operation) {
+        if (row.lease_epoch !== epoch) throw new DatabaseError('STALE_LEASE');
+        return { kind: 'absent', task: snapshot(row) };
+      }
+      if (operation.connection_id !== connectionId) throw new DatabaseError('STALE_LEASE');
+      if (operation.result_json !== null) return { kind: 'completed', result: this.replayResult(row, operation, request.resumeOperationId) };
+      const intent = this.resetIntent(row.id);
+      if (!intent || intent.resumeOperationId !== request.resumeOperationId || row.state !== 'PREPARING'
+        || row.connection_id !== connectionId || row.lease_epoch !== epoch || row.task_revision !== operation.prepared_revision) throw new DatabaseError('STALE_LEASE');
+      const target = decimal(stored!.evidence.targetOffset, LIMITS.maxFileBytes);
+      if (target !== (request.direction === 'upload' ? row.durable_offset : Math.min(row.durable_offset, Number(request.durableOffset)))
+        || (target === row.durable_offset && stored!.evidence.targetPrefixSha256 !== row.durable_prefix_sha256)
+        || (request.direction === 'download' && String(target) === request.durableOffset
+          && stored!.evidence.targetPrefixSha256 !== request.durablePrefixSha256)) throw new DatabaseError('DB_CORRUPT');
+      const expected: TaskResetIntent = { transferId: row.id, resumeOperationId: request.resumeOperationId, direction: row.direction,
+        oldLeaseEpoch: String(epoch), newLeaseEpoch: String(epoch + 1), oldDurableOffset: String(row.durable_offset),
+        oldDurablePrefixSha256: row.durable_prefix_sha256, targetOffset: stored!.evidence.targetOffset,
+        targetPrefixSha256: stored!.evidence.targetPrefixSha256, connectionId, authVersion: actor.expectedAuthVersion,
+        taskRevision: String(row.task_revision), createdAtMs: row.updated_at_ms };
+      if (!isDeepStrictEqual(intent, expected)) throw new DatabaseError('DB_CORRUPT');
+      return { kind: 'prepared', task: snapshot(row), intent, evidence: stored!.evidence };
+    })();
+  }
+
   resumePrepare(input: unknown): ResumePrepareResult {
     const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'request',
       'targetOffset', 'targetPrefixSha256', 'verifiedSize', 'verifiedSha256']);
@@ -347,7 +452,7 @@ export class TaskStore {
         if (previous.transfer_id !== row.id || previous.request_fingerprint !== fingerprint) throw new DatabaseError('IDEMPOTENCY_CONFLICT');
         if (previous.connection_id !== connectionId) throw new DatabaseError('STALE_LEASE');
         if (previous.result_json !== null) {
-          const completed = this.replayResult(row, previous);
+          const completed = this.replayResult(row, previous, operationId);
           return { task: completed.task, intent: null, completed };
         }
         const intent = this.resetIntent(row.id);
@@ -407,7 +512,7 @@ export class TaskStore {
       if (!operation || operation.transfer_id !== row.id || operation.connection_id !== connectionId) throw new DatabaseError('STALE_LEASE');
       if (operation.old_lease_epoch !== epoch || operation.prepared_revision !== revision) throw new DatabaseError('STALE_LEASE');
       if (operation.result_json !== null) {
-        const result = this.replayResult(row, operation);
+        const result = this.replayResult(row, operation, operationId);
         if (result.task.durableOffset !== String(offset) || result.task.durablePrefixSha256 !== sha256
           || (result.lease !== null) !== (data.mode === 'online')) throw new DatabaseError('IDEMPOTENCY_CONFLICT');
         return result;
@@ -602,15 +707,27 @@ export class TaskStore {
     const id = identifier(data.transferId), connectionId = identifier(data.connectionId), epoch = decimal(data.leaseEpoch, Number.MAX_SAFE_INTEGER);
     const resetOperationId = data.expectedResetOperationId === undefined ? undefined : identifier(data.expectedResetOperationId);
     if (!['FAILED', 'CANCELLED', 'EXPIRED'].includes(data.state as string)) throw new DatabaseError('DB_BAD_REQUEST');
-    const details = object(data.error, ['ok', 'code', 'message', 'retryable'], ['retryAfterMs']);
-    if (details.ok !== false) throw new DatabaseError('DB_BAD_REQUEST');
-    let error: ErrorMetadata;
-    try { error = createErrorMetadata({ code: details.code as string, message: details.message as string, retryable: details.retryable as boolean,
-      ...(details.retryAfterMs === undefined ? {} : { retryAfterMs: details.retryAfterMs as number }) }); } catch { throw new DatabaseError('DB_BAD_REQUEST'); }
+    const error = failureMetadata(data.error);
     return this.db.transaction(() => {
       const row = this.get(id);
       if (!TERMINAL.includes(row.state)) this.lease(row, connectionId, epoch, resetOperationId);
       return this.terminateRow(row, data.state as 'FAILED' | 'CANCELLED' | 'EXPIRED', error);
+    }).immediate();
+  }
+
+  recoveryFail(input: unknown): TaskSnapshot {
+    const data = object(input, ['transferId', 'expectedTaskRevision', 'expectedLeaseEpoch', 'expectedConnectionId', 'expectedResetOperationId', 'error']);
+    const id = identifier(data.transferId), revision = decimal(data.expectedTaskRevision, Number.MAX_SAFE_INTEGER, 1);
+    const epoch = decimal(data.expectedLeaseEpoch, Number.MAX_SAFE_INTEGER);
+    const connectionId = data.expectedConnectionId === null ? null : identifier(data.expectedConnectionId);
+    const operationId = data.expectedResetOperationId === null ? null : identifier(data.expectedResetOperationId);
+    const error = failureMetadata(data.error);
+    return this.db.transaction(() => {
+      const row = this.get(id), intent = this.resetIntent(id);
+      // Do not exempt terminal rows: old evidence must not authorize cleanup after any intervening transition.
+      if (row.task_revision !== revision || row.lease_epoch !== epoch || row.connection_id !== connectionId
+        || (intent?.resumeOperationId ?? null) !== operationId) throw new DatabaseError('STALE_LEASE');
+      return this.terminateRow(row, 'FAILED', error);
     }).immediate();
   }
 
@@ -641,7 +758,7 @@ export class TaskStore {
 
   private encodeCursor(scope: string, actor: Actor | null, position: Position): string {
     const payload = Buffer.from(JSON.stringify({ scope, userId: actor?.userId ?? null, authVersion: actor?.expectedAuthVersion ?? null,
-      aclVersion: actor?.aclVersion ?? null, expiresAt: Date.now() + 300_000, position }));
+      aclVersion: actor?.aclVersion ?? null, expiresAt: scope === 'recovery' && actor === null ? null : Date.now() + 300_000, position }));
     const mac = createHmac('sha256', this.cursorKey).update(payload).digest();
     return Buffer.concat([mac, payload]).toString('base64url');
   }
@@ -655,8 +772,10 @@ export class TaskStore {
     } catch { throw new DatabaseError('CURSOR_INVALID'); }
     const data = object(decoded, ['scope', 'userId', 'authVersion', 'aclVersion', 'expiresAt', 'position']);
     if (data.scope !== scope || data.userId !== (actor?.userId ?? null)) throw new DatabaseError('CURSOR_INVALID');
-    if (data.authVersion !== (actor?.expectedAuthVersion ?? null) || data.aclVersion !== (actor?.aclVersion ?? null)
-      || typeof data.expiresAt !== 'number' || data.expiresAt <= Date.now()) throw new DatabaseError('CURSOR_EXPIRED');
+    if (data.authVersion !== (actor?.expectedAuthVersion ?? null) || data.aclVersion !== (actor?.aclVersion ?? null)) throw new DatabaseError('CURSOR_EXPIRED');
+    if (scope === 'recovery' && actor === null) {
+      if (data.expiresAt !== null) throw new DatabaseError('CURSOR_INVALID');
+    } else if (typeof data.expiresAt !== 'number' || !Number.isSafeInteger(data.expiresAt) || data.expiresAt <= Date.now()) throw new DatabaseError('CURSOR_EXPIRED');
     const position = object(data.position, ['time', 'id']);
     return { time: integer(position.time, 0, Number.MAX_SAFE_INTEGER), id: identifier(position.id) };
   }

@@ -197,6 +197,7 @@ export class MetadataStore {
       case 'tasks.checkpoint': return this.tasks.checkpoint(input);
       case 'tasks.pauseBegin': return this.tasks.pauseBegin(input);
       case 'tasks.suspend': return this.tasks.suspend(input);
+      case 'tasks.resumeLookup': return this.tasks.resumeLookup(input);
       case 'tasks.resumePrepare': return this.tasks.resumePrepare(input);
       case 'tasks.resetCommit': return this.tasks.resetCommit(input);
       case 'tasks.expireUnfinished': return this.tasks.expireUnfinished(input);
@@ -208,6 +209,7 @@ export class MetadataStore {
       case 'tasks.expireAwaitingReceipts': return this.tasks.expireAwaitingReceipts(input);
       case 'tasks.cancel': return this.tasks.cancel(input);
       case 'tasks.terminate': return this.tasks.terminate(input);
+      case 'tasks.recoveryFail': return this.tasks.recoveryFail(input);
       case 'tasks.cleanupComplete': return this.tasks.cleanupComplete(input);
       case 'tasks.recovery': return this.tasks.recovery(input);
       case 'tasks.usage': return this.tasks.usage(input);

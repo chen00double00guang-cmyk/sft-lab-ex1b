@@ -62,6 +62,13 @@ export interface ResumePrepareResult {
   task: TaskSnapshot; intent: TaskResetIntent | null; completed: TaskResetCommitResult | null;
 }
 export interface TaskResetCommitResult { task: TaskSnapshot; lease: TransferLease | null }
+export interface ResumeEvidence { targetOffset: string; targetPrefixSha256: string; verifiedSize: string; verifiedSha256: string }
+export type ResumeLookupResult =
+  /** Operation absence is a fact, not permission to prepare or install a runtime. */
+  | { kind: 'absent'; task: TaskSnapshot }
+  | { kind: 'prepared'; task: TaskSnapshot; intent: TaskResetIntent; evidence: ResumeEvidence }
+  | { kind: 'completed'; result: TaskResetCommitResult }
+  | { kind: 'terminal'; task: TaskSnapshot; lease: null };
 export interface TaskRecoveryRecord {
   task: TaskSnapshot; userId: string; connectionId: string | null; expectedAuthVersion: number; cleanupPending: boolean;
   storageChargeBytes: string; commitIntent: UploadCommitIntent | null; resumable: boolean; resetIntent: TaskResetIntent | null;
@@ -98,6 +105,8 @@ export interface DbCommands {
   'tasks.pauseBegin': { input: TaskLeaseActor; output: TaskSnapshot };
   /** Internal coordinator only, after the I/O barrier and final durable checkpoint. */
   'tasks.suspend': { input: TaskLeaseActor & { state: 'PAUSED' | 'INTERRUPTED' }; output: TaskSnapshot };
+  /** Read-only operation lookup. Returned evidence/results never authorize runtime installation by themselves. */
+  'tasks.resumeLookup': { input: TaskActor & { transferId: string; request: ResumeRequestMetadata }; output: ResumeLookupResult };
   /** Evidence and target prefix must be independently verified by the coordinator, never forwarded from a client frame. */
   'tasks.resumePrepare': { input: TaskActor & { transferId: string; request: ResumeRequestMetadata;
     targetOffset: string; targetPrefixSha256: string; verifiedSize: string; verifiedSha256: string }; output: ResumePrepareResult };
@@ -118,6 +127,9 @@ export interface DbCommands {
   /** Internal coordinator only; never dispatch a client frame directly to this command. */
   'tasks.terminate': { input: { transferId: string; connectionId: string; leaseEpoch: string; state: 'FAILED' | 'CANCELLED' | 'EXPIRED'; error: ErrorMetadata;
     expectedResetOperationId?: string }; output: TaskSnapshot };
+  /** Startup only: fail proven damage after comparing every persisted identity/version field, including explicit nulls. */
+  'tasks.recoveryFail': { input: { transferId: string; expectedTaskRevision: string; expectedLeaseEpoch: string;
+    expectedConnectionId: string | null; expectedResetOperationId: string | null; error: ErrorMetadata }; output: TaskSnapshot };
   'tasks.cleanupComplete': { input: { transferId: string }; output: { releasedBytes: string } };
   'tasks.recovery': { input: { cursor?: string; limit?: number }; output: TaskRecoveryPage };
   'tasks.usage': { input: { userId: string }; output: TaskUsage };
