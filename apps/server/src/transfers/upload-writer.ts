@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, type Hash } from 'node:crypto';
 import type { FileHandle } from 'node:fs/promises';
 import { LIMITS } from '../../../../packages/domain/src/limits.js';
 import { writeAll } from '../../../../packages/storage/src/server-files.js';
@@ -8,6 +8,8 @@ export class UploadWriteError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'UploadWriteError'; }
 }
 export interface UploadWriterOptions {
+  /** Internal only: file and prefix were independently verified after a durable reset intent. */
+  initial?: DurablePoint & { hash: Hash };
   /** Persist metadata after the staging file sync; do not send acknowledgments here. */
   checkpoint(point: DurablePoint): Promise<void>;
   /** Runs only after both file and metadata durability, and may issue fresh credit. */
@@ -18,7 +20,7 @@ export interface UploadWriterOptions {
 
 /** One owned staging descriptor and one bounded ordered lane per upload lease. */
 export class UploadWriter {
-  private readonly hash = createHash('sha256');
+  private readonly hash: Hash;
   private accepted = 0;
   private written = 0;
   private durable = 0;
@@ -31,6 +33,7 @@ export class UploadWriter {
   private fault: Error | null = null;
   private sealed = false;
   private finishPromise: Promise<DurablePoint> | null = null;
+  private pausePromise: Promise<DurablePoint> | null = null;
   private closePromise: Promise<void> | null = null;
 
   constructor(private readonly file: FileHandle, readonly size: number, private readonly options: UploadWriterOptions) {
@@ -39,6 +42,20 @@ export class UploadWriter {
       || (options.checkpointMs ?? LIMITS.checkpointMs) < 1 || (options.checkpointMs ?? LIMITS.checkpointMs) > LIMITS.checkpointMs) {
       throw new UploadWriteError('INVALID_INPUT');
     }
+    const initial = options.initial;
+    if (initial) {
+      if (!Number.isSafeInteger(initial.durableOffset) || initial.durableOffset < 0 || initial.durableOffset > size
+        || typeof initial.durablePrefixSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(initial.durablePrefixSha256)
+        || (initial.durableOffset === 0 && initial.durablePrefixSha256 !== this.prefix)) throw new UploadWriteError('INVALID_INPUT');
+      // Copy the rolling state, rather than retaining a mutable caller-owned Hash.
+      // A final digest alone cannot initialize incremental SHA-256.
+      try {
+        this.hash = initial.hash.copy();
+        if (this.hash.copy().digest('hex') !== initial.durablePrefixSha256) throw new Error('Mismatch');
+      } catch { throw new UploadWriteError('INVALID_INPUT'); }
+      this.accepted = this.written = this.durable = this.sendLimit = initial.durableOffset;
+      this.prefix = initial.durablePrefixSha256;
+    } else this.hash = createHash('sha256');
   }
   snapshot(): DurablePoint & { acceptedOffset: number; writtenOffset: number; sendLimit: number; queuedBytes: number; sealed: boolean } {
     return { acceptedOffset: this.accepted, writtenOffset: this.written, durableOffset: this.durable,
@@ -103,10 +120,12 @@ export class UploadWriter {
     this.durable = point.durableOffset; this.prefix = point.durablePrefixSha256;
     if (this.fault) throw this.fault;
     await this.options.committed?.(point);
+    if (this.fault) throw this.fault;
   }
   /** Fences further DATA immediately; queued writes and the final checkpoint precede return. */
   finish(): Promise<DurablePoint> {
     if (this.finishPromise) return this.finishPromise;
+    if (this.pausePromise) return Promise.reject(new UploadWriteError('BAD_STATE'));
     this.sealed = true; this.clearTimer();
     this.finishPromise = (async () => {
       try {
@@ -114,10 +133,25 @@ export class UploadWriter {
           if (this.written !== this.size || this.accepted !== this.size) throw new UploadWriteError('SIZE_MISMATCH');
           await this.sync(true);
         });
-        return { durableOffset: this.durable, durablePrefixSha256: this.prefix };
       } finally { await this.close(); }
+      if (this.fault) throw this.fault;
+      return { durableOffset: this.durable, durablePrefixSha256: this.prefix };
     })();
     return this.finishPromise;
+  }
+  /** Fences admission synchronously and durably saves all already accepted bytes, without publishing. */
+  pause(): Promise<DurablePoint> {
+    if (this.pausePromise) return this.pausePromise;
+    if (this.finishPromise) return Promise.reject(new UploadWriteError('BAD_STATE'));
+    this.sealed = true; this.clearTimer();
+    this.pausePromise = (async () => {
+      try {
+        await this.enqueue(() => this.sync(true));
+      } finally { await this.close(); }
+      if (this.fault) throw this.fault;
+      return { durableOffset: this.durable, durablePrefixSha256: this.prefix };
+    })();
+    return this.pausePromise;
   }
   /** Cancellation freezes admission, drains bounded I/O, then closes the owned descriptor. */
   async abort(code = 'CANCELLED'): Promise<void> {

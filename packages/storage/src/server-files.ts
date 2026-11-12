@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, type Hash } from 'node:crypto';
 import { constants, type BigIntStats } from 'node:fs';
 import fs, { type FileHandle } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -6,7 +6,7 @@ import { LIMITS } from '../../domain/src/limits.js';
 
 export type StorageErrorCode = 'STORAGE_BAD_INPUT' | 'STORAGE_UNSAFE_PATH' | 'STORAGE_CHANGED'
   | 'STORAGE_NOT_FOUND' | 'STORAGE_CONFLICT' | 'STORAGE_IO' | 'DISK_FULL'
-  | 'STORAGE_ABORTED' | 'STORAGE_SHORT_WRITE' | 'STORAGE_SIZE_MISMATCH';
+  | 'STORAGE_ABORTED' | 'STORAGE_SHORT_WRITE' | 'STORAGE_SIZE_MISMATCH' | 'STORAGE_HASH_MISMATCH';
 
 /** Public errors deliberately omit filesystem paths and native error messages. */
 export class StorageError extends Error {
@@ -19,6 +19,15 @@ export interface FileIdentity {
   readonly size: number;
   readonly mtimeNs: string;
   readonly ctimeNs: string;
+}
+export interface StagingResetResult {
+  /** Ownership passes to the caller only after successful reset and validation. */
+  readonly file: FileHandle;
+  /** Live SHA-256 state for [0, offset); never serialize this object. */
+  readonly hash: Hash;
+  readonly identity: FileIdentity;
+  readonly offset: number;
+  readonly sha256: string;
 }
 
 interface DirectoryIdentity { readonly dev: bigint; readonly ino: bigint }
@@ -165,12 +174,12 @@ export class ServerFiles {
     } catch (error) { throw translate(error); }
   }
 
-  private async inDirectory<T>(name: DirectoryName, action: (directory: Directory) => Promise<T>): Promise<T> {
+  private async inDirectory<T>(name: DirectoryName, action: (directory: Directory, root: Directory) => Promise<T>): Promise<T> {
     const root = await openDirectory(this.root, this.rootIdentity);
     try {
       const directory = await openDirectory(join(this.root, name), this.directories.get(name), root.identity.dev);
       try {
-        const result = await action(directory);
+        const result = await action(directory, root);
         await checkDirectory(directory); await checkDirectory(root);
         return result;
       } finally { await directory.handle.close(); }
@@ -199,6 +208,50 @@ export class ServerFiles {
 
   async openStaging(transferId: string, options: { readOnly?: boolean } = {}): Promise<FileHandle> {
     return this.staging(transferId, false, options.readOnly === true);
+  }
+
+  /** The coordinator must persist RESETTING and drain/close the previous writer first.
+   * Verify before truncation, sync, then reconstruct and recheck the prefix. Failure
+   * closes our descriptor but leaves the fragment for replay of the durable intent.
+   * This neither commits DB state nor grants a lease; callers own the returned file.
+   */
+  async resetStaging(transferId: string, options: { offset: number; expectedPrefixSha256: string; expectedSize: number;
+    signal?: AbortSignal }): Promise<StagingResetResult> {
+    let file: FileHandle | undefined;
+    try {
+      uuid(transferId);
+      if (!options || !Number.isSafeInteger(options.offset) || options.offset < 0
+        || !Number.isSafeInteger(options.expectedSize) || options.expectedSize < 0 || options.expectedSize > LIMITS.maxFileBytes
+        || options.offset > options.expectedSize || typeof options.expectedPrefixSha256 !== 'string'
+        || !/^[0-9a-f]{64}$/.test(options.expectedPrefixSha256)
+        || (options.signal !== undefined && !(options.signal instanceof AbortSignal))) throw new StorageError('STORAGE_BAD_INPUT');
+      aborted(options.signal); file = await this.openStaging(transferId);
+      const owned = file;
+      const result = await this.inDirectory('staging', async (directory, root) => {
+        const path = join(directory.path, `${transferId}.part`);
+        const before = await checkFilePath(path, owned, directory.identity.dev, true);
+        if (before.size < BigInt(options.offset) || before.size > BigInt(options.expectedSize)) throw new StorageError('STORAGE_SIZE_MISMATCH');
+        const scanOptions = { size: options.offset, ...(options.signal ? { signal: options.signal } : {}) };
+        const prefix = await hashFile(owned, scanOptions);
+        if (prefix.sha256 !== options.expectedPrefixSha256) throw new StorageError('STORAGE_HASH_MISMATCH');
+        await checkDirectory(root); await checkDirectory(directory);
+        unchangedFile(before, await checkFilePath(path, owned, directory.identity.dev, true));
+        aborted(options.signal);
+        if (before.size !== BigInt(options.offset)) await owned.truncate(options.offset);
+        aborted(options.signal); await owned.sync(); aborted(options.signal);
+        await checkDirectory(root); await checkDirectory(directory);
+        const truncated = await checkFilePath(path, owned, directory.identity.dev, true);
+        if (!sameInode(before, truncated) || truncated.size !== BigInt(options.offset)) throw new StorageError('STORAGE_CHANGED');
+        const rebuilt = await hashFileState(owned, scanOptions);
+        if (rebuilt.sha256 !== options.expectedPrefixSha256) throw new StorageError('STORAGE_HASH_MISMATCH');
+        unchangedFile(truncated, await checkFilePath(path, owned, directory.identity.dev, true));
+        aborted(options.signal);
+        return { file: owned, hash: rebuilt.hash, identity: rebuilt.identity, offset: options.offset, sha256: rebuilt.sha256 };
+      });
+      aborted(options.signal);
+      file = undefined; // The successfully verified file now belongs to the caller.
+      return result;
+    } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
   }
 
   private async staging(transferId: string, create: boolean, readOnly: boolean): Promise<FileHandle> {
@@ -338,6 +391,13 @@ export async function writeAll(file: FileHandle, bytes: Uint8Array, offset: numb
 export async function hashFile(file: FileHandle, options: { size?: number; signal?: AbortSignal } = {}): Promise<{
   size: number; sha256: string; identity: FileIdentity;
 }> {
+  const { size, sha256, identity } = await hashFileState(file, options);
+  return { size, sha256, identity };
+}
+
+async function hashFileState(file: FileHandle, options: { size?: number; signal?: AbortSignal } = {}): Promise<{
+  size: number; sha256: string; identity: FileIdentity; hash: Hash;
+}> {
   let buffer: Buffer | undefined;
   try {
     aborted(options.signal);
@@ -360,7 +420,7 @@ export async function hashFile(file: FileHandle, options: { size?: number; signa
     }
     aborted(options.signal);
     unchangedFile(before, await file.stat({ bigint: true }));
-    return { size, sha256: hash.digest('hex'), identity: identity(before) };
+    return { size, sha256: hash.copy().digest('hex'), identity: identity(before), hash };
   } catch (error) { throw translate(error); }
   finally { buffer?.fill(0); }
 }

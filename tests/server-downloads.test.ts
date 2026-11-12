@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, open, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { after, before, test } from 'node:test';
 import { pathToFileURL } from 'node:url';
@@ -122,6 +122,19 @@ async function fixture(content = randomBytes(180_001)) {
     setAfterData: (value: typeof afterData) => { afterData = value; } };
 }
 
+async function damageObject(f: Awaited<ReturnType<typeof fixture>>): Promise<void> {
+  const path = join(f.dir, 'objects', f.proof.objectId.slice(0, 2), f.proof.objectId);
+  const original = await readFile(path); assert.deepEqual(original, f.content); assert(original.length > 0);
+  const changed = Buffer.from(original);
+  // A fixed replacement byte can equal the random original and inject no fault.
+  changed[0] = changed[0]! ^ 0xff;
+  const file = await open(path, 'r+');
+  try { assert.equal((await file.write(changed, 0, 1, 0)).bytesWritten, 1); await file.sync(); }
+  finally { await file.close(); }
+  const actual = await readFile(path);
+  assert.deepEqual(actual, changed); assert.notEqual(hash(actual), f.proof.sha256);
+}
+
 test('download prepares independently, requires replay lease/window, emits fixed chunks and completes only with matching receipt', async () => {
   const f = await fixture(); const { initial, task, lease } = await f.begin();
   assert.equal(initial.task.state, 'PREPARING'); assert.equal(initial.lease, null); assert(lease); assert.equal(task.state, 'TRANSFERRING');
@@ -219,8 +232,8 @@ test('cancel wins over later receipt and drains an in-flight DATA before releasi
 });
 
 test('preflight rejects damaged objects before granting a lease', async () => {
-  const f = await fixture(); const file = await open(join(f.dir, 'objects', f.proof.objectId.slice(0, 2), f.proof.objectId), 'r+');
-  await file.write(Buffer.from('X'), 0, 1, 0); await file.sync(); await file.close();
+  // 0x58 reproduces the old fault injector's collision with its fixed "X" byte.
+  const f = await fixture(Buffer.alloc(180_001, 0x58)); await damageObject(f);
   const { initial, task, lease } = await f.begin(); assert.equal(initial.task.state, 'PREPARING');
   assert.equal(task.state, 'FAILED'); assert.equal(task.error?.code, 'HASH_MISMATCH'); assert.equal(lease, null); assert.equal(f.data().length, 0);
   await waitFor(() => f.credit.stats().activeTasks === 0);
@@ -228,8 +241,7 @@ test('preflight rejects damaged objects before granting a lease', async () => {
 
 test('file mutation after preflight is rejected before FINISH despite matching length', async () => {
   const f = await fixture(randomBytes(20)); const { task } = await f.begin();
-  const file = await open(join(f.dir, 'objects', f.proof.objectId.slice(0, 2), f.proof.objectId), 'r+');
-  await file.write(Buffer.from('X'), 0, 1, 0); await file.sync(); await file.close(); await f.window(task, 20);
+  await damageObject(f); await f.window(task, 20);
   await waitFor(async () => (await f.read(task.transferId)).state === 'FAILED'); assert.equal(f.finishes.length, 0);
 });
 

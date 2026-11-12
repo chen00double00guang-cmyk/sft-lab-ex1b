@@ -150,3 +150,35 @@ export async function migrateTaskCompletion(db: Database.Database, path: string,
     if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
   })();
 }
+
+export async function migrateTaskResume(db: Database.Database, path: string, existingVersionFour: boolean): Promise<void> {
+  if ((db.pragma('user_version', { simple: true }) as number) >= 5) return;
+  if (existingVersionFour) await backupBeforeMigration(db, path, 5);
+  db.transaction(() => {
+    db.exec(`
+      ALTER TABLE transfers ADD COLUMN resume_enabled INTEGER NOT NULL DEFAULT 0 CHECK(resume_enabled IN (0,1));
+      CREATE TABLE transfer_resume_operations (
+        user_id TEXT NOT NULL REFERENCES users(id), resume_operation_id TEXT NOT NULL,
+        transfer_id TEXT NOT NULL REFERENCES transfers(id), connection_id TEXT NOT NULL,
+        request_fingerprint TEXT NOT NULL, old_lease_epoch INTEGER NOT NULL CHECK(old_lease_epoch>=0),
+        prepared_revision INTEGER NOT NULL CHECK(prepared_revision>0), result_json TEXT,
+        created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0),
+        PRIMARY KEY(user_id,resume_operation_id)
+      );
+      CREATE INDEX transfer_resume_history ON transfer_resume_operations(transfer_id);
+      CREATE TABLE transfer_reset_intents (
+        transfer_id TEXT PRIMARY KEY REFERENCES transfers(id), resume_operation_id TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK(direction IN ('upload','download')),
+        old_lease_epoch INTEGER NOT NULL CHECK(old_lease_epoch>=0),
+        new_lease_epoch INTEGER NOT NULL CHECK(new_lease_epoch=old_lease_epoch+1),
+        old_durable_offset INTEGER NOT NULL CHECK(old_durable_offset>=0), old_durable_prefix_sha256 TEXT NOT NULL,
+        target_offset INTEGER NOT NULL CHECK(target_offset>=0 AND target_offset<=old_durable_offset), target_prefix_sha256 TEXT NOT NULL,
+        connection_id TEXT NOT NULL, auth_version INTEGER NOT NULL CHECK(auth_version>0),
+        task_revision INTEGER NOT NULL CHECK(task_revision>0), created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0)
+      );
+      CREATE INDEX transfer_expiry ON transfers(expires_at_ms,id);
+      PRAGMA user_version=5;
+    `);
+    if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
+  })();
+}

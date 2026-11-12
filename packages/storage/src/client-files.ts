@@ -17,6 +17,8 @@ export class LocalFileError extends Error {
 
 export interface NativeFileIdentity { readonly dev: string; readonly ino: string }
 export interface LocalHashResult { readonly size: number; readonly sha256: string; readonly identity: FileIdentity }
+/** Live in-process state only: callers own this hash and may update/copy it, never persist it. */
+export interface SourcePrefixState { readonly hash: Hash; readonly sha256: string; readonly identity: FileIdentity }
 /** Receives a fresh read-only handle and assumes responsibility for closing it, including on rejection. */
 export type LocalFileHasher = (ownedHandle: FileHandle, expectedIdentity: FileIdentity) => Promise<LocalHashResult>;
 export interface DownloadBinding {
@@ -146,7 +148,7 @@ async function openDirectory(path: string, expected?: NativeFileIdentity, privat
     await checkDirectory(directory); return directory;
   } catch (error) { await file.close(); throw error; }
 }
-async function scan(file: FileHandle, options: { size?: number; signal?: AbortSignal } = {}): Promise<LocalHashResult> {
+async function scanState(file: FileHandle, options: { size?: number; signal?: AbortSignal } = {}): Promise<LocalHashResult & { hash: Hash }> {
   aborted(options.signal);
   const before = await file.stat({ bigint: true }); regular(before);
   const size = options.size ?? Number(before.size);
@@ -163,8 +165,12 @@ async function scan(file: FileHandle, options: { size?: number; signal?: AbortSi
       hash.update(buffer.subarray(0, bytesRead)); offset += bytesRead;
     }
     aborted(options.signal); unchanged(before, await file.stat({ bigint: true }));
-    return { size, sha256: hash.digest('hex'), identity: identity(before) };
+    return { size, sha256: hash.copy().digest('hex'), identity: identity(before), hash };
   } finally { buffer.fill(0); }
+}
+async function scan(file: FileHandle, options: { size?: number; signal?: AbortSignal } = {}): Promise<LocalHashResult> {
+  const { size, sha256, identity } = await scanState(file, options);
+  return { size, sha256, identity };
 }
 const defaultHasher: LocalFileHasher = async (file, expected) => {
   try {
@@ -237,6 +243,23 @@ export class SourceFile {
     try {
       await this.verifyUnchanged(); const result = await scan(this.file, options);
       await this.verifyUnchanged(); return result;
+    } catch (error) { throw translate(error); }
+  }
+
+  /** Re-read a verified prefix to reconstruct SHA-256 continuation state.
+   * The source stays owned by this instance. A full-source identity/hash check
+   * remains the coordinator's responsibility before accepting a resumed lease.
+   */
+  async rebuildPrefix(options: { offset: number; expectedSha256: string; signal?: AbortSignal }): Promise<SourcePrefixState> {
+    try {
+      if (!options || !safeSize(options.offset) || options.offset > this.size
+        || typeof options.expectedSha256 !== 'string' || !hashPattern.test(options.expectedSha256)
+        || (options.signal !== undefined && !(options.signal instanceof AbortSignal))) fail('LOCAL_BAD_INPUT');
+      aborted(options.signal); await this.verifyUnchanged();
+      const result = await scanState(this.file, { size: options.offset, ...(options.signal ? { signal: options.signal } : {}) });
+      await this.verifyUnchanged(); aborted(options.signal);
+      if (result.sha256 !== options.expectedSha256) fail('LOCAL_HASH_MISMATCH');
+      return { hash: result.hash, sha256: result.sha256, identity: result.identity };
     } catch (error) { throw translate(error); }
   }
   async close(): Promise<void> {

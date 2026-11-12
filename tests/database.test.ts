@@ -38,7 +38,7 @@ test('DB Worker uses WAL/FULL, persists identities through restart and exposes n
   assert.equal(created.authVersion, 1);
   assert.equal(created.quotaBytes, 8 * 1024 ** 3);
   assert(!('credential' in created));
-  assert.deepEqual(await client.call('health', {}), { schemaVersion: 4, journalMode: 'wal', synchronous: 2, integrity: 'ok', users: 1, auditEvents: 1 });
+  assert.deepEqual(await client.call('health', {}), { schemaVersion: 5, journalMode: 'wal', synchronous: 2, integrity: 'ok', users: 1, auditEvents: 1 });
   await client.close();
   const restarted = clientFor('persistence');
   assert.deepEqual(await restarted.call('users.get', { userId: created.userId }), created);

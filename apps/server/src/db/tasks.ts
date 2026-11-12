@@ -3,9 +3,9 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { LIMITS } from '../../../../packages/domain/src/limits.js';
 import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/domain/src/resources.js';
 import { createErrorMetadata, createSuccessMetadata, type ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
-import { EMPTY_SHA256, normalizeName, type DownloadTaskSnapshot, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
+import { EMPTY_SHA256, normalizeName, parseResumeRequestMetadata, type DownloadTaskSnapshot, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import { CatalogStore } from './catalog.js';
-import { DatabaseError, type CatalogActor, type TaskBeginResult, type TaskCommittingResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskUsage, type UploadCommitIntent } from './types.js';
+import { DatabaseError, type CatalogActor, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
 import { identifier, integer, object } from './validation.js';
 
 const TERMINAL = ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'];
@@ -17,11 +17,16 @@ type TaskRow = {
   connection_id: string | null; auth_version: number; lease_epoch: number; task_revision: number; state: TaskState;
   dir_id: string; name: string; name_key: string; expected_size: number; sha256: string; file_id: string | null; file_snapshot: string | null;
   durable_offset: number; durable_prefix_sha256: string; created_at_ms: number; updated_at_ms: number; expires_at_ms: number;
-  error_json: string | null; reservation: 'HELD' | 'CONVERTED' | 'RELEASED'; cleanup_pending: number; storage_charge_bytes: number;
+  error_json: string | null; reservation: 'HELD' | 'CONVERTED' | 'RELEASED'; cleanup_pending: number; storage_charge_bytes: number; resume_enabled: number;
 };
 type Position = { time: number; id: string };
 type IntentRow = { transfer_id: string; file_id: string; object_id: string; version: string; size: number; sha256: string;
   auth_version: number; acl_version: number; created_at_ms: number };
+type ResetRow = { transfer_id: string; resume_operation_id: string; direction: 'upload' | 'download'; old_lease_epoch: number;
+  new_lease_epoch: number; old_durable_offset: number; old_durable_prefix_sha256: string; target_offset: number; target_prefix_sha256: string;
+  connection_id: string; auth_version: number; task_revision: number; created_at_ms: number };
+type ResumeOperationRow = { transfer_id: string; connection_id: string; request_fingerprint: string; old_lease_epoch: number;
+  prepared_revision: number; result_json: string | null };
 
 function decimal(value: unknown, maximum: number, minimum = 0): number {
   if (typeof value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(value) || value.length > 20) throw new DatabaseError('DB_BAD_REQUEST');
@@ -87,8 +92,10 @@ export class TaskStore {
     if (row.expires_at_ms <= Date.now()) throw new DatabaseError('TASK_EXPIRED');
     this.authorize({ userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion }, row);
   }
-  private lease(row: TaskRow, connectionId: string, epoch: number): void {
+  private lease(row: TaskRow, connectionId: string, epoch: number, resetOperationId?: string): void {
     if (row.connection_id !== connectionId || row.lease_epoch !== epoch) throw new DatabaseError('STALE_LEASE');
+    const intent = this.resetIntent(row.id);
+    if (intent ? intent.resumeOperationId !== resetOperationId : resetOperationId !== undefined) throw new DatabaseError('STALE_LEASE');
   }
   private grant(row: TaskRow, connectionId: string): TransferLease | null {
     return row.connection_id === connectionId && row.lease_epoch > 0 && ['READY', 'TRANSFERRING', 'VERIFYING', 'COMMITTING'].includes(row.state)
@@ -104,6 +111,36 @@ export class TaskStore {
     const row = this.db.prepare('SELECT * FROM upload_commit_intents WHERE transfer_id=?').get(transferId) as IntentRow | undefined;
     return row ? { transferId: row.transfer_id, fileId: row.file_id, objectId: row.object_id, version: row.version, size: String(row.size),
       sha256: row.sha256, authVersion: row.auth_version, aclVersion: row.acl_version, createdAtMs: row.created_at_ms } : null;
+  }
+
+  private resetIntent(transferId: string): TaskResetIntent | null {
+    const row = this.db.prepare('SELECT * FROM transfer_reset_intents WHERE transfer_id=?').get(transferId) as ResetRow | undefined;
+    return row ? { transferId: row.transfer_id, resumeOperationId: row.resume_operation_id, direction: row.direction,
+      oldLeaseEpoch: String(row.old_lease_epoch), newLeaseEpoch: String(row.new_lease_epoch), oldDurableOffset: String(row.old_durable_offset),
+      oldDurablePrefixSha256: row.old_durable_prefix_sha256, targetOffset: String(row.target_offset), targetPrefixSha256: row.target_prefix_sha256,
+      connectionId: row.connection_id, authVersion: row.auth_version, taskRevision: String(row.task_revision), createdAtMs: row.created_at_ms } : null;
+  }
+
+  private resumeOperation(userId: string, operationId: string): ResumeOperationRow | undefined {
+    return this.db.prepare('SELECT * FROM transfer_resume_operations WHERE user_id=? AND resume_operation_id=?')
+      .get(userId, operationId) as ResumeOperationRow | undefined;
+  }
+
+  private resumable(row: TaskRow): void {
+    if (row.resume_enabled !== 1) throw new DatabaseError('RESUME_DISABLED');
+    if (TERMINAL.includes(row.state)) throw new DatabaseError('BAD_STATE');
+  }
+
+  private replayResult(row: TaskRow, operation: ResumeOperationRow): TaskResetCommitResult {
+    if (operation.result_json === null) throw new DatabaseError('DB_CORRUPT');
+    const result = JSON.parse(operation.result_json) as TaskResetCommitResult;
+    // An old result is evidence of a prior reset, never authority to reinstall its runtime.
+    if (row.lease_epoch !== Number(result.task.leaseEpoch)
+      || (result.lease ? row.connection_id !== operation.connection_id || !['READY', 'TRANSFERRING'].includes(row.state)
+        : row.connection_id !== null || row.state !== 'INTERRUPTED' || row.task_revision !== Number(result.task.taskRevision))) {
+      throw new DatabaseError('STALE_LEASE');
+    }
+    return result;
   }
 
   private reservation(row: TaskRow): void {
@@ -133,7 +170,7 @@ export class TaskStore {
     return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, String(value)])) as unknown as TaskUsage;
   }
 
-  private admission(actor: Actor): void {
+  private admission(actor: Actor, resuming = false): void {
     // A terminal upload still occupies an unfinished slot until physical cleanup is confirmed.
     // Otherwise repeatedly cancelling empty uploads could accumulate unbounded cleanup debt.
     const counts = this.db.prepare(`SELECT
@@ -143,12 +180,14 @@ export class TaskStore {
       SUM(CASE WHEN user_id=? AND connection_id IS NOT NULL AND state NOT IN (${terminalSql},'AWAITING_RECEIPT') THEN 1 ELSE 0 END) AS userActive
       FROM transfers`).get(actor.userId, actor.userId) as { unfinished: number | null; userUnfinished: number | null; active: number | null; userActive: number | null };
     if ((counts.active ?? 0) >= this.resources.maxActiveTasks || (counts.userActive ?? 0) >= this.resources.maxUserActiveTasks
-      || (counts.unfinished ?? 0) >= this.resources.maxUnfinishedTasks
-      || (counts.userUnfinished ?? 0) >= this.resources.maxUserUnfinishedTasks) throw new DatabaseError('TASK_LIMIT');
+      || (!resuming && ((counts.unfinished ?? 0) >= this.resources.maxUnfinishedTasks
+      || (counts.userUnfinished ?? 0) >= this.resources.maxUserUnfinishedTasks))) throw new DatabaseError('TASK_LIMIT');
   }
 
   begin(input: unknown, direction: 'upload' | 'download'): TaskBeginResult {
-    const data = object(input, ['userId', 'expectedAuthVersion', 'connectionId', 'clientOperationId', ...(direction === 'upload' ? ['dirId', 'name', 'size', 'sha256'] : ['fileId'])]);
+    const data = object(input, ['userId', 'expectedAuthVersion', 'connectionId', 'clientOperationId', ...(direction === 'upload' ? ['dirId', 'name', 'size', 'sha256'] : ['fileId'])], ['resumable']);
+    if (data.resumable !== undefined && typeof data.resumable !== 'boolean') throw new DatabaseError('DB_BAD_REQUEST');
+    const resumable = data.resumable === true;
     const connectionId = identifier(data.connectionId), operation = identifier(data.clientOperationId);
     const requested = direction === 'upload' ? { dirId: identifier(data.dirId), name: logicalName(data.name),
       size: decimal(data.size, LIMITS.maxFileBytes), sha256: digest(data.sha256) } : { fileId: identifier(data.fileId) };
@@ -157,7 +196,7 @@ export class TaskStore {
       const actor = this.actor(data);
       const previous = this.db.prepare('SELECT * FROM transfers WHERE user_id=? AND client_operation_id=?').get(actor.userId, operation) as TaskRow | undefined;
       if (previous) {
-        const same = direction === previous.direction && ('fileId' in requested ? requested.fileId === previous.file_id
+        const same = direction === previous.direction && previous.resume_enabled === Number(resumable) && ('fileId' in requested ? requested.fileId === previous.file_id
           : requested.dirId === previous.dir_id && requested.name === previous.name && requested.size === previous.expected_size && requested.sha256 === previous.sha256);
         if (!same) throw new DatabaseError('IDEMPOTENCY_CONFLICT');
         if (!TERMINAL.includes(previous.state)) this.active(actor, previous);
@@ -191,9 +230,9 @@ export class TaskStore {
       const sha256 = file?.sha256 ?? ('sha256' in requested ? requested.sha256 : '');
       this.db.prepare(`INSERT INTO transfers(id,user_id,client_operation_id,direction,connection_id,auth_version,lease_epoch,task_revision,state,
         dir_id,name,name_key,expected_size,sha256,file_id,file_snapshot,durable_offset,durable_prefix_sha256,created_at_ms,updated_at_ms,expires_at_ms,
-        error_json,reservation,cleanup_pending,storage_charge_bytes) VALUES(?,?,?,?,?,?,0,1,'PREPARING',?,?,?,?,?,?,?,0,?,?,?,?,NULL,?,0,?)`)
+        error_json,reservation,cleanup_pending,storage_charge_bytes,resume_enabled) VALUES(?,?,?,?,?,?,0,1,'PREPARING',?,?,?,?,?,?,?,0,?,?,?,?,NULL,?,0,?,?)`)
         .run(id, actor.userId, operation, direction, connectionId, actor.expectedAuthVersion, dirId, name, name, size, sha256,
-          file?.fileId ?? null, file ? JSON.stringify(file) : null, EMPTY_SHA256, now, now, now + DAY, direction === 'upload' ? 'HELD' : 'RELEASED', direction === 'upload' ? size : 0);
+          file?.fileId ?? null, file ? JSON.stringify(file) : null, EMPTY_SHA256, now, now, now + DAY, direction === 'upload' ? 'HELD' : 'RELEASED', direction === 'upload' ? size : 0, Number(resumable));
       if (direction === 'upload') this.db.prepare('INSERT INTO name_reservations(dir_id,name_key,transfer_id) VALUES(?,?,?)').run(dirId, name, id);
       this.audit('TASK_CREATED', actor.userId, 'OK');
       return { task: snapshot(this.get(id)), lease: null, created: true };
@@ -210,6 +249,7 @@ export class TaskStore {
     return this.db.transaction(() => {
       const { actor, row } = this.owned(data); this.active(actor, row);
       if (row.connection_id !== connectionId) throw new DatabaseError('STALE_LEASE');
+      if (this.resetIntent(row.id)) throw new DatabaseError('BAD_STATE');
       if (row.state !== 'PREPARING' && row.state !== 'READY') throw new DatabaseError('BAD_STATE');
       if (row.state === 'PREPARING') {
         if (row.lease_epoch !== 0) throw new DatabaseError('BAD_STATE');
@@ -240,7 +280,7 @@ export class TaskStore {
     if (offset === 0 && sha256 !== EMPTY_SHA256) throw new DatabaseError('DB_BAD_REQUEST');
     return this.db.transaction(() => {
       const { actor, row } = this.owned(data); this.active(actor, row); this.lease(row, connectionId, epoch);
-      if (row.state !== 'TRANSFERRING' && !(row.direction === 'upload' && row.state === 'VERIFYING')
+      if (row.state !== 'TRANSFERRING' && !(row.resume_enabled === 1 && row.state === 'PAUSING') && !(row.direction === 'upload' && row.state === 'VERIFYING')
         && !(row.direction === 'download' && row.state === 'AWAITING_RECEIPT')) throw new DatabaseError('BAD_STATE');
       if (offset < row.durable_offset || offset > row.expected_size) throw new DatabaseError('OFFSET_MISMATCH');
       if (offset === row.durable_offset) {
@@ -251,6 +291,161 @@ export class TaskStore {
       this.db.prepare('UPDATE transfers SET durable_offset=?,durable_prefix_sha256=?,task_revision=?,updated_at_ms=?,expires_at_ms=? WHERE id=?')
         .run(offset, sha256, this.nextRevision(row), now, Math.min(now + DAY, row.created_at_ms + 7 * DAY), row.id);
       return snapshot(this.get(row.id));
+    }).immediate();
+  }
+
+  pauseBegin(input: unknown): TaskSnapshot {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'leaseEpoch']);
+    const connectionId = identifier(data.connectionId), epoch = decimal(data.leaseEpoch, Number.MAX_SAFE_INTEGER, 1);
+    return this.db.transaction(() => {
+      const { actor, row } = this.owned(data); this.resumable(row); this.active(actor, row); this.lease(row, connectionId, epoch);
+      if (!['READY', 'TRANSFERRING', 'PAUSING'].includes(row.state)) throw new DatabaseError('BAD_STATE');
+      if (row.state !== 'PAUSING') {
+        this.db.prepare("UPDATE transfers SET state='PAUSING',task_revision=?,updated_at_ms=? WHERE id=?")
+          .run(this.nextRevision(row), this.now(row), row.id);
+        this.audit('TASK_PAUSING', actor.userId, 'OK');
+      }
+      return snapshot(this.get(row.id));
+    }).immediate();
+  }
+
+  suspend(input: unknown): TaskSnapshot {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'leaseEpoch', 'state']);
+    const connectionId = identifier(data.connectionId), epoch = decimal(data.leaseEpoch, Number.MAX_SAFE_INTEGER);
+    if (data.state !== 'PAUSED' && data.state !== 'INTERRUPTED') throw new DatabaseError('DB_BAD_REQUEST');
+    const state = data.state;
+    return this.db.transaction(() => {
+      const { actor, row } = this.owned(data); this.resumable(row); this.active(actor, row);
+      if (row.connection_id === null && row.state === data.state && row.lease_epoch === epoch) return snapshot(row);
+      this.lease(row, connectionId, epoch);
+      if (this.resetIntent(row.id) || (data.state === 'PAUSED' ? row.state !== 'PAUSING'
+        : !['PREPARING', 'READY', 'TRANSFERRING', 'PAUSING'].includes(row.state))) throw new DatabaseError('BAD_STATE');
+      this.db.prepare('UPDATE transfers SET state=?,connection_id=NULL,task_revision=?,updated_at_ms=? WHERE id=?')
+        .run(data.state, this.nextRevision(row), this.now(row), row.id);
+      this.audit('TASK_SUSPENDED', actor.userId, state);
+      return snapshot(this.get(row.id));
+    }).immediate();
+  }
+
+  resumePrepare(input: unknown): ResumePrepareResult {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'request',
+      'targetOffset', 'targetPrefixSha256', 'verifiedSize', 'verifiedSha256']);
+    const connectionId = identifier(data.connectionId);
+    let request: ReturnType<typeof parseResumeRequestMetadata>;
+    try { request = parseResumeRequestMetadata(data.request); } catch { throw new DatabaseError('DB_BAD_REQUEST'); }
+    const epoch = decimal(request.expectedLeaseEpoch, Number.MAX_SAFE_INTEGER), operationId = identifier(request.resumeOperationId);
+    const offset = decimal(data.targetOffset, LIMITS.maxFileBytes), sha256 = digest(data.targetPrefixSha256);
+    const size = decimal(data.verifiedSize, LIMITS.maxFileBytes), fullHash = digest(data.verifiedSha256);
+    if (offset === 0 && sha256 !== EMPTY_SHA256) throw new DatabaseError('DB_BAD_REQUEST');
+    // parseResumeRequestMetadata returns fields in canonical order and normalizes UUIDs.
+    const fingerprint = JSON.stringify({ request, targetOffset: String(offset), targetPrefixSha256: sha256,
+      verifiedSize: String(size), verifiedSha256: fullHash });
+    return this.db.transaction(() => {
+      const { actor, row } = this.owned(data); this.resumable(row); this.active(actor, row);
+      const previous = this.resumeOperation(actor.userId, operationId);
+      if (previous) {
+        if (previous.transfer_id !== row.id || previous.request_fingerprint !== fingerprint) throw new DatabaseError('IDEMPOTENCY_CONFLICT');
+        if (previous.connection_id !== connectionId) throw new DatabaseError('STALE_LEASE');
+        if (previous.result_json !== null) {
+          const completed = this.replayResult(row, previous);
+          return { task: completed.task, intent: null, completed };
+        }
+        const intent = this.resetIntent(row.id);
+        if (!intent || intent.resumeOperationId !== operationId || row.state !== 'PREPARING'
+          || row.lease_epoch !== epoch || row.task_revision !== previous.prepared_revision || row.connection_id !== connectionId) throw new DatabaseError('STALE_LEASE');
+        return { task: snapshot(row), intent, completed: null };
+      }
+      if (row.lease_epoch !== epoch) throw new DatabaseError('STALE_LEASE');
+      if (this.resetIntent(row.id)) throw new DatabaseError('RESUME_IN_PROGRESS');
+      if (!['PAUSED', 'INTERRUPTED'].includes(row.state) || row.connection_id !== null) throw new DatabaseError('BAD_STATE');
+      if (request.direction !== row.direction || request.clientOperationId !== row.client_operation_id) throw new DatabaseError('RESUME_MISMATCH');
+      if (size !== row.expected_size || request.size !== String(row.expected_size) || fullHash !== row.sha256 || request.sha256 !== row.sha256) throw new DatabaseError('SOURCE_CHANGED');
+      if (row.direction === 'upload') {
+        this.reservation(row);
+        if (offset !== row.durable_offset) throw new DatabaseError('OFFSET_MISMATCH');
+      } else {
+        if (request.direction !== 'download') throw new DatabaseError('RESUME_MISMATCH');
+        const file = JSON.parse(row.file_snapshot!) as TransferFile;
+        const current = this.catalog.authorize({ userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion,
+          resourceKind: 'file', resourceId: row.file_id, action: 'READ' }).file!;
+        if (request.objectId !== file.objectId || request.version !== file.version || current.objectId !== file.objectId
+          || current.version !== file.version || current.size !== file.size || current.sha256 !== file.sha256) throw new DatabaseError('SOURCE_CHANGED');
+        const localOffset = decimal(request.durableOffset, row.expected_size);
+        if (offset !== Math.min(row.durable_offset, localOffset)) throw new DatabaseError('OFFSET_MISMATCH');
+        if (offset === localOffset && sha256 !== request.durablePrefixSha256) throw new DatabaseError('HASH_MISMATCH');
+      }
+      if (offset === row.durable_offset && sha256 !== row.durable_prefix_sha256) throw new DatabaseError('HASH_MISMATCH');
+      if (epoch >= Number.MAX_SAFE_INTEGER) throw new DatabaseError('DB_VERSION_EXHAUSTED');
+      const count = this.db.prepare('SELECT COUNT(*) AS n FROM transfer_resume_operations WHERE transfer_id=?').get(row.id) as { n: number };
+      if (count.n >= 256) throw new DatabaseError('RESUME_LIMIT');
+      this.admission(actor, true);
+      const revision = this.nextRevision(row), now = this.now(row);
+      this.db.prepare(`INSERT INTO transfer_resume_operations(user_id,resume_operation_id,transfer_id,connection_id,request_fingerprint,
+        old_lease_epoch,prepared_revision,result_json,created_at_ms) VALUES(?,?,?,?,?,?,?,NULL,?)`)
+        .run(actor.userId, operationId, row.id, connectionId, fingerprint, epoch, revision, now);
+      this.db.prepare(`INSERT INTO transfer_reset_intents(transfer_id,resume_operation_id,direction,old_lease_epoch,new_lease_epoch,
+        old_durable_offset,old_durable_prefix_sha256,target_offset,target_prefix_sha256,connection_id,auth_version,task_revision,created_at_ms)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(row.id, operationId, row.direction, epoch, epoch + 1, row.durable_offset,
+        row.durable_prefix_sha256, offset, sha256, connectionId, actor.expectedAuthVersion, revision, now);
+      this.db.prepare("UPDATE transfers SET state='PREPARING',connection_id=?,task_revision=?,updated_at_ms=? WHERE id=?")
+        .run(connectionId, revision, now, row.id);
+      this.audit('TASK_RESET_PREPARED', actor.userId, 'OK');
+      return { task: snapshot(this.get(row.id)), intent: this.resetIntent(row.id), completed: null };
+    }).immediate();
+  }
+
+  resetCommit(input: unknown): TaskResetCommitResult {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'expectedLeaseEpoch', 'resumeOperationId',
+      'taskRevision', 'verifiedOffset', 'verifiedPrefixSha256', 'mode']);
+    const connectionId = identifier(data.connectionId), operationId = identifier(data.resumeOperationId);
+    const epoch = decimal(data.expectedLeaseEpoch, Number.MAX_SAFE_INTEGER), revision = decimal(data.taskRevision, Number.MAX_SAFE_INTEGER, 1);
+    const offset = decimal(data.verifiedOffset, LIMITS.maxFileBytes), sha256 = digest(data.verifiedPrefixSha256);
+    if (data.mode !== 'online' && data.mode !== 'recovery') throw new DatabaseError('DB_BAD_REQUEST');
+    return this.db.transaction(() => {
+      const { actor, row } = this.owned(data); this.resumable(row); this.active(actor, row);
+      const operation = this.resumeOperation(actor.userId, operationId);
+      if (!operation || operation.transfer_id !== row.id || operation.connection_id !== connectionId) throw new DatabaseError('STALE_LEASE');
+      if (operation.old_lease_epoch !== epoch || operation.prepared_revision !== revision) throw new DatabaseError('STALE_LEASE');
+      if (operation.result_json !== null) {
+        const result = this.replayResult(row, operation);
+        if (result.task.durableOffset !== String(offset) || result.task.durablePrefixSha256 !== sha256
+          || (result.lease !== null) !== (data.mode === 'online')) throw new DatabaseError('IDEMPOTENCY_CONFLICT');
+        return result;
+      }
+      const intent = this.resetIntent(row.id);
+      if (!intent || row.state !== 'PREPARING' || row.task_revision !== revision || intent.taskRevision !== String(revision)
+        || intent.resumeOperationId !== operationId || intent.oldLeaseEpoch !== String(epoch) || intent.newLeaseEpoch !== String(epoch + 1)
+        || intent.connectionId !== connectionId || intent.authVersion !== actor.expectedAuthVersion
+        || intent.oldDurableOffset !== String(row.durable_offset) || intent.oldDurablePrefixSha256 !== row.durable_prefix_sha256) throw new DatabaseError('STALE_LEASE');
+      this.lease(row, connectionId, epoch, operationId);
+      if (intent.targetOffset !== String(offset)) throw new DatabaseError('OFFSET_MISMATCH');
+      if (intent.targetPrefixSha256 !== sha256) throw new DatabaseError('HASH_MISMATCH');
+      if (row.direction === 'upload') this.reservation(row);
+      else {
+        const file = JSON.parse(row.file_snapshot!) as TransferFile;
+        const current = this.catalog.authorize({ userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion,
+          resourceKind: 'file', resourceId: row.file_id, action: 'READ' }).file!;
+        if (current.objectId !== file.objectId || current.version !== file.version || current.size !== file.size
+          || current.sha256 !== file.sha256) throw new DatabaseError('SOURCE_CHANGED');
+      }
+      this.db.prepare(`UPDATE transfers SET state=?,connection_id=?,lease_epoch=?,durable_offset=?,durable_prefix_sha256=?,
+        task_revision=?,updated_at_ms=? WHERE id=?`).run(data.mode === 'online' ? 'READY' : 'INTERRUPTED',
+        data.mode === 'online' ? connectionId : null, epoch + 1, offset, sha256, this.nextRevision(row), this.now(row), row.id);
+      const current = this.get(row.id), result = { task: snapshot(current), lease: this.grant(current, connectionId) };
+      this.db.prepare('UPDATE transfer_resume_operations SET result_json=? WHERE user_id=? AND resume_operation_id=?')
+        .run(JSON.stringify(result), actor.userId, operationId);
+      this.db.prepare('DELETE FROM transfer_reset_intents WHERE transfer_id=?').run(row.id);
+      this.audit('TASK_RESET_COMMITTED', actor.userId, 'OK');
+      return result;
+    }).immediate();
+  }
+
+  expireUnfinished(input: unknown): { tasks: TaskSnapshot[] } {
+    const data = object(input, [], ['limit']), limit = integer(data.limit === undefined ? 20 : data.limit, 1, 20);
+    return this.db.transaction(() => {
+      const rows = this.db.prepare(`SELECT * FROM transfers WHERE state NOT IN (${terminalSql})
+        AND expires_at_ms<=? ORDER BY expires_at_ms,id LIMIT ?`).all(Date.now(), limit) as TaskRow[];
+      return { tasks: rows.map(row => this.terminateRow(row, 'EXPIRED', failure('TASK_EXPIRED', '未完成任务已过期，请重新创建任务。'))) };
     }).immediate();
   }
 
@@ -324,7 +519,7 @@ export class TaskStore {
       if (row.state === 'TRANSFERRING') {
         const now = this.now(row);
         this.db.prepare("UPDATE transfers SET state='AWAITING_RECEIPT',task_revision=?,updated_at_ms=?,expires_at_ms=? WHERE id=?")
-          .run(this.nextRevision(row), now, Math.min(now + DAY, row.created_at_ms + 7 * DAY), row.id);
+          .run(this.nextRevision(row), now, row.resume_enabled === 1 ? row.expires_at_ms : Math.min(now + DAY, row.created_at_ms + 7 * DAY), row.id);
       }
       return snapshot(this.get(row.id));
     }).immediate();
@@ -382,6 +577,7 @@ export class TaskStore {
       reservation='RELEASED',cleanup_pending=? WHERE id=?`)
       .run(state, this.nextRevision(row), now, now + 7 * DAY, JSON.stringify(error), row.direction === 'upload' ? 1 : 0, row.id);
     this.db.prepare('DELETE FROM name_reservations WHERE transfer_id=?').run(row.id);
+    this.db.prepare('DELETE FROM transfer_reset_intents WHERE transfer_id=?').run(row.id);
     this.audit('TASK_TERMINATED', row.user_id, error.code);
     return snapshot(this.get(row.id));
   }
@@ -393,16 +589,18 @@ export class TaskStore {
       const { row } = this.owned(data);
       if (TERMINAL.includes(row.state)) return snapshot(row);
       if (row.connection_id !== null) {
-        if (row.state === 'PREPARING' && row.lease_epoch === 0) this.lease(row, connectionId, 0);
-        else { if (epoch === undefined) throw new DatabaseError('STALE_LEASE'); this.lease(row, connectionId, epoch); }
+        const reset = this.resetIntent(row.id);
+        if (row.state === 'PREPARING' && row.lease_epoch === 0) this.lease(row, connectionId, 0, reset?.resumeOperationId);
+        else { if (epoch === undefined) throw new DatabaseError('STALE_LEASE'); this.lease(row, connectionId, epoch, reset?.resumeOperationId); }
       }
       return this.terminateRow(row, 'CANCELLED', failure('CANCELLED', '任务已取消。'));
     }).immediate();
   }
 
   terminate(input: unknown): TaskSnapshot {
-    const data = object(input, ['transferId', 'connectionId', 'leaseEpoch', 'state', 'error']);
+    const data = object(input, ['transferId', 'connectionId', 'leaseEpoch', 'state', 'error'], ['expectedResetOperationId']);
     const id = identifier(data.transferId), connectionId = identifier(data.connectionId), epoch = decimal(data.leaseEpoch, Number.MAX_SAFE_INTEGER);
+    const resetOperationId = data.expectedResetOperationId === undefined ? undefined : identifier(data.expectedResetOperationId);
     if (!['FAILED', 'CANCELLED', 'EXPIRED'].includes(data.state as string)) throw new DatabaseError('DB_BAD_REQUEST');
     const details = object(data.error, ['ok', 'code', 'message', 'retryable'], ['retryAfterMs']);
     if (details.ok !== false) throw new DatabaseError('DB_BAD_REQUEST');
@@ -411,7 +609,7 @@ export class TaskStore {
       ...(details.retryAfterMs === undefined ? {} : { retryAfterMs: details.retryAfterMs as number }) }); } catch { throw new DatabaseError('DB_BAD_REQUEST'); }
     return this.db.transaction(() => {
       const row = this.get(id);
-      if (!TERMINAL.includes(row.state)) this.lease(row, connectionId, epoch);
+      if (!TERMINAL.includes(row.state)) this.lease(row, connectionId, epoch, resetOperationId);
       return this.terminateRow(row, data.state as 'FAILED' | 'CANCELLED' | 'EXPIRED', error);
     }).immediate();
   }
@@ -484,7 +682,8 @@ export class TaskStore {
     for (const row of rows) {
       if (tasks.length >= limit) break;
       const item = recovery ? { task: snapshot(row), userId: row.user_id, connectionId: row.connection_id, expectedAuthVersion: row.auth_version,
-        cleanupPending: row.cleanup_pending === 1, storageChargeBytes: String(row.storage_charge_bytes), commitIntent: this.intent(row.id) } : snapshot(row);
+        cleanupPending: row.cleanup_pending === 1, storageChargeBytes: String(row.storage_charge_bytes), commitIntent: this.intent(row.id),
+        resumable: row.resume_enabled === 1, resetIntent: this.resetIntent(row.id) } : snapshot(row);
       const wire = { ...createSuccessMetadata(), tasks: [...tasks, item], nextCursor: 'A'.repeat(2048) };
       if (Buffer.byteLength(JSON.stringify(wire)) + 6 * 512 > 16 * 1024) {
         if (!tasks.length) throw new DatabaseError('METADATA_TOO_LARGE');

@@ -50,8 +50,33 @@ export type ReceiptResponseMetadata = SuccessMetadata & { task: DownloadTaskSnap
 export type TaskListResponseMetadata = SuccessMetadata & { tasks: TaskSnapshot[]; nextCursor: string | null };
 export type CancelRequestMetadata = { leaseEpoch?: UInt64String };
 export type TaskEventMetadata = { task: TaskSnapshot };
+export type PauseRequestMetadata =
+  | (DataMetadata & { phase: 'request' })
+  | (CheckpointMetadata & { phase: 'confirm'; durableOffset: UInt64String });
+export type PauseResponseMetadata = TaskResponseMetadata;
+type ResumeRequestCommon = {
+  resumeOperationId: string; expectedLeaseEpoch: UInt64String; clientOperationId: string;
+  size: UInt64String; sha256: string;
+};
+export type UploadResumeRequestMetadata = ResumeRequestCommon & { direction: 'upload' };
+export type DownloadResumeRequestMetadata = ResumeRequestCommon & {
+  direction: 'download'; objectId: string; version: UInt64String;
+  durableOffset: UInt64String; durablePrefixSha256: string;
+};
+export type ResumeRequestMetadata = UploadResumeRequestMetadata | DownloadResumeRequestMetadata;
+export type ResumeResponseMetadata = SuccessMetadata & {
+  resumeOperationId: string; task: TaskSnapshot; lease: TransferLease | null;
+};
 
 type Message<T extends MessageType, M extends JsonObject> = { readonly type: T; readonly header: FrameHeader; readonly metadata: M };
+/** These schemas are separate from G2 until the resume capability is implemented. */
+export type ResumeRequest =
+  | Message<typeof MessageType.PAUSE, PauseRequestMetadata>
+  | Message<typeof MessageType.RESUME, ResumeRequestMetadata>;
+export type ResumeResponse =
+  | Message<typeof MessageType.PAUSE, PauseResponseMetadata>
+  | Message<typeof MessageType.RESUME, ResumeResponseMetadata>
+  | Message<typeof MessageType.ERROR, ErrorMetadata>;
 export type G2Request =
   | Message<typeof MessageType.LIST, ListRequestMetadata>
   | Message<typeof MessageType.UPLOAD_BEGIN, UploadBeginRequestMetadata>
@@ -297,6 +322,73 @@ function prepare(frame: Frame, sender: EndpointRole, flags: FrameFlag): JsonObje
   // validates values/budgets, but must not demand equality with that wire length.
   encodeStrictJson(frame.metadata);
   return frame.metadata;
+}
+
+/** Shared with the durable command boundary; it validates the full intent before an idempotency fingerprint is built. */
+export function parseResumeRequestMetadata(value: unknown): ResumeRequestMetadata {
+  if (value === null || Array.isArray(value) || typeof value !== 'object') invalid('resume request');
+  encodeStrictJson(value as JsonObject);
+  const direction = choice((value as JsonObject).direction, ['upload', 'download'] as const, 'resume direction');
+  const data = object(value, ['resumeOperationId', 'expectedLeaseEpoch', 'clientOperationId', 'direction', 'size', 'sha256',
+    ...(direction === 'download' ? ['objectId', 'version', 'durableOffset', 'durablePrefixSha256'] : [])]);
+  const common: ResumeRequestCommon = {
+    resumeOperationId: uuid(data.resumeOperationId, 'resumeOperationId'), expectedLeaseEpoch: decimal(data.expectedLeaseEpoch),
+    clientOperationId: uuid(data.clientOperationId, 'clientOperationId'), size: decimal(data.size), sha256: hash(data.sha256),
+  };
+  sizeHash(common.size, common.sha256);
+  if (direction === 'upload') return { ...common, direction };
+  const durableOffset = decimal(data.durableOffset), durablePrefixSha256 = hash(data.durablePrefixSha256);
+  if (parseUInt64(durableOffset) > parseUInt64(common.size)) invalid('resume durableOffset');
+  sizeHash(durableOffset, durablePrefixSha256);
+  return { ...common, direction, objectId: uuid(data.objectId, 'objectId'), version: decimal(data.version, true),
+    durableOffset, durablePrefixSha256 };
+}
+
+/** Shape checks only: ownership, stored checkpoints, file limits and request correlation belong to the coordinator. */
+export function validateResumeRequest(frame: Frame, sender: EndpointRole): ResumeRequest {
+  const metadata = prepare(frame, sender, FrameFlag.REQUEST), header = frame.header;
+  senderIs(sender, 'client');
+  switch (header.type) {
+    case MessageType.PAUSE: {
+      const phase = choice(metadata.phase, ['request', 'confirm'] as const, 'pause phase');
+      const data = object(metadata, ['phase', 'leaseEpoch', ...(phase === 'confirm' ? ['durableOffset', 'durablePrefixSha256'] : [])]);
+      const leaseEpoch = decimal(data.leaseEpoch, true);
+      if (phase === 'request') return { type: header.type, header, metadata: { phase, leaseEpoch } };
+      const durableOffset = decimal(data.durableOffset), durablePrefixSha256 = hash(data.durablePrefixSha256);
+      sizeHash(durableOffset, durablePrefixSha256);
+      return { type: header.type, header, metadata: { phase, leaseEpoch, durableOffset, durablePrefixSha256 } };
+    }
+    case MessageType.RESUME:
+      return { type: header.type, header, metadata: parseResumeRequestMetadata(metadata) };
+    default: throw new ProtocolError('BAD_FRAME', 'Message is not supported by resume request schemas');
+  }
+}
+
+/** A lease is usable only after the operation owner completes durable reset and checks the response connection. */
+export function validateResumeResponse(frame: Frame, sender: EndpointRole): ResumeResponse {
+  const metadata = prepare(frame, sender, FrameFlag.RESPONSE), header = frame.header;
+  senderIs(sender, 'server');
+  switch (header.type) {
+    case MessageType.PAUSE: {
+      const data = object(metadata, [...successKeys, 'task']);
+      const snapshot = task(data.task, header);
+      if (!['PAUSING', 'PAUSED', ...terminalStates].includes(snapshot.state)
+        || (snapshot.direction === 'upload' && snapshot.state === 'PAUSING')) invalid('pause state');
+      return { type: header.type, header, metadata: { ...success(data), task: snapshot } };
+    }
+    case MessageType.RESUME: {
+      const data = object(metadata, [...successKeys, 'resumeOperationId', 'task', 'lease']);
+      const snapshot = task(data.task, header), granted = lease(data.lease, snapshot);
+      // Reset commits persist this exact snapshot for replay, rather than combining an old lease with later progress.
+      if (granted && (!['READY', 'TRANSFERRING'].includes(snapshot.state)
+        || granted.startOffset !== snapshot.durableOffset)) invalid('resume lease/reset consistency');
+      return { type: header.type, header, metadata: { ...success(data), resumeOperationId: uuid(data.resumeOperationId, 'resumeOperationId'),
+        task: snapshot, lease: granted } };
+    }
+    case MessageType.ERROR:
+      return { type: header.type, header, metadata: error(metadata) };
+    default: throw new ProtocolError('BAD_FRAME', 'Message is not supported by resume response schemas');
+  }
 }
 
 /** G2 requests only; HELLO/auth remain in the unchanged G1 validators. */

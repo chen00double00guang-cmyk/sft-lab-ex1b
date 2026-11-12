@@ -404,9 +404,9 @@ test('task pages include only owned snapshots, fit full JSON and use bound curso
 test('v2 upgrades to the current schema after a verified private backup without changing catalog grants', async () => {
   const { client, actor, dirId } = await fixture('v2'); await client.close();
   const db = new Database(filename('v2'));
-  db.exec('DROP TABLE download_receipts; DROP TABLE upload_commit_intents; DROP TRIGGER directory_reserved_name; DROP TRIGGER directory_rename_reserved_name; DROP TABLE name_reservations; DROP TABLE transfers; DROP INDEX file_owner_usage; PRAGMA user_version=2;');
+  db.exec('DROP TABLE transfer_reset_intents; DROP TABLE transfer_resume_operations; DROP TABLE download_receipts; DROP TABLE upload_commit_intents; DROP TRIGGER directory_reserved_name; DROP TRIGGER directory_rename_reserved_name; DROP TABLE name_reservations; DROP TABLE transfers; DROP INDEX file_owner_usage; PRAGMA user_version=2;');
   db.close(); await chmod(filename('v2'), 0o600);
-  const next = clientFor('v2'); assert.equal((await next.call('health', {})).schemaVersion, 4);
+  const next = clientFor('v2'); assert.equal((await next.call('health', {})).schemaVersion, 5);
   assert.equal((await next.call('catalog.roots', { userId: actor.userId, expectedAuthVersion: 1 })).roots[0]?.dirId, dirId);
   const backups = (await readdir(join(root, 'v2'))).filter(file => file.includes('.pre-v3-') && file.endsWith('.bak'));
   assert.equal(backups.length, 1); const backup = join(root, 'v2', backups[0]!);
@@ -660,9 +660,9 @@ test('v3 completion migration preserves an active task and creates one consisten
   await client.call('tasks.ready', { ...actor, transferId: begun.task.transferId });
   await client.close();
   const db = new Database(filename('v3'));
-  db.exec('DROP TABLE download_receipts; DROP TABLE upload_commit_intents; PRAGMA user_version=3;');
+  db.exec('DROP TABLE transfer_reset_intents; DROP TABLE transfer_resume_operations; DROP INDEX transfer_expiry; ALTER TABLE transfers DROP COLUMN resume_enabled; DROP TABLE download_receipts; DROP TABLE upload_commit_intents; PRAGMA user_version=3;');
   db.close();
-  const next = clientFor('v3'); assert.equal((await next.call('health', {})).schemaVersion, 4);
+  const next = clientFor('v3'); assert.equal((await next.call('health', {})).schemaVersion, 5);
   const record = (await next.call('tasks.recovery', {})).tasks[0]!;
   assert.equal(record.task.transferId, begun.task.transferId); assert.equal(record.task.state, 'READY'); assert.equal(record.commitIntent, null);
   const backups = (await readdir(join(root, 'v3'))).filter(file => file.includes('.pre-v4-') && file.endsWith('.bak'));
@@ -695,7 +695,7 @@ test('a failed completion migration leaves schema 3 tasks and name reservations 
   const begun = await client.call('tasks.beginUpload', upload(actor, dirId, 'pending'));
   await client.close();
   const db = new Database(filename('v3-failure'));
-  db.exec('DROP TABLE upload_commit_intents; DROP TABLE download_receipts; CREATE TABLE download_receipts(incompatible TEXT); PRAGMA user_version=3;');
+  db.exec('DROP TABLE transfer_reset_intents; DROP TABLE transfer_resume_operations; DROP INDEX transfer_expiry; ALTER TABLE transfers DROP COLUMN resume_enabled; DROP TABLE upload_commit_intents; DROP TABLE download_receipts; CREATE TABLE download_receipts(incompatible TEXT); PRAGMA user_version=3;');
   const next = clientFor('v3-failure');
   await assert.rejects(next.call('health', {}), { code: 'DB_UNAVAILABLE' });
   assert.equal(db.pragma('user_version', { simple: true }), 3);

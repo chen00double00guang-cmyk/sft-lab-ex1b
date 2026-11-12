@@ -1,5 +1,5 @@
 import type { AccessRule, Action, ResourcePath } from '../../../../packages/domain/src/access.js';
-import type { DirectoryEntry, DownloadTaskSnapshot, ReceiptProof, TaskSnapshot, TransferFile, TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
+import type { DirectoryEntry, DownloadTaskSnapshot, ReceiptProof, ResumeRequestMetadata, TaskSnapshot, TransferFile, TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import type { ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
 
 export interface PasswordCredential {
@@ -52,9 +52,19 @@ export interface UploadCommitIntent {
   authVersion: number; aclVersion: number; createdAtMs: number;
 }
 export interface TaskCommittingResult { task: TaskSnapshot; intent: UploadCommitIntent }
+export interface TaskResetIntent {
+  transferId: string; resumeOperationId: string; direction: 'upload' | 'download';
+  oldLeaseEpoch: string; newLeaseEpoch: string; oldDurableOffset: string; oldDurablePrefixSha256: string;
+  targetOffset: string; targetPrefixSha256: string; connectionId: string; authVersion: number;
+  taskRevision: string; createdAtMs: number;
+}
+export interface ResumePrepareResult {
+  task: TaskSnapshot; intent: TaskResetIntent | null; completed: TaskResetCommitResult | null;
+}
+export interface TaskResetCommitResult { task: TaskSnapshot; lease: TransferLease | null }
 export interface TaskRecoveryRecord {
   task: TaskSnapshot; userId: string; connectionId: string | null; expectedAuthVersion: number; cleanupPending: boolean;
-  storageChargeBytes: string; commitIntent: UploadCommitIntent | null;
+  storageChargeBytes: string; commitIntent: UploadCommitIntent | null; resumable: boolean; resetIntent: TaskResetIntent | null;
 }
 export interface TaskRecoveryPage { tasks: TaskRecoveryRecord[]; nextCursor: string | null }
 export interface TaskUsage {
@@ -78,13 +88,23 @@ export interface DbCommands {
   'catalog.roots': { input: CatalogActor; output: CatalogRoots };
   'catalog.list': { input: CatalogActor & { dirId: string; cursor?: string; limit?: number }; output: CatalogPage };
   'catalog.authorize': { input: CatalogActor & { resourceKind: 'directory' | 'file'; resourceId: string; action: Action }; output: CatalogAuthorization };
-  'tasks.beginUpload': { input: TaskActor & { clientOperationId: string; dirId: string; name: string; size: string; sha256: string }; output: TaskBeginResult };
-  'tasks.beginDownload': { input: TaskActor & { clientOperationId: string; fileId: string }; output: TaskBeginResult };
+  'tasks.beginUpload': { input: TaskActor & { clientOperationId: string; dirId: string; name: string; size: string; sha256: string; resumable?: boolean }; output: TaskBeginResult };
+  'tasks.beginDownload': { input: TaskActor & { clientOperationId: string; fileId: string; resumable?: boolean }; output: TaskBeginResult };
   'tasks.get': { input: CatalogActor & { transferId: string }; output: TaskSnapshot };
   'tasks.list': { input: CatalogActor & { cursor?: string; limit?: number }; output: TaskPage };
   'tasks.ready': { input: TaskActor & { transferId: string }; output: TaskReadyResult };
   'tasks.start': { input: TaskLeaseActor; output: TaskSnapshot };
   'tasks.checkpoint': { input: TaskLeaseActor & { durableOffset: string; durablePrefixSha256: string }; output: TaskSnapshot };
+  'tasks.pauseBegin': { input: TaskLeaseActor; output: TaskSnapshot };
+  /** Internal coordinator only, after the I/O barrier and final durable checkpoint. */
+  'tasks.suspend': { input: TaskLeaseActor & { state: 'PAUSED' | 'INTERRUPTED' }; output: TaskSnapshot };
+  /** Evidence and target prefix must be independently verified by the coordinator, never forwarded from a client frame. */
+  'tasks.resumePrepare': { input: TaskActor & { transferId: string; request: ResumeRequestMetadata;
+    targetOffset: string; targetPrefixSha256: string; verifiedSize: string; verifiedSha256: string }; output: ResumePrepareResult };
+  /** Call after truncation, file sync and prefix rehash. CAS binds this evidence to the persisted reset intent. */
+  'tasks.resetCommit': { input: TaskActor & { transferId: string; expectedLeaseEpoch: string; resumeOperationId: string;
+    taskRevision: string; verifiedOffset: string; verifiedPrefixSha256: string; mode: 'online' | 'recovery' }; output: TaskResetCommitResult };
+  'tasks.expireUnfinished': { input: { limit?: number }; output: { tasks: TaskSnapshot[] } };
   'tasks.verifying': { input: TaskLeaseActor; output: TaskSnapshot };
   /** Internal coordinator: evidence comes from an independent hash of the synchronized staging file. */
   'tasks.committing': { input: TaskLeaseActor & { verifiedSize: string; verifiedSha256: string }; output: TaskCommittingResult };
@@ -96,7 +116,8 @@ export interface DbCommands {
   'tasks.expireAwaitingReceipts': { input: { limit?: number }; output: { tasks: DownloadTaskSnapshot[] } };
   'tasks.cancel': { input: TaskActor & { transferId: string; leaseEpoch?: string }; output: TaskSnapshot };
   /** Internal coordinator only; never dispatch a client frame directly to this command. */
-  'tasks.terminate': { input: { transferId: string; connectionId: string; leaseEpoch: string; state: 'FAILED' | 'CANCELLED' | 'EXPIRED'; error: ErrorMetadata }; output: TaskSnapshot };
+  'tasks.terminate': { input: { transferId: string; connectionId: string; leaseEpoch: string; state: 'FAILED' | 'CANCELLED' | 'EXPIRED'; error: ErrorMetadata;
+    expectedResetOperationId?: string }; output: TaskSnapshot };
   'tasks.cleanupComplete': { input: { transferId: string }; output: { releasedBytes: string } };
   'tasks.recovery': { input: { cursor?: string; limit?: number }; output: TaskRecoveryPage };
   'tasks.usage': { input: { userId: string }; output: TaskUsage };
