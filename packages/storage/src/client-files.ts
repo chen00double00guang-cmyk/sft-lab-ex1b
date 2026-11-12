@@ -435,6 +435,8 @@ export class LocalDownload {
   private suspendPending: Promise<LocalDownloadSnapshot> | undefined;
   private acceptingData = true;
   private recoveryInstance = false;
+  private publicationInstance = false;
+  private publicationPending: Promise<ReceiptProof> | undefined;
   private resetRequested = false;
   private expired = false;
   private clock: () => number = Date.now;
@@ -562,6 +564,17 @@ export class LocalDownload {
   /** Only receipt recovery for an already published file. No data resume/truncate/epoch reset. */
   static async reopenCommitted(selection: DownloadSelection, expected: DownloadBinding,
     options: { hash?: LocalFileHasher } = {}): Promise<LocalDownload> {
+    return LocalDownload.openStoredPublication(selection, expected, options, false);
+  }
+
+  /** Inspect an existing publish intent without changing disk. The caller must verify current remote authorization before resuming. */
+  static async openPublication(selection: DownloadSelection, expected: DownloadBinding,
+    options: { hash?: LocalFileHasher } = {}): Promise<LocalDownload> {
+    return LocalDownload.openStoredPublication(selection, expected, options, true);
+  }
+
+  private static async openStoredPublication(selection: DownloadSelection, expected: DownloadBinding,
+    options: { hash?: LocalFileHasher }, publication: boolean): Promise<LocalDownload> {
     let parent: Directory | undefined, workspace: Directory | undefined, part: FileHandle | undefined;
     let owner: DownloadOwner | undefined;
     try {
@@ -587,12 +600,16 @@ export class LocalDownload {
         unchanged(before, await checkNamedFile(path, stateFile, inode(before), true));
         record = parseManifest(bytes, trusted, binding); stateIdentity = inode(before);
       } finally { await stateFile.close(); }
-      if (record.state !== 'COMMITTING' && record.state !== 'LOCAL_COMMITTED') fail('LOCAL_RECOVERY_REQUIRED');
+      if (record.state !== 'COMMITTING' && (publication || record.state !== 'LOCAL_COMMITTED')) fail('LOCAL_RECOVERY_REQUIRED');
       part = await fs.open(join(workspace.path, 'content.part'), readFlags);
       await checkNamedFile(join(workspace.path, 'content.part'), part, record.partIdentity, true);
       const result = new LocalDownload(trusted, parent, workspace, part, record, owner);
       result.manifestIdentity = stateIdentity;
       result.hasher = hasher;
+      if (publication) {
+        result.acceptingData = false; result.publicationInstance = true;
+        await result.publicationTarget(); return result;
+      }
       if (!await result.existingFinal()) fail('LOCAL_RECOVERY_REQUIRED');
       await result.finishExisting(result.hasher);
       return result;
@@ -852,6 +869,7 @@ export class LocalDownload {
 
   publish(options: { hash?: LocalFileHasher } = {}): Promise<ReceiptProof> {
     if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
+    if (this.publicationInstance) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
     if (this.cancellationRequested && this.record.state !== 'LOCAL_COMMITTED') return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
     if (!this.acceptingData && this.record.state !== 'LOCAL_COMMITTED') return Promise.reject(new LocalFileError(this.closing || this.closed ? 'LOCAL_CLOSED' : 'LOCAL_RECOVERY_REQUIRED'));
     const suppliedHasher = options.hash;
@@ -876,21 +894,48 @@ export class LocalDownload {
         durablePrefixSha256: this.record.binding.sha256 });
       unchanged(before, await this.checkedPart(true));
       this.ensureNotExpired();
-      try { await fs.link(join(this.workspace.path, 'content.part'), this.selection.destinationPath); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !await this.existingFinal()) throw error;
-      }
-      try {
-        await this.parent.file.sync();
-        const linked = await this.checkedPart();
-        // link() changes ctime/nlink; content length and mtime must still match
-        // the fully verified and synchronized inode.
-        if (linked.size !== before.size || linked.mtimeNs !== before.mtimeNs || linked.nlink !== 2n) fail('LOCAL_CHANGED');
-        if (!await this.existingFinal()) fail('LOCAL_CHANGED');
-        await this.persist({ ...this.record, state: 'LOCAL_COMMITTED' });
-        return proof(this.record)!;
-      } catch (error) { this.persistenceFaulted = true; throw error; }
+      return this.linkAndCommit(before);
     });
+  }
+
+  /** Complete the original publish intent, after the caller has checked the current remote task and READ authorization. */
+  resumePublication(): Promise<ReceiptProof> {
+    if (this.persistenceFaulted) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
+    if (this.publicationPending) return this.publicationPending;
+    if (!this.publicationInstance) return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
+    if (this.closing || this.closed) return Promise.reject(new LocalFileError('LOCAL_CLOSED'));
+    if (this.cancellationRequested && this.record.state !== 'LOCAL_COMMITTED') return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
+    if (this.queued >= maxQueued) return Promise.reject(new LocalFileError('LOCAL_BUSY'));
+    this.publicationPending = this.run(async () => {
+      try {
+        if (this.record.state === 'LOCAL_COMMITTED') return proof(this.record)!;
+        if (this.record.state === 'CANCELLED') fail('LOCAL_CANCELLED');
+        if (this.record.state !== 'COMMITTING') fail('LOCAL_RECOVERY_REQUIRED');
+        if (await this.publicationTarget()) return await this.finishExisting(this.hasher, true);
+        const before = await this.checkedPart(true);
+        await this.verifyContent(before, this.hasher);
+        await this.part.sync(); unchanged(before, await this.checkedPart(true));
+        return await this.linkAndCommit(before);
+      } catch (error) { this.persistenceFaulted = true; throw error; }
+    }).then(receipt => Object.freeze(receipt));
+    return this.publicationPending;
+  }
+
+  private async linkAndCommit(before: BigIntStats): Promise<ReceiptProof> {
+    try { await fs.link(join(this.workspace.path, 'content.part'), this.selection.destinationPath); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !await this.existingFinal()) throw error;
+    }
+    try {
+      await this.parent.file.sync();
+      const linked = await this.checkedPart();
+      // link() changes ctime/nlink; content length and mtime must still match
+      // the fully verified and synchronized inode.
+      if (linked.size !== before.size || linked.mtimeNs !== before.mtimeNs || linked.nlink !== 2n) fail('LOCAL_CHANGED');
+      if (!await this.existingFinal()) fail('LOCAL_CHANGED');
+      await this.persist({ ...this.record, state: 'LOCAL_COMMITTED' });
+      return proof(this.record)!;
+    } catch (error) { this.persistenceFaulted = true; throw error; }
   }
 
   /** Cancellation and publication share one queue. Successful publication always wins over later cancel. */
@@ -969,12 +1014,23 @@ export class LocalDownload {
     if (Number(stat.size) !== this.record.binding.size) fail('LOCAL_CHANGED');
     return true;
   }
-  private async finishExisting(hasher: LocalFileHasher): Promise<ReceiptProof> {
+  private async publicationTarget(): Promise<boolean> {
+    const stat = await this.checkedPart(), existing = await this.existingFinal();
+    if (!existing) await this.ensureDestinationAbsent();
+    if (stat.nlink !== (existing ? 2n : 1n)) fail('LOCAL_UNSAFE');
+    if (Number(stat.size) !== this.record.binding.size) fail('LOCAL_SIZE_MISMATCH');
+    return existing;
+  }
+  private async finishExisting(hasher: LocalFileHasher, publication = false): Promise<ReceiptProof> {
     try {
-      const before = await this.checkedPart(); await this.verifyContent(before, hasher);
+      const before = await this.checkedPart();
+      if (publication && before.nlink !== 2n) fail('LOCAL_UNSAFE');
+      await this.verifyContent(before, hasher);
+      if (publication) { await this.part.sync(); unchanged(before, await this.checkedPart()); }
       if (!await this.existingFinal()) fail('LOCAL_CHANGED');
       await this.parent.file.sync();
       unchanged(before, await this.checkedPart());
+      if (publication && !await this.existingFinal()) fail('LOCAL_CHANGED');
       await this.persist({ ...this.record, state: 'LOCAL_COMMITTED', durableOffset: this.record.binding.size,
         durablePrefixSha256: this.record.binding.sha256 });
       return proof(this.record)!;
