@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
-import { describeCode, validCredentials, type ActionResult, type FileSelection, type RuntimeSnapshot } from "../src/shared.js";
+import { describeCode, validCredentials, validUploadName, type ActionResult, type DirectoryCommand, type FileSelection, type RuntimeSnapshot,
+  type TaskCommand, type UploadTaskView } from "../src/shared.js";
 
 const runtime = ref<RuntimeSnapshot | null>(null);
 const username = ref("");
@@ -10,10 +11,20 @@ const message = ref("");
 const hasError = ref(false);
 const source = ref<FileSelection | null>(null);
 const destination = ref<FileSelection | null>(null);
+const directoryBusy = ref(false);
+const directoryMessage = ref("");
+const uploadName = ref("");
+const uploadMessage = ref("");
+const uploadError = ref(false);
+const taskBusy = ref<string[]>([]);
 const now = ref(Date.now());
 let unsubscribe: (() => void) | undefined;
 let clock: ReturnType<typeof setInterval> | undefined;
 const session = computed(() => runtime.value?.session);
+const directory = computed(() => session.value?.directory);
+const directoryLoading = computed(() => directoryBusy.value || directory.value?.state === "loading");
+const canUpload = computed(() => state.value === "authenticated" && runtime.value?.capabilities.upload
+  && directory.value?.state === "ready" && directory.value.actions.includes("WRITE") && !directoryLoading.value && !busy.value);
 const state = computed(() => session.value?.state ?? "disconnected");
 const secure = computed(() => ["awaiting-auth", "authenticating", "authenticated", "logging-out"].includes(state.value));
 const retrying = computed(() => ["scheduled", "connecting"].includes(session.value?.retry.state ?? ""));
@@ -27,11 +38,45 @@ const retrySeconds = computed(() => Math.max(0, Math.ceil(((session.value?.retry
 
 function acceptSnapshot(next: RuntimeSnapshot): void {
   if (runtime.value && next.revision < runtime.value.revision) return;
+  if (next.session.connectionId !== runtime.value?.session.connectionId || next.session.user?.userId !== runtime.value?.session.user?.userId
+    || next.session.state !== "authenticated") {
+    directoryMessage.value = ""; uploadMessage.value = ""; source.value = null; destination.value = null; uploadName.value = "";
+  }
   if (next.session.state !== "awaiting-auth") password.value = "";
   if (next.session.state === "disconnected" && runtime.value?.session.state !== "disconnected") { message.value = ""; hasError.value = false; }
   if (["disconnected", "connecting"].includes(runtime.value?.session.state ?? "") && next.session.state === "awaiting-auth") { message.value = ""; hasError.value = false; }
   runtime.value = next;
 }
+async function browse(command: DirectoryCommand): Promise<void> {
+  const api = window.sftDesktop;
+  if (!api || state.value !== "authenticated" || directoryLoading.value || busy.value) return;
+  const connectionId = session.value?.connectionId;
+  const userId = session.value?.user?.userId;
+  directoryBusy.value = true; directoryMessage.value = "";
+  try {
+    const result = await api.directory(command);
+    acceptSnapshot(await api.getSnapshot());
+    if (session.value?.connectionId === connectionId && session.value?.user?.userId === userId && state.value === "authenticated"
+      && result.status === "error" && !directory.value?.code) directoryMessage.value = result.message;
+  } catch {
+    if (session.value?.connectionId === connectionId && session.value?.user?.userId === userId && state.value === "authenticated") {
+      directoryMessage.value = "目录读取未完成，请刷新后重试。";
+    }
+  } finally { directoryBusy.value = false; }
+}
+function formatSize(value: string): string {
+  const bytes = BigInt(value);
+  if (bytes < 1024n) return `${value} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+  let amount = Number(bytes) / 1024; let unit = 0;
+  while (amount >= 1024 && unit < units.length - 1) { amount /= 1024; unit += 1; }
+  return `${amount.toLocaleString("zh-CN", { maximumFractionDigits: 1 })} ${units[unit]}`;
+}
+function formatTime(value: number): string {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toLocaleString("zh-CN", { hour12: false }) : "时间未知";
+}
+function actionLabel(value: string): string { return ({ LIST: "浏览", READ: "读取", WRITE: "写入" } as Record<string, string>)[value] ?? value; }
 async function action(label: string, operation: () => Promise<ActionResult>): Promise<boolean> {
   if (busy.value) return false;
   busy.value = label; message.value = ""; hasError.value = false;
@@ -87,24 +132,106 @@ async function disconnect(): Promise<void> {
     hasError.value = result.status === "error";
   } catch { message.value = "暂时无法断开连接，请重启应用。"; hasError.value = true; }
 }
-async function select(kind: "source" | "destination"): Promise<void> {
+async function select(kind: "source" | "destination"): Promise<boolean> {
   const api = window.sftDesktop;
-  if (!api || busy.value) return;
+  if (!api || busy.value) return false;
+  const connectionId = session.value?.connectionId, userId = session.value?.user?.userId;
   busy.value = kind;
   try {
     const result = await (kind === "source" ? api.selectSource() : api.selectDestination());
+    if (connectionId !== session.value?.connectionId || userId !== session.value?.user?.userId) {
+      if (result.status === "selected") await api.releaseSelection(result.selection.selectionId);
+      return false;
+    }
     if (result.status === "error") { message.value = result.message; hasError.value = true; }
     if (result.status === "selected") {
       const previous = kind === "source" ? source.value : destination.value;
       if (previous) await api.releaseSelection(previous.selectionId);
-      if (kind === "source") source.value = result.selection; else destination.value = result.selection;
+      if (connectionId !== session.value?.connectionId || userId !== session.value?.user?.userId) {
+        await api.releaseSelection(result.selection.selectionId); return false;
+      }
+      if (kind === "source") { source.value = result.selection; uploadName.value = result.selection.name.normalize("NFC"); }
+      else destination.value = result.selection;
+      return true;
     }
-  } catch { message.value = "文件选择未完成，请重试。"; hasError.value = true; }
+    return false;
+  } catch {
+    if (connectionId === session.value?.connectionId && userId === session.value?.user?.userId) { message.value = "文件选择未完成，请重试。"; hasError.value = true; }
+    return false;
+  }
   finally { busy.value = null; }
+}
+async function submitUpload(): Promise<void> {
+  const api = window.sftDesktop, selection = source.value, dirId = directory.value?.dirId;
+  if (!api || !selection || !dirId || !canUpload.value) return;
+  const name = uploadName.value.normalize("NFC");
+  if (!validUploadName(name)) { uploadMessage.value = "请输入不含路径符号的文件名，UTF-8 长度最多 255 字节。"; uploadError.value = true; return; }
+  const connectionId = session.value?.connectionId, userId = session.value?.user?.userId;
+  busy.value = "upload-admit"; uploadMessage.value = ""; uploadError.value = false;
+  source.value = null;
+  try {
+    const result = await api.startUpload({ selectionId: selection.selectionId, dirId, name });
+    acceptSnapshot(await api.getSnapshot());
+    if (state.value !== "authenticated" || session.value?.connectionId !== connectionId || session.value?.user?.userId !== userId) return;
+    uploadMessage.value = result.status === "accepted" ? "上传任务已受理，文件检查和传输将在后台进行。" : result.message;
+    uploadError.value = result.status === "error";
+    if (result.status === "accepted") uploadName.value = "";
+  } catch {
+    if (state.value === "authenticated" && session.value?.connectionId === connectionId && session.value?.user?.userId === userId) {
+      uploadMessage.value = "上传请求未完成，请查看任务区后重新选择文件。"; uploadError.value = true;
+    }
+  }
+  finally { busy.value = null; }
+}
+async function taskAction(command: TaskCommand): Promise<void> {
+  const api = window.sftDesktop;
+  if (!api || taskBusy.value.includes(command.operationId)) return;
+  const connectionId = session.value?.connectionId, userId = session.value?.user?.userId;
+  taskBusy.value.push(command.operationId);
+  try {
+    const result = await api.taskCommand(command);
+    acceptSnapshot(await api.getSnapshot());
+    if (result.status === "error" && state.value === "authenticated" && connectionId === session.value?.connectionId && userId === session.value?.user?.userId) { uploadMessage.value = result.message; uploadError.value = true; }
+  } catch { if (state.value === "authenticated" && connectionId === session.value?.connectionId && userId === session.value?.user?.userId) { uploadMessage.value = "任务操作未完成，请刷新状态。"; uploadError.value = true; } }
+  finally { taskBusy.value = taskBusy.value.filter(id => id !== command.operationId); }
+}
+async function retryUpload(task: UploadTaskView): Promise<void> {
+  if (directory.value?.dirId !== task.dirId || !canUpload.value) {
+    uploadMessage.value = "请先打开原上传目录，再重新选择文件；重试将从 0 字节开始。"; uploadError.value = true; return;
+  }
+  const selected = await select("source");
+  if (selected && source.value) {
+    uploadName.value = task.name; uploadMessage.value = "已重新选择文件。确认远端名称后点击上传，新任务将从 0 字节开始。"; uploadError.value = false;
+  }
+}
+function taskPhase(phase: UploadTaskView["phase"]): string {
+  return { QUEUED: "等待处理", OPENING: "检查本地文件", HASHING: "正在检查文件", PREPARING: "服务端预检", TRANSFERRING: "上传中",
+    VERIFYING: "校验内容", COMMITTING: "确认发布", CANCELLING: "正在取消", COMPLETED: "上传成功", CANCELLED: "已取消", FAILED: "上传失败" }[phase];
+}
+function taskPercent(task: UploadTaskView): number {
+  return task.sizeBytes === "0" ? task.phase === "COMPLETED" ? 100 : 0
+    : Math.min(100, Math.floor(Number(task.durableBytes) * 100 / Number(task.sizeBytes)));
 }
 async function runSmoke(): Promise<void> {
   const api = window.sftDesktop;
   if (!api?.smoke) return;
+  const list = async (command: DirectoryCommand) => {
+    const result = await api.directory(command);
+    if (result.status !== "ok") throw new Error("Directory request failed");
+    const current = await api.getSnapshot();
+    acceptSnapshot(current);
+    if (current.session.state !== "authenticated" || current.session.directory.state !== "ready") throw new Error("Directory unavailable");
+    return current.session.directory;
+  };
+  const findUploadedFile = async (name: string, size: string) => {
+    let page = await list({ action: "refresh" });
+    for (let count = 0; count < 64; count += 1) {
+      if (page.entries.some(entry => entry.kind === "file" && entry.file.name === name && entry.file.size === size)) return;
+      if (!page.hasNext) break;
+      page = await list({ action: "next" });
+    }
+    throw new Error("Uploaded file missing from normal LIST");
+  };
   try {
     for (let count = 0; runtime.value?.agent.state !== "ready" && count < 100; count += 1) {
       await new Promise(resolve => setTimeout(resolve, 100));
@@ -116,11 +243,55 @@ async function runSmoke(): Promise<void> {
       if (!await connectProfile()) throw new Error("Connection failed");
       username.value = bootstrap.username; password.value = bootstrap.password; bootstrap.password = "";
       if (!await login()) throw new Error("Login failed");
+      if (bootstrap.flow === "g2-directory") {
+        const root = runtime.value?.session.roots[0];
+        if (!root) throw new Error("Directory root missing");
+        const first = await list({ action: "open", dirId: root.dirId });
+        const child = first.entries.find(entry => entry.kind === "directory" && entry.actions.includes("LIST"));
+        if (!child || child.kind !== "directory") throw new Error("Directory child missing");
+        await list({ action: "open", dirId: child.dirId });
+        await list({ action: "back" });
+        const refreshed = await list({ action: "refresh" });
+        if (refreshed.dirId !== root.dirId || refreshed.breadcrumbs.length !== 1) throw new Error("Directory navigation failed");
+      }
+      if (bootstrap.flow === "g2-upload") {
+        if (!api.smoke.prepareUploadSource) throw new Error("Upload fixture unavailable");
+        let writable = false;
+        for (const root of runtime.value?.session.roots ?? []) {
+          const page = await list({ action: "open", dirId: root.dirId });
+          if (page.actions.includes("WRITE")) { writable = true; break; }
+        }
+        const dirId = directory.value?.dirId;
+        if (!writable || !dirId) throw new Error("Writable upload directory missing");
+        const selection = await api.smoke.prepareUploadSource();
+        const accepted = await api.startUpload({ selectionId: selection.selectionId, dirId, name: selection.name });
+        if (accepted.status !== "accepted") throw new Error("Upload admission failed");
+        let completed = false;
+        for (let count = 0; count < 1800; count += 1) {
+          acceptSnapshot(await api.getSnapshot());
+          const task = session.value?.uploads.find(row => row.operationId === accepted.operationId);
+          if (task?.phase === "COMPLETED") { completed = true; break; }
+          if (state.value !== "authenticated" || task && ["FAILED", "CANCELLED"].includes(task.phase)) throw new Error("Upload failed");
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        if (!completed) throw new Error("Upload did not finish");
+        await findUploadedFile(selection.name, selection.sizeBytes!);
+      }
       await api.smoke.step("authenticated");
     } else {
       const current = await api.getSnapshot();
       if (current.agent.pid !== bootstrap.agentPid || current.session.connectionId !== bootstrap.connectionId
         || current.session.user?.userId !== bootstrap.userId || current.session.state !== "authenticated") throw new Error("Reload failed");
+      if (bootstrap.flow === "g2-directory") {
+        if (current.session.directory.state !== "ready" || !current.session.directory.dirId) throw new Error("Directory reload failed");
+        const refreshed = await list({ action: "refresh" });
+        if (refreshed.dirId !== current.session.directory.dirId) throw new Error("Directory changed after reload");
+      }
+      if (bootstrap.flow === "g2-upload") {
+        const task = current.session.uploads.find(row => row.operationId === bootstrap.uploadOperationId);
+        if (!task || task.phase !== "COMPLETED" || task.durableBytes !== task.sizeBytes) throw new Error("Upload task lost on reload");
+        await findUploadedFile(task.name, task.sizeBytes);
+      }
       if (!await logout()) throw new Error("Logout failed");
       await api.smoke.step("finished");
     }
@@ -145,18 +316,40 @@ onBeforeUnmount(() => { password.value = ""; unsubscribe?.(); if (clock) clearIn
     <aside class="sidebar" aria-label="应用信息">
       <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.2 2.7 7.7 7.5 9.5 4.8-1.8 7.5-5.3 7.5-9.5V6L12 3Z"/><path d="m8.5 11.7 2.4 2.4 4.7-4.7"/></svg></span><div><strong>SFT</strong><span>安全文件传输</span></div></div>
       <div class="workspace-label">实验 1B 工作台</div>
-      <div class="nav-item active" aria-current="page"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="5" height="5" rx="1"/><rect x="12" y="3" width="5" height="5" rx="1"/><rect x="3" y="12" width="5" height="5" rx="1"/><rect x="12" y="12" width="5" height="5" rx="1"/></svg><span>连接与账户</span></div>
-      <div class="phase-card"><span class="eyebrow">当前实施阶段</span><strong>G1 · 身份与长连接</strong><p>验证服务器身份后登录，建立持续、安全的会话。</p><div class="phase-line"><span></span><span></span><i></i><i></i><i></i><i></i></div></div>
-      <div class="sidebar-bottom"><span class="small-label">下一阶段</span><p>文件上传与下载</p><span>当前尚未开放文件传输</span></div>
+      <div class="nav-item active" aria-current="page"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="5" height="5" rx="1"/><rect x="12" y="3" width="5" height="5" rx="1"/><rect x="3" y="12" width="5" height="5" rx="1"/><rect x="12" y="12" width="5" height="5" rx="1"/></svg><span>安全文件空间</span></div>
+      <div class="phase-card"><span class="eyebrow">当前实施阶段</span><strong>G2 · 目录与上传</strong><p>浏览授权目录，上传文件并跟踪真实校验和提交结果。</p><div class="phase-line"><span></span><span></span><span></span><i></i><i></i><i></i></div></div>
+      <div class="sidebar-bottom"><span class="small-label">下一增量</span><p>文件下载与本地保存</p><span>下载功能正在开发中</span></div>
     </aside>
     <main class="workspace">
-      <header class="topbar"><div class="breadcrumb">实验 1B <span>/</span> 连接与账户</div><div :class="['connection-pill', { connected: secure }]"><span :class="['dot', { green: secure }]"></span>{{ stateLabel }}</div></header>
-      <section class="hero" aria-labelledby="page-title"><div class="eyebrow accent">安全连接 · 身份认证</div><h1 id="page-title">{{ headline }}</h1><p>{{ state === 'authenticated' ? '你的会话由独立进程保持。重新加载界面或最小化窗口后，可继续查看当前登录状态。' : '导入实验服务器配置，建立经过验证的加密连接，再使用实验账户登录。' }}</p></section>
+      <header class="topbar"><div class="breadcrumb">实验 1B <span>/</span> 安全文件空间</div><div :class="['connection-pill', { connected: secure }]"><span :class="['dot', { green: secure }]"></span>{{ stateLabel }}</div></header>
+      <section class="hero" aria-labelledby="page-title"><div class="eyebrow accent">安全连接 · 授权访问</div><h1 id="page-title">{{ headline }}</h1><p>{{ state === 'authenticated' ? '从授权根目录开始浏览，在可写目录中上传文件。任务成功以服务器校验和发布结果为准。' : '导入实验服务器配置，建立经过验证的加密连接，再使用实验账户登录。' }}</p></section>
       <section class="runtime-grid" aria-label="会话状态">
         <article class="status-card"><div class="card-label"><span>服务器连接</span><span :class="['dot', { green: secure, amber: retrying }]"></span></div><strong>{{ secure ? '安全连接' : retrying ? '恢复连接中' : state === 'connecting' ? '验证中' : '未连接' }}</strong><p>{{ secure ? 'TLS 1.3 · 已验证服务器身份' : '连接成功后启用账户登录' }}</p><div class="card-foot">目标 <span>{{ runtime?.profile ? `${runtime.profile.host}:${runtime.profile.port}` : '尚未选择' }}</span></div></article>
         <article class="status-card"><div class="card-label"><span>账户状态</span><span :class="['dot', { green: state === 'authenticated' }]"></span></div><strong>{{ session?.user?.username ?? (state === 'authenticating' ? '认证中' : '尚未登录') }}</strong><p>{{ state === 'authenticated' ? '已通过服务器密码认证' : session?.requiresLoginAgain ? '连接已恢复，请重新输入密码' : '密码仅用于本次登录' }}</p><div class="card-foot">授权目录 <span>{{ session?.roots.length ?? 0 }} 个</span></div></article>
         <article class="status-card"><div class="card-label"><span>连接进程</span><span :class="['dot', { green: runtime?.agent.state === 'ready', amber: runtime?.agent.state === 'failed' }]"></span></div><strong>{{ agentLabel }}</strong><p>{{ secure ? `心跳：已发送 ${session?.heartbeat?.sent ?? 0} · 已确认 ${session?.heartbeat?.received ?? 0}` : '独立进程维护连接与心跳' }}</p><div class="card-foot">运行时长 <span>{{ runtime?.agent.uptimeSeconds ?? 0 }} 秒</span></div></article>
       </section>
+      <section v-if="state === 'authenticated'" class="directory-section" aria-labelledby="directory-title" :aria-busy="directoryLoading">
+        <div class="section-heading"><div><h2 id="directory-title">服务器文件空间</h2><p>仅展示当前账户可见的条目，权限由服务器实时判定。</p></div><span class="subtle-tag">下载功能开发中</span></div>
+        <div class="directory-browser">
+          <div class="directory-roots"><span class="directory-label">授权根目录</span><button v-for="root in session?.roots" :key="root.dirId" class="root-button" :class="{ selected: directory?.breadcrumbs[0]?.dirId === root.dirId }" :disabled="directoryLoading || !!busy" @click="browse({ action: 'open', dirId: root.dirId })">{{ root.name }}</button><span v-if="!session?.roots.length" class="directory-muted">暂无授权根目录，请联系管理员。</span></div>
+          <div v-if="directory?.dirId" class="directory-toolbar">
+            <nav class="directory-breadcrumbs" aria-label="已访问目录"><template v-for="(crumb, index) in directory.breadcrumbs" :key="crumb.dirId"><span v-if="index" aria-hidden="true">/</span><button :aria-current="index === directory.breadcrumbs.length - 1 ? 'location' : undefined" :disabled="directoryLoading || !!busy" @click="browse({ action: 'open', dirId: crumb.dirId })">{{ crumb.name }}</button></template></nav>
+            <div class="directory-tools"><button class="secondary-button" :disabled="directoryLoading || !!busy || directory.breadcrumbs.length < 2" @click="browse({ action: 'back' })">返回上级</button><button class="secondary-button" :disabled="directoryLoading || !!busy" @click="browse({ action: 'refresh' })">刷新目录</button></div>
+          </div>
+          <div v-if="directory?.state === 'ready'" class="directory-permissions"><span>目录权限</span><span v-for="permission in directory.actions" :key="permission" class="permission-tag">{{ actionLabel(permission) }}</span><span v-if="!directory.actions.length">暂无操作权限</span><span class="directory-count">本页 {{ directory.entries.length }} 项 · 每页最多 20 项</span></div>
+          <div v-if="directory?.state === 'ready' && directory.entries.length" class="directory-table-wrap"><table class="directory-table"><caption class="visually-hidden">当前目录的可见文件和子目录</caption><thead><tr><th scope="col">名称</th><th scope="col">大小</th><th scope="col">提交时间</th><th scope="col">可用权限</th></tr></thead><tbody><tr v-for="entry in directory.entries" :key="entry.kind === 'directory' ? entry.dirId : entry.file.fileId"><td><div class="directory-name"><svg v-if="entry.kind === 'directory'" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9H3Z"/></svg><svg v-else viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6ZM14 3v5h4M9 12h6M9 16h6"/></svg><button v-if="entry.kind === 'directory'" class="directory-open" :disabled="directoryLoading || !!busy || !entry.actions.includes('LIST')" @click="browse({ action: 'open', dirId: entry.dirId })">{{ entry.name }}</button><span v-else :title="entry.file.name">{{ entry.file.name }}</span></div></td><td :title="entry.kind === 'file' ? `${entry.file.size} 字节` : undefined">{{ entry.kind === 'file' ? formatSize(entry.file.size) : '—' }}</td><td>{{ entry.kind === 'file' ? formatTime(entry.file.committedAtMs) : '—' }}</td><td><div class="entry-permissions"><span v-for="permission in entry.actions" :key="permission" class="permission-tag">{{ actionLabel(permission) }}</span><span v-if="!entry.actions.length">—</span></div></td></tr></tbody></table></div>
+          <div v-else class="directory-empty" role="status" aria-live="polite"><strong>{{ directoryLoading ? '正在读取目录…' : directory?.state === 'error' ? '目录暂时无法显示' : directory?.state === 'ready' ? directory.hasNext ? '本页无可见条目，可继续下一页' : '当前页没有可见条目' : '选择授权根目录开始浏览' }}</strong><p>{{ directory?.state === 'error' ? describeCode(directory.code) : directoryLoading ? '正在通过安全连接获取服务器目录信息。' : directory?.state === 'ready' ? directory.hasNext ? '权限筛选后的页面可能为空，后续页面仍可能包含可见条目。' : '目录为空，或当前账户没有可见的条目。' : '目录浏览状态保存在连接进程中，重新加载界面后可以继续。' }}</p><span v-if="directory?.state === 'error'" class="directory-error-code">{{ directory.code }}</span></div>
+          <div v-if="directory?.state === 'ready'" class="directory-pagination"><span>第 {{ directory.page }} 页<span v-if="directory.hasNext"> · 还有更多内容</span></span><div><button class="secondary-button" :disabled="directoryLoading || !!busy || !directory.canPrevious" @click="browse({ action: 'previous' })">上一页</button><button class="secondary-button" :disabled="directoryLoading || !!busy || !directory.hasNext" @click="browse({ action: 'next' })">下一页</button></div></div>
+          <div v-if="directoryMessage" class="notice error directory-notice" role="status">{{ directoryMessage }}</div>
+        </div>
+        <div v-if="runtime?.capabilities.upload && directory?.state === 'ready'" class="upload-draft">
+          <div><h3>上传到「{{ directory.breadcrumbs.at(-1)?.name }}」</h3><p>{{ directory.actions.includes('WRITE') ? '每个文件最多 2 GiB。同名文件不会被覆盖，上传前可修改远端名称。' : '此目录没有写入权限。你仍可浏览获授权的内容。' }}</p></div>
+          <div v-if="directory.actions.includes('WRITE')" class="upload-controls"><button class="secondary-button" :disabled="!canUpload" @click="select('source')">{{ source ? '重新选择文件' : '选择本地文件' }}</button><span class="upload-source">{{ source ? `${source.name} · ${formatSize(source.sizeBytes ?? '0')}` : '尚未选择文件' }}</span><label for="upload-name">远端文件名</label><input id="upload-name" v-model="uploadName" :disabled="!canUpload || !source" maxlength="255" placeholder="选择文件后可修改名称" /><button class="primary-button" :disabled="!canUpload || !source || !uploadName" @click="submitUpload">{{ busy === 'upload-admit' ? '正在受理…' : '上传文件' }}</button></div>
+          <p class="helper-text">上传时可继续浏览目录或重新加载界面；退出会中断未完成任务，当前阶段重试从头开始。</p>
+        </div>
+        <div v-if="uploadMessage" :class="['notice', { error: uploadError }]" role="status" aria-live="polite">{{ uploadMessage }}</div>
+      </section>
+      <section v-if="state === 'authenticated' && session?.uploads.length" class="upload-tasks" aria-labelledby="tasks-title"><div class="section-heading"><div><h2 id="tasks-title">上传任务</h2><p>进度按服务器已持久化字节计算；达到 100% 后仍需完成校验与发布。</p></div><span class="subtle-tag">{{ session.uploads.length }} 项 · 当前会话</span></div><article v-for="task in session.uploads" :key="task.operationId" class="upload-task"><div class="task-heading"><div><span class="task-direction">上传</span><strong>{{ task.name }}</strong></div><span :class="['task-phase', { success: task.phase === 'COMPLETED', failed: task.phase === 'FAILED' }]">{{ taskPhase(task.phase) }}</span></div><progress :value="taskPercent(task)" max="100" :aria-label="`${task.name} 已持久化进度`"></progress><div class="task-metrics"><span>{{ formatSize(task.durableBytes) }} / {{ formatSize(task.sizeBytes) }} · {{ taskPercent(task) }}%</span><span>{{ task.phase === 'HASHING' || task.phase === 'OPENING' ? '本地检查不计入传输进度' : `${formatSize(String(task.speedBytesPerSecond))}/s` }}</span></div><div class="task-footer"><p v-if="task.code || task.commandCode" class="task-error">{{ describeCode(task.commandCode ?? task.code) }}<span>{{ task.commandCode ?? task.code }}</span></p><p v-else>{{ task.phase === 'COMPLETED' ? '服务器已确认发布，刷新目录可查看文件。' : task.phase === 'VERIFYING' || task.phase === 'COMMITTING' ? '数据已发送，正在等待服务器确认，暂未完成。' : '任务由独立连接进程执行。' }}</p><div class="task-buttons"><button v-if="task.canCancel" class="secondary-button" :disabled="taskBusy.includes(task.operationId)" @click="taskAction({ operationId: task.operationId, action: 'cancel' })">取消上传</button><button v-if="task.transferId" class="secondary-button" :disabled="!task.canRefresh || taskBusy.includes(task.operationId)" @click="taskAction({ operationId: task.operationId, action: 'refresh' })">{{ task.refreshing ? '正在查询…' : '刷新状态' }}</button><button v-if="task.phase === 'FAILED' || task.phase === 'CANCELLED'" class="secondary-button" :disabled="!!busy || directoryLoading" @click="retryUpload(task)">从头重试</button></div></div><details class="task-diagnostics"><summary>任务标识</summary><span>操作 {{ task.operationId }}</span><span v-if="task.transferId">服务端任务 {{ task.transferId }}</span></details></article></section>
       <section class="connection-section" aria-labelledby="connection-title">
         <div class="section-heading"><div><h2 id="connection-title">连接与登录</h2><p>按顺序完成配置导入、安全连接和账户认证。</p></div><span class="subtle-tag">本机实验环境</span></div>
         <div class="connection-grid">
@@ -182,7 +375,7 @@ onBeforeUnmount(() => { password.value = ""; unsubscribe?.(); if (clock) clearIn
         <div v-if="statusText" :class="['notice', { error: hasError || (session?.code && !['LOGOUT', 'USER_DISCONNECT'].includes(session.code)) }]" role="status" aria-live="polite">{{ statusText }}<span v-if="hasError && session?.code" class="diagnostic-code">{{ session.code }}</span></div>
       </section>
       <details class="diagnostics"><summary>运行信息与本地选择验证</summary><dl><div><dt>Electron / Node</dt><dd>{{ runtime?.main.electronVersion ?? '—' }} / {{ runtime?.main.nodeVersion ?? '—' }}</dd></div><div><dt>Agent PID</dt><dd>{{ runtime?.agent.pid ?? '—' }}</dd></div><div><dt>连接标识</dt><dd>{{ session?.connectionId ?? '尚无连接' }}</dd></div></dl><div class="local-tools"><button class="text-button" :disabled="!!busy" @click="select('source')">选择本地文件</button><span>{{ source?.name ?? '尚未选择' }}</span><button class="text-button" :disabled="!!busy" @click="select('destination')">选择保存位置</button><span>{{ destination?.name ?? '尚未选择' }}</span></div><p>原生选择验证仅记录本次授权，不读取文件内容或创建传输任务；授权 10 分钟后失效。</p></details>
-      <footer class="page-footer"><span>SFT · 软件与系统安全实验</span><span>G1 · 密码认证与持久连接</span></footer>
+      <footer class="page-footer"><span>SFT · 软件与系统安全实验</span><span>G2 · 目录与上传 / 下载开发中</span></footer>
     </main>
   </div>
 </template>

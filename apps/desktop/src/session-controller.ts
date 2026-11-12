@@ -1,14 +1,19 @@
-import { SessionClient, type SessionSnapshot } from "../../../packages/client/src/session.js";
+import { SessionClient, type SessionSnapshot, type TransferSession } from "../../../packages/client/src/session.js";
+import { TransferClient } from "../../../packages/client/src/transfers.js";
+import { DesktopUploadController } from "./upload-controller.js";
 import type { ClientProfile } from "../../../packages/config/src/config.js";
 import { loadClientTrust, type ClientTrust, type VerifiedTlsConnectionOptions } from "../../../packages/security/src/tls.js";
-import { emptySession, safeCode, validCredentials, type DesktopSession } from "./shared.js";
+import type { ListRequestMetadata, ListResponseMetadata } from "../../../packages/protocol/src/index.js";
+import { emptyDirectory, emptySession, safeCode, validCredentials, validDirectoryCommand, validDirectoryRequest,
+  type AuthorizedUpload, type DesktopSession, type DirectoryCommand, type SelectionScope, type TaskCommand } from "./shared.js";
 
-export interface SessionPort {
+export interface SessionPort extends Partial<TransferSession> {
   snapshot(): SessionSnapshot;
   connect(options: Omit<VerifiedTlsConnectionOptions, "signal">): Promise<SessionSnapshot>;
   loginPassword(username: string, password: string): Promise<SessionSnapshot>;
   logout(): Promise<void>;
   disconnect(code?: string): void;
+  listDirectory?(input: ListRequestMetadata): Promise<ListResponseMetadata>;
 }
 export interface ControllerOptions {
   createSession?: (listener: (snapshot: SessionSnapshot) => void) => SessionPort;
@@ -40,26 +45,134 @@ export class AgentSessionController {
   private loggedInBefore = false;
   private requiresLoginAgain = false;
   private code: string | null = null;
+  private directory = emptyDirectory();
+  private directorySessionKey: string | null = null;
+  private directorySequence = 0;
+  private directoryPending: number | null = null;
+  private directoryCursor: string | undefined;
+  private directoryNextCursor: string | null = null;
+  private directoryHistory: (string | undefined)[] = [];
+  private uploads: DesktopUploadController | null = null;
 
   constructor(private readonly onState: (snapshot: DesktopSession) => void, options: ControllerOptions = {}) {
     this.now = options.now ?? Date.now; this.random = options.random ?? Math.random;
     this.setTimer = options.setTimer ?? setTimeout; this.clearTimer = options.clearTimer ?? clearTimeout;
     this.trust = options.loadTrust ?? loadClientTrust;
     this.session = (options.createSession ?? (listener => new SessionClient(listener)))(snapshot => this.changed(snapshot));
+    if (this.session.acquireTransferChannel && this.session.attachTransferHandler) {
+      const transferSession: TransferSession = { acquireTransferChannel: this.session.acquireTransferChannel.bind(this.session),
+        attachTransferHandler: this.session.attachTransferHandler.bind(this.session) };
+      this.uploads = new DesktopUploadController({ scope: () => this.uploadScope(), onChange: () => this.publish(),
+        createEngine: onProgress => new TransferClient(transferSession, { onProgress }) });
+    }
   }
   snapshot(): DesktopSession {
     const value = this.session.snapshot();
     return { ...value, state: this.connecting && value.state === "disconnected" ? "connecting" : value.state,
-      code: this.code ?? value.code, retry: { ...this.retry }, requiresLoginAgain: this.requiresLoginAgain };
+      code: this.code ?? value.code, retry: { ...this.retry }, requiresLoginAgain: this.requiresLoginAgain,
+      directory: structuredClone(this.directory), uploads: this.uploads?.snapshot() ?? [], uploadAvailable: this.uploads !== null };
   }
   private publish(): void { this.onState(this.snapshot()); }
   private changed(value: SessionSnapshot): void {
+    const key = value.state === "authenticated" && value.user && value.connectionId ? `${value.connectionId}:${value.user.userId}` : null;
+    if (key !== this.directorySessionKey) { this.resetDirectory(); this.uploads?.reset(); this.directorySessionKey = key; }
     if (value.state === "authenticated") { this.loggedInBefore = true; this.requiresLoginAgain = false; }
     if (value.state === "disconnected" && this.profile && !this.connecting) {
       this.code = safeCode(value.code, "CONNECTION_CLOSED");
       if (retryable.has(this.code)) this.schedule();
     }
     this.publish();
+  }
+  private uploadScope(): SelectionScope | null {
+    const session = this.session.snapshot();
+    return this.profile && session.state === "authenticated" && session.user && session.connectionId
+      ? { profileId: this.profile.id, connectionId: session.connectionId, userId: session.user.userId, agentPid: process.pid } : null;
+  }
+  acceptUpload(input: AuthorizedUpload): void {
+    if (!this.uploads) throw failure("UPLOAD_UNAVAILABLE");
+    if (this.directory.state !== "ready" || this.directory.dirId !== input.dirId || !this.directory.actions.includes("WRITE")) throw failure("INVALID_UPLOAD");
+    this.uploads.accept(input);
+  }
+  taskCommand(command: TaskCommand): void {
+    if (!this.uploads) throw failure("UPLOAD_UNAVAILABLE");
+    this.uploads.command(command);
+  }
+  async close(): Promise<void> { await this.uploads?.close(); }
+  private resetDirectory(): void {
+    this.directorySequence += 1; this.directoryPending = null; this.directorySessionKey = null;
+    this.directory = emptyDirectory(); this.directoryCursor = undefined; this.directoryNextCursor = null; this.directoryHistory = [];
+  }
+  /** One LIST per live session. Only already visible directory IDs can become navigation targets. */
+  async browseDirectory(command: DirectoryCommand): Promise<void> {
+    if (!validDirectoryCommand(command)) throw failure("INVALID_DIRECTORY");
+    const session = this.session.snapshot();
+    if (session.state !== "authenticated" || !session.user || !session.connectionId) throw failure("AUTH_REQUIRED");
+    if (!this.session.listDirectory) throw failure("DIRECTORY_UNAVAILABLE");
+    if (this.directoryPending !== null) throw failure("BUSY");
+    let breadcrumbs = this.directory.breadcrumbs.map(item => ({ ...item }));
+    let cursor = this.directoryCursor;
+    let history = [...this.directoryHistory];
+    let page = this.directory.page;
+    if (command.action === "open") {
+      const dirId = command.dirId.toLowerCase();
+      const root = session.roots.find(item => item.dirId === dirId);
+      const index = breadcrumbs.findIndex(item => item.dirId === dirId);
+      const child = this.directory.entries.find(item => item.kind === "directory" && item.dirId === dirId);
+      if (root) breadcrumbs = [{ dirId: root.dirId, name: root.name }];
+      else if (index >= 0) breadcrumbs = breadcrumbs.slice(0, index + 1);
+      else if (child?.kind === "directory") {
+        if (!child.actions.includes("LIST")) throw failure("FORBIDDEN");
+        if (breadcrumbs.length >= 32) throw failure("DIRECTORY_DEPTH_LIMIT");
+        breadcrumbs.push({ dirId: child.dirId, name: child.name });
+      } else throw failure("INVALID_DIRECTORY");
+      cursor = undefined; history = []; page = 1;
+    } else if (command.action === "back") {
+      if (breadcrumbs.length < 2) throw failure("BAD_STATE");
+      breadcrumbs = breadcrumbs.slice(0, -1); cursor = undefined; history = []; page = 1;
+    } else if (command.action === "refresh") {
+      if (!this.directory.dirId) throw failure("BAD_STATE");
+      cursor = undefined; history = []; page = 1;
+    } else if (command.action === "next") {
+      if (this.directory.state !== "ready" || !this.directoryNextCursor) throw failure("BAD_STATE");
+      history.push(cursor);
+      if (history.length > 64) history.shift();
+      cursor = this.directoryNextCursor; page += 1;
+    } else {
+      if (this.directory.state !== "ready" || history.length === 0) throw failure("BAD_STATE");
+      cursor = history.pop(); page -= 1;
+    }
+    const dirId = breadcrumbs.at(-1)?.dirId;
+    if (!dirId) throw failure("BAD_STATE");
+    const input: ListRequestMetadata = { dirId, limit: 20, ...(cursor === undefined ? {} : { cursor }) };
+    if (!validDirectoryRequest(input)) throw failure("INVALID_DIRECTORY");
+    const ticket = ++this.directorySequence;
+    const generation = this.generation;
+    const sessionKey = this.directorySessionKey;
+    this.directoryPending = ticket;
+    this.directory = { ...emptyDirectory(), state: "loading", dirId, breadcrumbs, page };
+    this.publish();
+    const current = (): boolean => ticket === this.directorySequence && generation === this.generation
+      && sessionKey === this.directorySessionKey && this.session.snapshot().state === "authenticated";
+    try {
+      const result = await this.session.listDirectory(input);
+      if (!current()) throw failure("CONNECTION_CLOSED");
+      // The real SessionClient validates every wire field; retain explicit local memory bounds as well.
+      if (result.dirId !== dirId || result.entries.length > 20 || (result.nextCursor !== null
+        && !validDirectoryRequest({ dirId, cursor: result.nextCursor, limit: 20 }))) throw failure("BAD_FRAME");
+      this.directoryCursor = cursor; this.directoryNextCursor = result.nextCursor; this.directoryHistory = history;
+      this.directory = { state: "ready", dirId, breadcrumbs, entries: structuredClone(result.entries), actions: [...result.actions],
+        page, canPrevious: history.length > 0, hasNext: result.nextCursor !== null, code: null, needsRefresh: false };
+    } catch (error) {
+      if (current()) {
+        const code = safeCode(error);
+        this.directoryCursor = undefined; this.directoryNextCursor = null; this.directoryHistory = [];
+        this.directory = { ...emptyDirectory(), state: "error", dirId, breadcrumbs, code,
+          needsRefresh: ["CURSOR_EXPIRED", "CURSOR_INVALID", "INVALID_CURSOR"].includes(code) };
+      }
+      throw error;
+    } finally {
+      if (this.directoryPending === ticket) { this.directoryPending = null; this.publish(); }
+    }
   }
   private cancelTimer(): void {
     if (this.timer !== null) this.clearTimer(this.timer);
@@ -71,7 +184,7 @@ export class AgentSessionController {
   }
   async connect(profile: ClientProfile): Promise<void> {
     if (this.connecting || this.loginPending || this.session.snapshot().state !== "disconnected") throw failure("BAD_STATE");
-    this.cancelTimer(); this.cancelRecovery(); this.generation += 1; this.profile = profile;
+    this.cancelTimer(); this.cancelRecovery(); this.resetDirectory(); this.generation += 1; this.profile = profile;
     this.retry = emptySession().retry; this.loggedInBefore = false; this.requiresLoginAgain = false;
     await this.open(this.generation, false);
   }
@@ -137,11 +250,13 @@ export class AgentSessionController {
     finally { if (generation === this.generation) { this.loginPending = false; this.publish(); } }
   }
   disconnect(code = "USER_DISCONNECT"): void {
+    this.resetDirectory(); this.uploads?.reset();
     this.profile = null; this.generation += 1; this.cancelTimer(); this.cancelRecovery(); this.connecting = false; this.loginPending = false;
     this.retry = emptySession().retry; this.requiresLoginAgain = false; this.loggedInBefore = false; this.code = code;
     this.session.disconnect(code); this.publish();
   }
   async logout(): Promise<void> {
+    this.resetDirectory(); this.uploads?.reset(); this.publish();
     this.profile = null; this.cancelTimer(); this.cancelRecovery(); this.retry = emptySession().retry;
     if (this.connecting || this.loginPending || this.session.snapshot().state === "disconnected") { this.disconnect("LOGOUT"); return; }
     const generation = this.generation;

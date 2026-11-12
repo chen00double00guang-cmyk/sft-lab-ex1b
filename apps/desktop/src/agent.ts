@@ -1,5 +1,5 @@
 import { AgentSessionController } from "./session-controller.js";
-import { actionError, type AgentCommand, type AgentMessage, type AgentRequest } from "./shared.js";
+import { actionError, validDirectoryCommand, validDirectoryId, type AgentCommand, type AgentMessage, type AgentRequest } from "./shared.js";
 
 interface ParentPort {
   postMessage(message: AgentMessage): void;
@@ -22,7 +22,7 @@ async function shutdown(): Promise<void> {
   stopping = true; clearInterval(statusTimer);
   const deadline = setTimeout(() => { controller.disconnect("APP_QUIT"); process.exit(0); }, 6_500);
   try { await controller.logout(); } catch { /* A disconnected peer cannot acknowledge shutdown. */ }
-  finally { clearTimeout(deadline); controller.disconnect("APP_QUIT"); process.exit(0); }
+  finally { controller.disconnect("APP_QUIT"); await controller.close().catch(() => undefined); clearTimeout(deadline); process.exit(0); }
 }
 async function request(command: AgentRequest): Promise<void> {
   if (stopping || !parentPort) return;
@@ -36,6 +36,12 @@ async function request(command: AgentRequest): Promise<void> {
       }
       case "logout": await controller.logout(); break;
       case "disconnect": controller.disconnect(); break;
+      case "directory": {
+        if (!validDirectoryCommand(command.command)) throw Object.assign(new Error("Invalid directory command"), { code: "INVALID_DIRECTORY" });
+        await controller.browseDirectory(command.command); break;
+      }
+      case "upload": controller.acceptUpload(command.upload); break;
+      case "task": controller.taskCommand(command.command); break;
       default: throw Object.assign(new Error("Invalid request"), { code: "INVALID_INPUT" });
     }
     parentPort.postMessage({ version: 1, type: "reply", requestId: command.requestId, result: { status: "ok" } });
@@ -49,7 +55,7 @@ parentPort.on("message", ({ data }) => {
   if (command.version !== 1) return;
   if (command.type === "shutdown") void shutdown();
   if (command.type === "probe") publishStatus();
-  if (command.type === "request" && typeof command.requestId === "string" && /^[0-9a-f-]{36}$/.test(command.requestId)) void request(command);
+  if (command.type === "request" && validDirectoryId(command.requestId)) void request(command);
 });
 process.on("SIGTERM", () => { void shutdown(); });
 process.on("SIGINT", () => { void shutdown(); });

@@ -1,11 +1,15 @@
 import type { SessionSnapshot } from "../../../packages/client/src/session.js";
 import type { ClientProfile } from "../../../packages/config/src/config.js";
+import type { DirectoryEntry, ListRequestMetadata, TransferAction } from "../../../packages/protocol/src/index.js";
 
 export const IPC = {
   snapshot: "sft:snapshot", statusChanged: "sft:status-changed", rendererReady: "sft:renderer-ready",
   selectSource: "sft:select-source", selectDestination: "sft:select-destination", releaseSelection: "sft:release-selection",
   importProfile: "sft:import-profile", connect: "sft:connect", loginPassword: "sft:login-password",
   logout: "sft:logout", disconnect: "sft:disconnect", smokeBootstrap: "sft:smoke-bootstrap", smokeStep: "sft:smoke-step",
+  directory: "sft:directory",
+  startUpload: "sft:start-upload", taskCommand: "sft:task-command",
+  smokeSource: "sft:smoke-source",
 } as const;
 
 export type AgentState = "starting" | "ready" | "restarting" | "failed" | "stopped";
@@ -14,22 +18,57 @@ export interface AgentRuntime {
   arch: string | null; startedAt: string | null; uptimeSeconds: number; restartCount: number;
 }
 export interface ProfileSummary { selectionId: string; displayName: string; host: string; port: number }
+export type DirectoryCommand = { action: "open"; dirId: string } | { action: "refresh" | "next" | "previous" | "back" };
+export interface DesktopDirectory {
+  state: "idle" | "loading" | "ready" | "error";
+  dirId: string | null;
+  breadcrumbs: { dirId: string; name: string }[];
+  entries: DirectoryEntry[];
+  actions: TransferAction[];
+  page: number;
+  canPrevious: boolean;
+  hasNext: boolean;
+  code: string | null;
+  needsRefresh: boolean;
+}
+export function emptyDirectory(): DesktopDirectory {
+  return { state: "idle", dirId: null, breadcrumbs: [], entries: [], actions: [], page: 1,
+    canPrevious: false, hasNext: false, code: null, needsRefresh: false };
+}
 export interface DesktopSession extends SessionSnapshot {
   requiresLoginAgain: boolean;
+  directory: DesktopDirectory;
+  uploads: UploadTaskView[];
+  uploadAvailable: boolean;
   retry: { state: "idle" | "scheduled" | "connecting" | "exhausted"; attempt: number; nextRetryAt: number | null; deadline: number | null };
 }
 export function emptySession(code: string | null = null): DesktopSession {
   return { state: "disconnected", connectionId: null, user: null, roots: [], code, heartbeat: null,
-    requiresLoginAgain: false, retry: { state: "idle", attempt: 0, nextRetryAt: null, deadline: null } };
+    requiresLoginAgain: false, directory: emptyDirectory(), uploads: [], uploadAvailable: false,
+    retry: { state: "idle", attempt: 0, nextRetryAt: null, deadline: null } };
 }
 export interface RuntimeSnapshot {
-  schemaVersion: 1; revision: number; stage: "G1"; connection: "not-connected" | "connecting" | "secure";
+  schemaVersion: 1; revision: number; stage: "G2"; connection: "not-connected" | "connecting" | "secure";
   profile: ProfileSummary | null; session: DesktopSession;
   main: { pid: number; electronVersion: string; nodeVersion: string; chromiumVersion: string; platform: string; arch: string };
   agent: AgentRuntime;
   security: { sandbox: true; contextIsolation: true; nodeIntegration: false; packagedContentOnly: true };
-  capabilities: { nativeFileSelection: true; authentication: true; fileTransfer: false; tlsConnection: true };
+  capabilities: { nativeFileSelection: true; authentication: true; directoryBrowsing: true; upload: boolean; download: false; fileTransfer: false; tlsConnection: true };
 }
+export interface SelectionScope { profileId: string; connectionId: string; userId: string; agentPid: number }
+export interface UploadInput { selectionId: string; dirId: string; name: string }
+export interface TaskCommand { operationId: string; action: "cancel" | "refresh" }
+export interface AuthorizedUpload {
+  operationId: string; dirId: string; name: string; path: string; identity: { dev: string; ino: string };
+  size: number; scope: SelectionScope;
+}
+export interface UploadTaskView {
+  operationId: string; transferId: string | null; direction: "upload"; name: string; dirId: string;
+  phase: "QUEUED" | "OPENING" | "HASHING" | "PREPARING" | "TRANSFERRING" | "VERIFYING" | "COMMITTING" | "CANCELLING" | "COMPLETED" | "CANCELLED" | "FAILED";
+  sizeBytes: string; durableBytes: string; sentBytes: string; speedBytesPerSecond: number;
+  code: string | null; commandCode: string | null; canCancel: boolean; canRefresh: boolean; refreshing: boolean;
+}
+export type UploadResult = { status: "accepted"; operationId: string } | Extract<ActionResult, { status: "error" }>;
 export interface FileSelection {
   selectionId: string; kind: "source" | "destination"; name: string; sizeBytes: string | null; expiresAt: string;
 }
@@ -38,17 +77,21 @@ export type SelectionResult = { status: "selected"; selection: FileSelection } |
 export type ActionResult = { status: "ok" } | { status: "error"; code: string; message: string };
 export type ProfileResult = { status: "selected"; profile: ProfileSummary } | { status: "cancelled" }
   | { status: "error"; code: string; message: string };
-export type SmokeBootstrap = { phase: "authenticate"; profile: ProfileSummary; username: string; password: string }
-  | { phase: "verify"; agentPid: number; connectionId: string; userId: string };
+export type SmokeBootstrap = { flow: "g1" | "g2-directory" | "g2-upload" } & (
+  { phase: "authenticate"; profile: ProfileSummary; username: string; password: string }
+  | { phase: "verify"; agentPid: number; connectionId: string; userId: string; uploadOperationId?: string });
 export interface DesktopApi {
   getSnapshot(): Promise<RuntimeSnapshot>; rendererReady(): Promise<void>;
   importProfile(): Promise<ProfileResult>; connect(selectionId: string): Promise<ActionResult>;
   loginPassword(username: string, password: string): Promise<ActionResult>;
   logout(): Promise<ActionResult>; disconnect(): Promise<ActionResult>;
+  directory(command: DirectoryCommand): Promise<ActionResult>;
+  startUpload(input: UploadInput): Promise<UploadResult>; taskCommand(command: TaskCommand): Promise<ActionResult>;
   selectSource(): Promise<SelectionResult>; selectDestination(): Promise<SelectionResult>;
   releaseSelection(selectionId: string): Promise<boolean>;
   onStatusChanged(listener: (snapshot: RuntimeSnapshot) => void): () => void;
-  smoke?: { bootstrap(): Promise<SmokeBootstrap>; step(stage: "authenticated" | "finished" | "failed"): Promise<void> };
+  smoke?: { bootstrap(): Promise<SmokeBootstrap>; step(stage: "authenticated" | "finished" | "failed"): Promise<void>;
+    prepareUploadSource?: () => Promise<FileSelection> };
 }
 export interface AgentStatusMessage {
   version: 1; type: "status"; pid: number; nodeVersion: string; platform: string; arch: string;
@@ -57,6 +100,9 @@ export interface AgentStatusMessage {
 export type AgentRequest = { version: 1; type: "request"; requestId: string } & (
   | { operation: "connect"; profile: ClientProfile }
   | { operation: "login"; username: string; password: string }
+  | { operation: "directory"; command: DirectoryCommand }
+  | { operation: "upload"; upload: AuthorizedUpload }
+  | { operation: "task"; command: TaskCommand }
   | { operation: "logout" | "disconnect" });
 export type AgentReply = { version: 1; type: "reply"; requestId: string; result: ActionResult };
 export type AgentCommand = AgentRequest | { version: 1; type: "probe" | "shutdown" };
@@ -71,7 +117,44 @@ export function isAgentStatusMessage(value: unknown): value is AgentStatusMessag
     && typeof message.platform === "string" && typeof message.arch === "string" && typeof message.startedAt === "string"
     && typeof message.uptimeSeconds === "number" && Number.isFinite(message.uptimeSeconds) && message.uptimeSeconds >= 0
     && !!session && ["disconnected", "connecting", "awaiting-auth", "authenticating", "authenticated", "logging-out"].includes(session.state ?? "")
-    && Array.isArray(session.roots) && typeof session.requiresLoginAgain === "boolean" && !!session.retry;
+    && Array.isArray(session.roots) && typeof session.requiresLoginAgain === "boolean" && !!session.retry
+    && !!session.directory && Array.isArray(session.directory.entries) && session.directory.entries.length <= 20
+    && Array.isArray(session.directory.breadcrumbs) && session.directory.breadcrumbs.length <= 32
+    && typeof session.uploadAvailable === "boolean" && Array.isArray(session.uploads) && session.uploads.length <= 100;
+}
+export function validUploadName(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 255 && value !== "." && value !== ".."
+    && value === value.normalize("NFC") && !/[/\\\p{Cc}]/u.test(value)
+    && !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(value)
+    && new TextEncoder().encode(value).length <= 255;
+}
+export function validUploadInput(value: unknown): value is UploadInput {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const input = value as Record<string, unknown>;
+  return Object.keys(input).length === 3 && Object.keys(input).every(key => ["selectionId", "dirId", "name"].includes(key))
+    && validDirectoryId(input.selectionId) && validDirectoryId(input.dirId) && validUploadName(input.name);
+}
+export function validTaskCommand(value: unknown): value is TaskCommand {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const input = value as Record<string, unknown>;
+  return Object.keys(input).length === 2 && Object.keys(input).every(key => ["operationId", "action"].includes(key))
+    && validDirectoryId(input.operationId) && ["cancel", "refresh"].includes(input.action as string);
+}
+export function validDirectoryId(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+    && value !== "00000000-0000-0000-0000-000000000000";
+}
+/** Renderer commands carry only visible logical IDs; cursors and paths stay in the agent. */
+export function validDirectoryCommand(value: unknown): value is DirectoryCommand {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const command = value as Record<string, unknown>;
+  const keys = Object.keys(command);
+  if (command.action === "open") return keys.length === 2 && keys.includes("action") && keys.includes("dirId") && validDirectoryId(command.dirId);
+  return keys.length === 1 && keys[0] === "action" && ["refresh", "next", "previous", "back"].includes(command.action as string);
+}
+export function validDirectoryRequest(value: ListRequestMetadata): boolean {
+  return validDirectoryId(value.dirId) && (value.limit === undefined || Number.isSafeInteger(value.limit) && value.limit >= 1 && value.limit <= 20)
+    && (value.cursor === undefined || typeof value.cursor === "string" && value.cursor.length >= 1 && value.cursor.length <= 2048 && /^[A-Za-z0-9_-]+$/.test(value.cursor));
 }
 export function validCredentials(username: unknown, password: unknown): username is string {
   if (typeof username !== "string" || typeof password !== "string" || username.length < 1 || username.length > 64
@@ -112,6 +195,29 @@ const descriptions: Record<string, string> = {
   AGENT_UNAVAILABLE: "连接进程暂不可用，请稍候；若仍未恢复，请重启应用。",
   AGENT_RESTARTED: "连接进程已重启，请重新连接并登录。", OPERATION_TIMEOUT: "操作超时，连接已停止，请重新连接。",
   LOGOUT: "已安全退出登录。", USER_DISCONNECT: "已断开连接。", UNAVAILABLE: "操作未完成，请检查运行状态后重试。",
+  INVALID_DIRECTORY: "请选择当前授权根目录、可见子目录或面包屑中的目录。",
+  DIRECTORY_DEPTH_LIMIT: "目录导航已达 32 层上限，请返回上级目录。",
+  DIRECTORY_UNAVAILABLE: "目录浏览暂不可用，请重新连接后重试。",
+  AUTH_REQUIRED: "请先登录再浏览目录。", FORBIDDEN: "当前账户没有访问此目录的权限。",
+  ACCESS_DENIED: "当前账户没有访问此目录的权限。", NOT_FOUND: "目录不存在或当前账户不可访问，请返回授权根目录。",
+  RESOURCE_NOT_FOUND: "目录不存在或当前账户不可访问，请返回授权根目录。",
+  CURSOR_EXPIRED: "目录分页已过期，请刷新目录，从第一页重新浏览。",
+  CURSOR_INVALID: "目录分页已失效，请刷新目录，从第一页重新浏览。",
+  INVALID_CURSOR: "目录分页已失效，请刷新目录，从第一页重新浏览。",
+  SELECTION_EXPIRED: "本地文件授权已失效，请重新选择文件。", SELECTION_SCOPE: "账号或连接已变化，请重新选择文件。",
+  INVALID_UPLOAD: "请选择当前可写目录和有效文件名。", UPLOAD_UNAVAILABLE: "上传功能尚未就绪，请稍后重试。",
+  TRANSFER_QUEUE_FULL: "上传待处理队列已满，请等待已有任务完成。", TRANSFER_DUPLICATE: "此上传请求已经受理，请查看任务列表。",
+  TASK_NOT_FOUND: "当前会话中没有此任务。", TASK_NOT_STARTED: "任务正在准备，尚无服务端状态可查询。",
+  TRANSFER_FAILED: "上传未完成，请检查错误后重新选择文件，从头重试。", TRANSFER_CANCELLED: "上传已取消。",
+  CANCEL_UNCONFIRMED: "取消结果尚未确认，连接已停止；请重新登录核实任务状态。",
+  UPLOAD_BEGIN_UNCONFIRMED: "上传创建结果尚未确认，请重新登录核实，避免重复提交。",
+  LOCAL_CHANGED: "所选本地文件已改变，请重新选择后重试。", SOURCE_CHANGED: "上传源文件已改变，请重新选择后重试。",
+  LOCAL_NOT_FOUND: "所选文件已不存在，请重新选择。", LOCAL_UNSAFE: "所选文件不符合安全要求，请重新选择普通文件。",
+  FILE_TOO_LARGE: "文件超过 2 GiB 上限，请选择更小的文件。", HASH_FILE_CHANGED: "文件检查期间内容改变，请重新选择。",
+  HASH_MISMATCH: "接收内容校验失败，文件未发布，请从头重试。", LOCAL_HASH_MISMATCH: "文件校验失败，请重新选择后重试。",
+  HASH_TIMEOUT: "文件检查超时，请检查磁盘后重试。", HASH_QUEUE_FULL: "文件检查队列已满，请稍后重试。",
+  NAME_CONFLICT: "目标目录已有同名文件或任务，请修改远端名称后重试。", QUOTA_EXCEEDED: "账号存储配额不足，请联系维护者。",
+  DISK_FULL: "可用磁盘空间不足，上传已停止，请联系维护者。",
 };
 export function safeCode(error: unknown, fallback = "UNAVAILABLE"): string {
   const code = typeof error === "string" ? error : (error as { code?: unknown } | null)?.code;
