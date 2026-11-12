@@ -3,39 +3,25 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseError, type DbCommands, type DbRequest, type PasswordCredential, type PasswordRecord, type PublicUser } from './types.js';
+import { CatalogStore } from './catalog.js';
+import { migrateCatalog, migrateTasks } from './migrations.js';
+import { TaskStore } from './tasks.js';
+import { identifier, integer, object } from './validation.js';
 
 type UserRow = {
   id: string; username: string; enabled: number; auth_version: number; acl_version: number;
   quota_bytes: number; upload_bps: number; download_bps: number; salt: Buffer; password_hash: Buffer;
 };
-const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function publicUser(row: UserRow): PublicUser {
   return { userId: row.id, username: row.username, enabled: row.enabled === 1, authVersion: row.auth_version,
     aclVersion: row.acl_version, quotaBytes: row.quota_bytes, uploadBps: row.upload_bps, downloadBps: row.download_bps };
 }
 
-function object(value: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new DatabaseError('DB_BAD_REQUEST');
-  const result = value as Record<string, unknown>;
-  if (required.some(key => !Object.hasOwn(result, key)) || Object.keys(result).some(key => !required.includes(key) && !optional.includes(key))) throw new DatabaseError('DB_BAD_REQUEST');
-  return result;
-}
-
 function credential(value: unknown): PasswordCredential {
   const item = object(value, ['algorithm', 'salt', 'hash']);
   if (item.algorithm !== 'scrypt-v1' || !(item.salt instanceof Uint8Array) || item.salt.length !== 16 || !(item.hash instanceof Uint8Array) || item.hash.length !== 32) throw new DatabaseError('DB_BAD_REQUEST');
   return { algorithm: 'scrypt-v1', salt: item.salt, hash: item.hash };
-}
-
-function identifier(value: unknown): string {
-  if (typeof value !== 'string' || !uuidPattern.test(value)) throw new DatabaseError('DB_BAD_REQUEST');
-  return value;
-}
-
-function integer(value: unknown, min: number, max: number): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) throw new DatabaseError('DB_BAD_REQUEST');
-  return value;
 }
 
 function username(value: unknown, creating: boolean): string {
@@ -48,9 +34,24 @@ function username(value: unknown, creating: boolean): string {
 /** Synchronous implementation is private to the dedicated database Worker. */
 export class MetadataStore {
   private readonly db: Database.Database;
+  private readonly originalVersion: number;
+  private catalog!: CatalogStore;
+  private tasks!: TaskStore;
   private closed = false;
 
-  constructor(databasePath: string) {
+  static async open(databasePath: string): Promise<MetadataStore> {
+    const store = new MetadataStore(databasePath);
+    try {
+      await migrateCatalog(store.db, databasePath, store.originalVersion === 1);
+      await migrateTasks(store.db, databasePath, store.originalVersion === 2);
+      store.catalog = new CatalogStore(store.db, (event, userId, code) => store.audit(event, userId, code),
+        userId => store.tasks.invalidateUser(userId, 'ACCESS_DENIED', true));
+      store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code));
+      return store;
+    } catch (error) { store.db.close(); throw error; }
+  }
+
+  private constructor(databasePath: string) {
     const parent = dirname(databasePath);
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     const parentInfo = lstatSync(parent);
@@ -68,7 +69,8 @@ export class MetadataStore {
       db.pragma('synchronous=FULL');
       db.pragma('busy_timeout=2000');
       const version = db.pragma('user_version', { simple: true });
-      if (version !== 0 && version !== 1) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
+      if (version !== 0 && version !== 1 && version !== 2 && version !== 3) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
+      this.originalVersion = version;
       if (version === 0) {
         const tables = db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get() as { count: number };
         if (tables.count !== 0) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
@@ -113,7 +115,7 @@ export class MetadataStore {
       case 'health': {
         object(input, []);
         const counts = this.db.prepare('SELECT (SELECT COUNT(*) FROM users) AS users,(SELECT COUNT(*) FROM audit_events) AS auditEvents').get() as { users: number; auditEvents: number };
-        return { schemaVersion: 1, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
+        return { schemaVersion: 3, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
       }
       case 'users.create': {
         const data = object(input, ['username', 'credential'], ['quotaBytes', 'uploadBps', 'downloadBps']);
@@ -146,6 +148,7 @@ export class MetadataStore {
           if (!this.getUser(id)) throw new DatabaseError('DB_NOT_FOUND');
           if (secret) this.db.prepare('UPDATE users SET algorithm=?,salt=?,password_hash=?,auth_version=auth_version+1 WHERE id=?').run(secret.algorithm, Buffer.from(secret.salt), Buffer.from(secret.hash), id);
           else this.db.prepare('UPDATE users SET enabled=?,auth_version=auth_version+1 WHERE id=?').run(data.enabled ? 1 : 0, id);
+          this.tasks.invalidateUser(id, 'AUTH_REQUIRED');
           this.audit(isPassword ? 'PASSWORD_RESET' : data.enabled ? 'USER_ENABLED' : 'USER_DISABLED', id, 'OK');
           return publicUser(this.getUser(id)!);
         })();
@@ -176,6 +179,23 @@ export class MetadataStore {
         this.audit('AUTH_FAILED', null, 'AUTH_FAILED', identifier(data.attemptId), identifier(data.connectionId));
         return null;
       }
+      case 'directories.create': return this.catalog.create(input);
+      case 'acl.replace': return publicUser(this.getUser(this.catalog.replace(input))!);
+      case 'catalog.roots': return this.catalog.roots(input);
+      case 'catalog.list': return this.catalog.list(input);
+      case 'catalog.authorize': return this.catalog.authorize(input);
+      case 'tasks.beginUpload': return this.tasks.begin(input, 'upload');
+      case 'tasks.beginDownload': return this.tasks.begin(input, 'download');
+      case 'tasks.get': return this.tasks.read(input);
+      case 'tasks.list': return this.tasks.list(input);
+      case 'tasks.ready': return this.tasks.ready(input);
+      case 'tasks.start': return this.tasks.start(input);
+      case 'tasks.checkpoint': return this.tasks.checkpoint(input);
+      case 'tasks.cancel': return this.tasks.cancel(input);
+      case 'tasks.terminate': return this.tasks.terminate(input);
+      case 'tasks.cleanupComplete': return this.tasks.cleanupComplete(input);
+      case 'tasks.recovery': return this.tasks.recovery(input);
+      case 'tasks.usage': return this.tasks.usage(input);
       case 'close': object(input, []); this.close(); return null;
       default: throw new DatabaseError('DB_BAD_REQUEST');
     }

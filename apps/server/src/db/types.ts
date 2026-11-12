@@ -1,3 +1,7 @@
+import type { AccessRule, Action, ResourcePath } from '../../../../packages/domain/src/access.js';
+import type { DirectoryEntry, TaskSnapshot, TransferFile, TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
+import type { ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
+
 export interface PasswordCredential {
   algorithm: 'scrypt-v1';
   salt: Uint8Array;
@@ -27,6 +31,31 @@ export interface Principal {
   authMethod: 'password';
 }
 
+export interface CatalogActor { userId: string; expectedAuthVersion: number }
+export interface CatalogDirectory { dirId: string; parentId: string | null; name: string }
+export interface CatalogRoots { aclVersion: number; roots: Array<{ dirId: string; name: string }> }
+export interface CatalogPage {
+  aclVersion: number; dirId: string; actions: Action[]; entries: DirectoryEntry[]; nextCursor: string | null;
+}
+export interface CatalogAuthorization {
+  aclVersion: number; resource: ResourcePath; actions: Action[];
+  directory?: CatalogDirectory; file?: TransferFile;
+}
+
+export interface TaskActor extends CatalogActor { connectionId: string }
+export interface TaskLeaseActor extends TaskActor { transferId: string; leaseEpoch: string }
+export interface TaskBeginResult { task: TaskSnapshot; lease: TransferLease | null; created: boolean }
+export interface TaskReadyResult { task: TaskSnapshot; lease: TransferLease }
+export interface TaskPage { tasks: TaskSnapshot[]; nextCursor: string | null }
+export interface TaskRecoveryRecord { task: TaskSnapshot; connectionId: string | null; cleanupPending: boolean; storageChargeBytes: string }
+export interface TaskRecoveryPage { tasks: TaskRecoveryRecord[]; nextCursor: string | null }
+export interface TaskUsage {
+  usedBytes: string; reservedBytes: string; serviceCommittedBytes: string; serviceReservedBytes: string;
+  serviceCleanupBytes: string;
+  /** Conservative unwritten upper bound: uncheckpointed disk tails may also be counted by statfs. */
+  serviceRemainingBytes: string;
+}
+
 export interface DbCommands {
   health: { input: Record<string, never>; output: { schemaVersion: number; journalMode: string; synchronous: number; integrity: string; users: number; auditEvents: number } };
   'users.create': { input: { username: string; credential: PasswordCredential; quotaBytes?: number; uploadBps?: number; downloadBps?: number }; output: PublicUser };
@@ -36,6 +65,24 @@ export interface DbCommands {
   'auth.lookupPassword': { input: { username: string }; output: PasswordRecord | null };
   'auth.confirmPassword': { input: { userId: string; expectedAuthVersion: number; attemptId: string; connectionId: string }; output: Principal | null };
   'auth.recordFailure': { input: { attemptId: string; connectionId: string }; output: null };
+  'directories.create': { input: { parentId: string | null; name: string }; output: CatalogDirectory };
+  'acl.replace': { input: { userId: string; rules: AccessRule[]; expectedAclVersion?: number }; output: PublicUser };
+  'catalog.roots': { input: CatalogActor; output: CatalogRoots };
+  'catalog.list': { input: CatalogActor & { dirId: string; cursor?: string; limit?: number }; output: CatalogPage };
+  'catalog.authorize': { input: CatalogActor & { resourceKind: 'directory' | 'file'; resourceId: string; action: Action }; output: CatalogAuthorization };
+  'tasks.beginUpload': { input: TaskActor & { clientOperationId: string; dirId: string; name: string; size: string; sha256: string }; output: TaskBeginResult };
+  'tasks.beginDownload': { input: TaskActor & { clientOperationId: string; fileId: string }; output: TaskBeginResult };
+  'tasks.get': { input: CatalogActor & { transferId: string }; output: TaskSnapshot };
+  'tasks.list': { input: CatalogActor & { cursor?: string; limit?: number }; output: TaskPage };
+  'tasks.ready': { input: TaskActor & { transferId: string }; output: TaskReadyResult };
+  'tasks.start': { input: TaskLeaseActor; output: TaskSnapshot };
+  'tasks.checkpoint': { input: TaskLeaseActor & { durableOffset: string; durablePrefixSha256: string }; output: TaskSnapshot };
+  'tasks.cancel': { input: TaskActor & { transferId: string; leaseEpoch?: string }; output: TaskSnapshot };
+  /** Internal coordinator only; never dispatch a client frame directly to this command. */
+  'tasks.terminate': { input: { transferId: string; connectionId: string; leaseEpoch: string; state: 'FAILED' | 'CANCELLED' | 'EXPIRED'; error: ErrorMetadata }; output: TaskSnapshot };
+  'tasks.cleanupComplete': { input: { transferId: string }; output: { releasedBytes: string } };
+  'tasks.recovery': { input: { cursor?: string; limit?: number }; output: TaskRecoveryPage };
+  'tasks.usage': { input: { userId: string }; output: TaskUsage };
   close: { input: Record<string, never>; output: null };
 }
 

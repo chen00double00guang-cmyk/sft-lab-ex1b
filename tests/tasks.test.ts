@@ -1,0 +1,409 @@
+import assert from 'node:assert/strict';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { after, before, test } from 'node:test';
+import { chmod, mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import Database from 'better-sqlite3';
+import { build } from 'esbuild';
+import { DatabaseClient } from '../apps/server/src/db/client.js';
+import type { CatalogActor, PasswordCredential, TaskActor, TaskRecoveryPage } from '../apps/server/src/db/types.js';
+import type { AccessRule } from '../packages/domain/src/access.js';
+import { createErrorMetadata, createSuccessMetadata } from '../packages/protocol/src/messages.js';
+import { EMPTY_SHA256, validateG2Response, type TaskSnapshot } from '../packages/protocol/src/transfer-messages.js';
+import { FrameFlag, MessageType } from '../packages/protocol/src/constants.js';
+import { encodeStrictJson } from '../packages/protocol/src/strict-json.js';
+
+let root: string, workerUrl: URL;
+const clients = new Set<DatabaseClient>();
+const secret = (): PasswordCredential => ({ algorithm: 'scrypt-v1', salt: randomBytes(16), hash: randomBytes(32) });
+const failed = createErrorMetadata({ code: 'CONNECTION_LOST', message: '连接已中断，请重新传输。', retryable: false });
+before(async () => {
+  await mkdir('.runtime', { recursive: true, mode: 0o700 }); root = await mkdtemp(resolve('.runtime/tasks-test-'));
+  const worker = join(root, 'database-worker.mjs');
+  await build({ entryPoints: ['apps/server/src/db/worker.ts'], outfile: worker, bundle: true, platform: 'node', format: 'esm', target: 'node24', packages: 'external' });
+  workerUrl = pathToFileURL(worker);
+});
+after(async () => { await Promise.all([...clients].map(client => client.terminate())); await rm(root, { recursive: true, force: true }); });
+function filename(name: string): string { return join(root, name, 'metadata.db'); }
+function clientFor(name: string): DatabaseClient { const client = new DatabaseClient(filename(name), { workerUrl }); clients.add(client); return client; }
+function rule(actor: CatalogActor, dirId: string): AccessRule { return { userId: actor.userId, resourceKind: 'directory', resourceId: dirId, actions: ['LIST', 'READ', 'WRITE'], effect: 'ALLOW', inherit: true }; }
+async function fixture(name: string, quotaBytes?: number): Promise<{ client: DatabaseClient; actor: TaskActor; dirId: string }> {
+  const client = clientFor(name);
+  const user = await client.call('users.create', { username: 'alice', credential: secret(), ...(quotaBytes === undefined ? {} : { quotaBytes }) });
+  const dir = await client.call('directories.create', { parentId: null, name: 'files' });
+  const actor = { userId: user.userId, expectedAuthVersion: 1, connectionId: randomUUID() };
+  await client.call('acl.replace', { userId: actor.userId, rules: [rule(actor, dir.dirId)] });
+  return { client, actor, dirId: dir.dirId };
+}
+function upload(actor: TaskActor, dirId: string, name: string, size = '10') {
+  return { ...actor, dirId, name, size, sha256: size === '0' ? EMPTY_SHA256 : 'a'.repeat(64), clientOperationId: randomUUID() };
+}
+function validateSnapshot(task: TaskSnapshot): void {
+  const metadata = { ...createSuccessMetadata(), task };
+  validateG2Response({ header: { type: MessageType.TASK_STATUS, flags: FrameFlag.RESPONSE, requestId: 1n,
+    transferId: Buffer.from(task.transferId.replaceAll('-', ''), 'hex'), offset: 0n, metadataLength: encodeStrictJson(metadata).byteLength, payloadLength: 0 },
+    metadata, payload: new Uint8Array() }, 'server');
+}
+async function start(client: DatabaseClient, actor: TaskActor, transferId: string) {
+  const ready = await client.call('tasks.ready', { ...actor, transferId });
+  const lease = { ...actor, transferId, leaseEpoch: ready.lease.leaseEpoch };
+  await client.call('tasks.start', lease); return lease;
+}
+function fileFixture(name: string, owner: string, dirId: string, size = '10'): string {
+  const db = new Database(filename(name)), id = randomUUID();
+  try {
+    db.prepare('INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(id, dirId, 'existing.bin', 'existing.bin', randomUUID(), '1', size,
+      size === '0' ? EMPTY_SHA256 : 'b'.repeat(64), owner, Date.now(), 'AVAILABLE');
+    return id;
+  } finally { db.close(); }
+}
+
+test('upload BEGIN is persistent, canonical and idempotent; it reserves once and only ready grants a lease', async () => {
+  const { client, actor, dirId } = await fixture('begin');
+  const input = upload(actor, dirId, 'e\u0301.txt');
+  const first = await client.call('tasks.beginUpload', input);
+  assert(first.created); assert.equal(first.task.state, 'PREPARING'); assert.equal(first.task.name, 'é.txt'); assert.equal(first.task.leaseEpoch, '0'); assert.equal(first.lease, null);
+  validateSnapshot(first.task);
+  assert.deepEqual(await client.call('tasks.beginUpload', { ...input, name: 'é.txt' }), { ...first, created: false });
+  const prepared = await client.call('tasks.ready', { ...actor, transferId: first.task.transferId });
+  assert.equal(prepared.task.state, 'READY'); assert.equal(prepared.lease.leaseEpoch, '1');
+  assert.deepEqual(await client.call('tasks.ready', { ...actor, transferId: first.task.transferId }), prepared);
+  const repeat = await client.call('tasks.beginUpload', input); assert.deepEqual(repeat.lease, prepared.lease); assert.equal(repeat.created, false);
+  assert.equal((await client.call('tasks.beginUpload', { ...input, connectionId: randomUUID() })).lease, null);
+  assert.equal((await client.call('tasks.usage', { userId: actor.userId })).reservedBytes, '10');
+  await assert.rejects(client.call('tasks.beginUpload', { ...input, size: '11' }), { code: 'IDEMPOTENCY_CONFLICT' });
+  await assert.rejects(client.call('tasks.beginDownload', { ...actor, clientOperationId: input.clientOperationId, fileId: randomUUID() }), { code: 'IDEMPOTENCY_CONFLICT' });
+  await client.close();
+  const restarted = clientFor('begin');
+  assert.equal((await restarted.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 1, transferId: first.task.transferId })).state, 'READY');
+  assert.equal((await restarted.call('tasks.beginUpload', input)).created, false);
+  await restarted.close();
+});
+
+test('name reservations exclude competing uploads and directory creation, with cancellation freeing only the logical name', async () => {
+  const { client, actor, dirId } = await fixture('name-reservation');
+  const first = await client.call('tasks.beginUpload', upload(actor, dirId, 'reserved'));
+  await assert.rejects(client.call('tasks.beginUpload', upload(actor, dirId, 'reserved')), { code: 'NAME_CONFLICT' });
+  await assert.rejects(client.call('directories.create', { parentId: dirId, name: 'reserved' }), { code: 'DB_CONFLICT' });
+  await client.call('directories.create', { parentId: dirId, name: 'directory' });
+  await assert.rejects(client.call('tasks.beginUpload', upload(actor, dirId, 'directory')), { code: 'NAME_CONFLICT' });
+  fileFixture('name-reservation', actor.userId, dirId);
+  await assert.rejects(client.call('tasks.beginUpload', upload(actor, dirId, 'existing.bin')), { code: 'NAME_CONFLICT' });
+  const cancelled = await client.call('tasks.cancel', { ...actor, transferId: first.task.transferId });
+  assert.equal(cancelled.state, 'CANCELLED'); validateSnapshot(cancelled);
+  assert.equal((await client.call('tasks.usage', { userId: actor.userId })).serviceCleanupBytes, '10');
+  await client.call('directories.create', { parentId: dirId, name: 'reserved' });
+  await client.close();
+});
+
+test('checkpoint requires current connection, epoch and state and persists only monotonically confirmed offsets', async () => {
+  const { client, actor, dirId } = await fixture('checkpoint');
+  const begun = await client.call('tasks.beginUpload', upload(actor, dirId, 'data'));
+  await assert.rejects(client.call('tasks.ready', { ...actor, connectionId: randomUUID(), transferId: begun.task.transferId }), { code: 'STALE_LEASE' });
+  const ready = await client.call('tasks.ready', { ...actor, transferId: begun.task.transferId });
+  const lease = { ...actor, transferId: begun.task.transferId, leaseEpoch: ready.lease.leaseEpoch };
+  const check = { ...lease, durableOffset: '5', durablePrefixSha256: 'c'.repeat(64) };
+  await assert.rejects(client.call('tasks.checkpoint', check), { code: 'BAD_STATE' });
+  await client.call('tasks.start', lease);
+  await assert.rejects(client.call('tasks.checkpoint', { ...check, connectionId: randomUUID() }), { code: 'STALE_LEASE' });
+  await assert.rejects(client.call('tasks.checkpoint', { ...check, leaseEpoch: '2' }), { code: 'STALE_LEASE' });
+  const durable = await client.call('tasks.checkpoint', check); validateSnapshot(durable); assert.equal(durable.durableOffset, '5');
+  assert.deepEqual(await client.call('tasks.checkpoint', check), durable);
+  await assert.rejects(client.call('tasks.checkpoint', { ...check, durableOffset: '4' }), { code: 'OFFSET_MISMATCH' });
+  await assert.rejects(client.call('tasks.checkpoint', { ...check, durableOffset: '11' }), { code: 'OFFSET_MISMATCH' });
+  await assert.rejects(client.call('tasks.checkpoint', { ...check, durablePrefixSha256: 'd'.repeat(64) }), { code: 'HASH_MISMATCH' });
+  const usage = await client.call('tasks.usage', { userId: actor.userId });
+  assert.equal(usage.serviceReservedBytes, '10'); assert.equal(usage.serviceRemainingBytes, '5');
+  await client.close();
+  const restarted = clientFor('checkpoint');
+  assert.deepEqual(await restarted.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 1, transferId: begun.task.transferId }), durable);
+  await restarted.close();
+});
+
+test('cancellation, failure and cleanup are idempotent and cannot revive a terminal task or release storage early', async () => {
+  const { client, actor, dirId } = await fixture('terminate');
+  const input = upload(actor, dirId, 'data'), begun = await client.call('tasks.beginUpload', input);
+  const lease = await start(client, actor, begun.task.transferId);
+  await assert.rejects(client.call('tasks.cleanupComplete', { transferId: begun.task.transferId }), { code: 'BAD_STATE' });
+  await assert.rejects(client.call('tasks.cancel', { ...actor, transferId: begun.task.transferId }), { code: 'STALE_LEASE' });
+  await assert.rejects(client.call('tasks.cancel', { ...lease, connectionId: randomUUID() }), { code: 'STALE_LEASE' });
+  const end = await client.call('tasks.cancel', lease); validateSnapshot(end);
+  assert.equal(end.state, 'CANCELLED'); assert.equal(end.expiresAtMs! - end.updatedAtMs, 7 * 86_400_000);
+  assert.deepEqual(await client.call('tasks.cancel', { ...actor, transferId: begun.task.transferId, connectionId: randomUUID() }), end);
+  const usage = await client.call('tasks.usage', { userId: actor.userId });
+  assert.equal(usage.reservedBytes, '0'); assert.equal(usage.serviceReservedBytes, '0'); assert.equal(usage.serviceCleanupBytes, '10');
+  assert.deepEqual(await client.call('tasks.cleanupComplete', { transferId: begun.task.transferId }), { releasedBytes: '10' });
+  assert.deepEqual(await client.call('tasks.cleanupComplete', { transferId: begun.task.transferId }), { releasedBytes: '0' });
+  assert.equal((await client.call('tasks.beginUpload', input)).task.state, 'CANCELLED');
+  await assert.rejects(client.call('tasks.start', lease), { code: 'STALE_LEASE' });
+  const replacement = await client.call('tasks.beginUpload', upload(actor, dirId, 'data'));
+  const fail = { transferId: replacement.task.transferId, connectionId: actor.connectionId, leaseEpoch: '0', state: 'FAILED' as const, error: failed };
+  await assert.rejects(client.call('tasks.terminate', { ...fail, connectionId: randomUUID() }), { code: 'STALE_LEASE' });
+  const failedTask = await client.call('tasks.terminate', fail);
+  assert.equal(failedTask.state, 'FAILED'); assert.deepEqual(await client.call('tasks.terminate', fail), failedTask);
+  await client.close();
+});
+
+test('downloads freeze the authorized file version, reserve no upload quota, and hide cross-user task IDs', async () => {
+  const { client, actor, dirId } = await fixture('download');
+  const fileId = fileFixture('download', actor.userId, dirId);
+  const input = { ...actor, clientOperationId: randomUUID(), fileId };
+  const result = await client.call('tasks.beginDownload', input); validateSnapshot(result.task);
+  assert.equal(result.task.direction, 'download'); if (result.task.direction === 'download') assert.equal(result.task.file.fileId, fileId);
+  assert.equal((await client.call('tasks.usage', { userId: actor.userId })).reservedBytes, '0');
+  const bob = await client.call('users.create', { username: 'bob', credential: secret() });
+  const other = { userId: bob.userId, expectedAuthVersion: 1, connectionId: randomUUID() };
+  for (const transferId of [result.task.transferId, randomUUID()]) {
+    await assert.rejects(client.call('tasks.get', { userId: other.userId, expectedAuthVersion: 1, transferId }), { code: 'RESOURCE_NOT_FOUND' });
+    await assert.rejects(client.call('tasks.cancel', { ...other, transferId }), { code: 'RESOURCE_NOT_FOUND' });
+  }
+  assert.deepEqual((await client.call('tasks.list', { userId: other.userId, expectedAuthVersion: 1 })).tasks, []);
+  await assert.rejects(client.call('tasks.beginDownload', { ...other, fileId, clientOperationId: randomUUID() }), { code: 'RESOURCE_NOT_FOUND' });
+  const lease = await start(client, actor, result.task.transferId);
+  const ended = await client.call('tasks.cancel', lease); validateSnapshot(ended);
+  assert.equal((await client.call('tasks.usage', { userId: actor.userId })).serviceCleanupBytes, '0');
+  await client.close();
+});
+
+test('account and ACL revocation terminate affected tasks in the same transaction and preserve unrelated grants', async () => {
+  const { client, actor, dirId } = await fixture('revoke');
+  const other = await client.call('directories.create', { parentId: null, name: 'other' });
+  await client.call('acl.replace', { userId: actor.userId, rules: [rule(actor, dirId), rule(actor, other.dirId)] });
+  const first = await client.call('tasks.beginUpload', upload(actor, dirId, 'first'));
+  const second = await client.call('tasks.beginUpload', upload(actor, other.dirId, 'second'));
+  await client.call('acl.replace', { userId: actor.userId, rules: [rule(actor, other.dirId)] });
+  assert.equal((await client.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 1, transferId: first.task.transferId })).state, 'FAILED');
+  assert.equal((await client.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 1, transferId: second.task.transferId })).state, 'PREPARING');
+  await client.call('users.setPassword', { userId: actor.userId, credential: secret() });
+  await assert.rejects(client.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 1, transferId: second.task.transferId }), { code: 'AUTH_REQUIRED' });
+  assert.equal((await client.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 2, transferId: second.task.transferId })).state, 'FAILED');
+  await client.close();
+});
+
+test('audit failure rolls back task reservation, checkpoint-independent terminal changes and security mutation together', async () => {
+  const { client, actor, dirId } = await fixture('audit');
+  const db = new Database(filename('audit'));
+  db.exec("CREATE TRIGGER fail_task_create BEFORE INSERT ON audit_events WHEN NEW.event='TASK_CREATED' BEGIN SELECT RAISE(ABORT,'injected'); END");
+  const input = upload(actor, dirId, 'reserved');
+  await assert.rejects(client.call('tasks.beginUpload', input), { code: 'DB_UNAVAILABLE' });
+  assert.equal((await client.call('tasks.usage', { userId: actor.userId })).reservedBytes, '0');
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM name_reservations').get() as { n: number }).n, 0);
+  db.exec('DROP TRIGGER fail_task_create');
+  const begun = await client.call('tasks.beginUpload', input);
+  db.exec("CREATE TRIGGER fail_task_end BEFORE INSERT ON audit_events WHEN NEW.event='TASK_TERMINATED' BEGIN SELECT RAISE(ABORT,'injected'); END");
+  await assert.rejects(client.call('users.setEnabled', { userId: actor.userId, enabled: false }), { code: 'DB_UNAVAILABLE' });
+  assert.equal((await client.call('users.get', { userId: actor.userId }))?.enabled, true);
+  assert.equal((await client.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 1, transferId: begun.task.transferId })).state, 'PREPARING');
+  await assert.rejects(client.call('acl.replace', { userId: actor.userId, rules: [] }), { code: 'DB_UNAVAILABLE' });
+  assert.equal((await client.call('catalog.roots', { userId: actor.userId, expectedAuthVersion: 1 })).roots.length, 1);
+  db.close(); await client.close();
+});
+
+test('user quota includes complete files and held uploads, while failed storage remains charged until cleanup', async () => {
+  const { client, actor, dirId } = await fixture('quota', 20);
+  fileFixture('quota', actor.userId, dirId, '10');
+  const begun = await client.call('tasks.beginUpload', upload(actor, dirId, 'new', '10'));
+  await assert.rejects(client.call('tasks.beginUpload', upload(actor, dirId, 'too-much', '1')), { code: 'QUOTA_EXCEEDED' });
+  const usage = await client.call('tasks.usage', { userId: actor.userId }); assert.equal(usage.usedBytes, '10'); assert.equal(usage.reservedBytes, '10');
+  await client.call('tasks.cancel', { ...actor, transferId: begun.task.transferId });
+  await client.call('tasks.beginUpload', upload(actor, dirId, 'replacement', '10'));
+  const after = await client.call('tasks.usage', { userId: actor.userId });
+  assert.equal(after.serviceCommittedBytes, '10'); assert.equal(after.serviceReservedBytes, '10'); assert.equal(after.serviceCleanupBytes, '10');
+  await client.close();
+});
+
+test('active task admission enforces four per user and 32 globally; replay does not use another slot', async () => {
+  const { client, actor, dirId } = await fixture('active-limit');
+  let first: ReturnType<typeof upload> | undefined;
+  for (let account = 0; account < 8; account++) {
+    let current = actor;
+    if (account > 0) {
+      const user = await client.call('users.create', { username: `user-${account}`, credential: secret() });
+      current = { userId: user.userId, expectedAuthVersion: 1, connectionId: randomUUID() };
+      await client.call('acl.replace', { userId: current.userId, rules: [rule(current, dirId)] });
+    }
+    for (let task = 0; task < 4; task++) {
+      const input = upload(current, dirId, `file-${account}-${task}`, '0'); first ??= input;
+      await client.call('tasks.beginUpload', input);
+    }
+    await assert.rejects(client.call('tasks.beginUpload', upload(current, dirId, `extra-${account}`, '0')), { code: 'TASK_LIMIT' });
+  }
+  assert.equal((await client.call('tasks.beginUpload', first!)).created, false);
+  const extra = await client.call('users.create', { username: 'extra', credential: secret() });
+  const extraActor = { userId: extra.userId, expectedAuthVersion: 1, connectionId: randomUUID() };
+  await client.call('acl.replace', { userId: extra.userId, rules: [rule(extraActor, dirId)] });
+  await assert.rejects(client.call('tasks.beginUpload', upload(extraActor, dirId, 'global-extra', '0')), { code: 'TASK_LIMIT' });
+  await client.close();
+});
+
+test('unfinished task admission enforces 20 per user and 200 globally including zero-byte cleanup debt', async () => {
+  const { client, actor, dirId } = await fixture('unfinished-limit');
+  const db = new Database(filename('unfinished-limit'));
+  const detach = db.prepare("UPDATE transfers SET state='INTERRUPTED',connection_id=NULL WHERE id=?");
+  let first: { input: ReturnType<typeof upload>; id: string } | undefined;
+  try {
+    for (let account = 0; account < 10; account++) {
+      let current = actor;
+      if (account > 0) {
+        const user = await client.call('users.create', { username: `user-${account}`, credential: secret() });
+        current = { userId: user.userId, expectedAuthVersion: 1, connectionId: randomUUID() };
+        await client.call('acl.replace', { userId: current.userId, rules: [rule(current, dirId)] });
+      }
+      for (let task = 0; task < 20; task++) {
+        const input = upload(current, dirId, `file-${account}-${task}`, '0');
+        const begun = await client.call('tasks.beginUpload', input);
+        first ??= { input, id: begun.task.transferId };
+        // A persisted interrupted fixture exercises admission without introducing a P1 resume API.
+        detach.run(begun.task.transferId);
+      }
+      await assert.rejects(client.call('tasks.beginUpload', upload(current, dirId, `extra-${account}`, '0')), { code: 'TASK_LIMIT' });
+    }
+    assert.equal((await client.call('tasks.beginUpload', first!.input)).created, false);
+    const extra = await client.call('users.create', { username: 'extra', credential: secret() });
+    const extraActor = { userId: extra.userId, expectedAuthVersion: 1, connectionId: randomUUID() };
+    await client.call('acl.replace', { userId: extra.userId, rules: [rule(extraActor, dirId)] });
+    const attempt = upload(extraActor, dirId, 'global-extra', '0');
+    await assert.rejects(client.call('tasks.beginUpload', attempt), { code: 'TASK_LIMIT' });
+    await client.call('tasks.cancel', { ...actor, transferId: first!.id });
+    assert.equal((await client.call('tasks.usage', { userId: actor.userId })).serviceCleanupBytes, '0');
+    await assert.rejects(client.call('tasks.beginUpload', attempt), { code: 'TASK_LIMIT' });
+    await assert.rejects(client.call('tasks.beginUpload', upload(actor, dirId, 'user-extra', '0')), { code: 'TASK_LIMIT' });
+    await client.call('tasks.cleanupComplete', { transferId: first!.id });
+    assert((await client.call('tasks.beginUpload', attempt)).created);
+  } finally { db.close(); await client.close(); }
+});
+
+test('P0 restart recovery preserves leases for checked termination and pages cleanup until confirmed', async () => {
+  const { client, actor, dirId } = await fixture('recovery');
+  const ready = await client.call('tasks.beginUpload', upload(actor, dirId, 'ready'));
+  await client.call('tasks.ready', { ...actor, transferId: ready.task.transferId });
+  const transferring = await client.call('tasks.beginUpload', upload(actor, dirId, 'transferring'));
+  const lease = await start(client, actor, transferring.task.transferId);
+  await client.call('tasks.checkpoint', { ...lease, durableOffset: '5', durablePrefixSha256: 'c'.repeat(64) });
+  const download = await client.call('tasks.beginDownload', { ...actor, clientOperationId: randomUUID(),
+    fileId: fileFixture('recovery', actor.userId, dirId) });
+  const before = await client.call('tasks.recovery', { limit: 1 }); assert(before.nextCursor);
+  await client.close();
+  const restarted = clientFor('recovery');
+  await assert.rejects(restarted.call('tasks.recovery', { cursor: before.nextCursor }), { code: 'CURSOR_INVALID' });
+  const recovered = new Set<string>(); let cursor: string | undefined;
+  do {
+    const page: TaskRecoveryPage = await restarted.call('tasks.recovery', { limit: 1, ...(cursor ? { cursor } : {}) });
+    for (const record of page.tasks) {
+      assert.equal(record.connectionId, actor.connectionId); assert.equal(record.cleanupPending, false);
+      assert(['PREPARING', 'READY', 'TRANSFERRING'].includes(record.task.state));
+      if (record.task.transferId === transferring.task.transferId) assert.equal(record.task.durableOffset, '5');
+      const ended = await restarted.call('tasks.terminate', { transferId: record.task.transferId, connectionId: record.connectionId!,
+        leaseEpoch: record.task.leaseEpoch, state: 'FAILED', error: failed });
+      validateSnapshot(ended); assert.equal(ended.state, 'FAILED'); assert.equal(ended.leaseEpoch, record.task.leaseEpoch);
+      assert(!recovered.has(ended.transferId)); recovered.add(ended.transferId);
+    }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  assert.deepEqual(recovered, new Set([ready.task.transferId, transferring.task.transferId, download.task.transferId]));
+  assert.equal((await restarted.call('tasks.usage', { userId: actor.userId })).serviceCleanupBytes, '20');
+  await restarted.call('directories.create', { parentId: dirId, name: 'ready' });
+  const cleaned = new Set<string>(); cursor = undefined;
+  do {
+    const page: TaskRecoveryPage = await restarted.call('tasks.recovery', { limit: 1, ...(cursor ? { cursor } : {}) });
+    for (const record of page.tasks) {
+      assert.equal(record.cleanupPending, true); assert.equal(record.connectionId, null);
+      assert.equal(record.task.state, 'FAILED'); assert(!cleaned.has(record.task.transferId));
+      cleaned.add(record.task.transferId);
+      await restarted.call('tasks.cleanupComplete', { transferId: record.task.transferId });
+    }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  assert.deepEqual(cleaned, new Set([ready.task.transferId, transferring.task.transferId]));
+  assert.deepEqual(await restarted.call('tasks.recovery', {}), { tasks: [], nextCursor: null });
+  assert.equal((await restarted.call('tasks.usage', { userId: actor.userId })).serviceCleanupBytes, '0');
+  await restarted.close();
+});
+
+test('32 GiB service commitment includes cleanup debt and never counts confirmed bytes twice', async () => {
+  const { client, actor, dirId } = await fixture('service-quota');
+  let first: { actor: TaskActor; id: string } | undefined;
+  for (let account = 0; account < 4; account++) {
+    let current = actor;
+    if (account > 0) {
+      const user = await client.call('users.create', { username: `user-${account}`, credential: secret() });
+      current = { userId: user.userId, expectedAuthVersion: 1, connectionId: randomUUID() };
+      await client.call('acl.replace', { userId: current.userId, rules: [rule(current, dirId)] });
+    }
+    for (let i = 0; i < 4; i++) {
+      const task = await client.call('tasks.beginUpload', upload(current, dirId, `file-${account}-${i}`, String(2 * 1024 ** 3)));
+      first ??= { actor: current, id: task.task.transferId };
+    }
+  }
+  const extra = await client.call('users.create', { username: 'extra', credential: secret() });
+  const extraActor = { userId: extra.userId, expectedAuthVersion: 1, connectionId: randomUUID() };
+  await client.call('acl.replace', { userId: extra.userId, rules: [rule(extraActor, dirId)] });
+  const request = upload(extraActor, dirId, 'too-much', '1');
+  await assert.rejects(client.call('tasks.beginUpload', request), { code: 'STORAGE_BUDGET_EXCEEDED' });
+  await client.call('tasks.cancel', { ...first!.actor, transferId: first!.id });
+  await assert.rejects(client.call('tasks.beginUpload', request), { code: 'STORAGE_BUDGET_EXCEEDED' });
+  await client.call('tasks.cleanupComplete', { transferId: first!.id });
+  assert((await client.call('tasks.beginUpload', request)).created);
+  await client.close();
+});
+
+test('task pages include only owned snapshots, fit full JSON and use bound cursors; recovery retains cleanup debt', async () => {
+  const { client, actor, dirId } = await fixture('pages');
+  const ids: string[] = [];
+  for (let i = 0; i < 25; i++) {
+    const result = await client.call('tasks.beginUpload', upload(actor, dirId, '"'.repeat(250) + String(i), '0'));
+    ids.push(result.task.transferId); await client.call('tasks.cancel', { ...actor, transferId: result.task.transferId });
+    if (i < 10) await client.call('tasks.cleanupComplete', { transferId: result.task.transferId });
+  }
+  const seen = new Set<string>(); let cursor: string | undefined, firstCursor: string | null = null;
+  do {
+    const page = await client.call('tasks.list', { userId: actor.userId, expectedAuthVersion: 1, ...(cursor ? { cursor } : {}) });
+    firstCursor ??= page.nextCursor;
+    assert(page.tasks.length <= 20); assert(encodeStrictJson({ ...createSuccessMetadata('"'.repeat(512)), ...page }).byteLength <= 16 * 1024);
+    for (const task of page.tasks) { validateSnapshot(task); assert(!seen.has(task.transferId)); seen.add(task.transferId); }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  assert.deepEqual(seen, new Set(ids)); assert(firstCursor);
+  const other = await client.call('users.create', { username: 'other', credential: secret() });
+  await assert.rejects(client.call('tasks.list', { userId: other.userId, expectedAuthVersion: 1, cursor: firstCursor }), { code: 'CURSOR_INVALID' });
+  await assert.rejects(client.call('tasks.recovery', { cursor: firstCursor }), { code: 'CURSOR_INVALID' });
+  const altered = `${firstCursor[0] === 'A' ? 'B' : 'A'}${firstCursor.slice(1)}`;
+  await assert.rejects(client.call('tasks.list', { userId: actor.userId, expectedAuthVersion: 1, cursor: altered }), { code: 'CURSOR_INVALID' });
+  await client.call('acl.replace', { userId: actor.userId, rules: [rule(actor, dirId)] });
+  await assert.rejects(client.call('tasks.list', { userId: actor.userId, expectedAuthVersion: 1, cursor: firstCursor }), { code: 'CURSOR_EXPIRED' });
+  const recovery = await client.call('tasks.recovery', { limit: 1 });
+  assert.equal(recovery.tasks[0]?.cleanupPending, true); assert.equal(recovery.tasks[0]?.connectionId, null);
+  await client.call('tasks.cleanupComplete', { transferId: recovery.tasks[0]!.task.transferId });
+  assert.notEqual((await client.call('tasks.recovery', { limit: 1 })).tasks[0]?.task.transferId, recovery.tasks[0]!.task.transferId);
+  await client.close();
+});
+
+test('v2 upgrades to schema 3 after a verified private backup without changing catalog grants', async () => {
+  const { client, actor, dirId } = await fixture('v2'); await client.close();
+  const db = new Database(filename('v2'));
+  db.exec('DROP TRIGGER directory_reserved_name; DROP TRIGGER directory_rename_reserved_name; DROP TABLE name_reservations; DROP TABLE transfers; DROP INDEX file_owner_usage; PRAGMA user_version=2;');
+  db.close(); await chmod(filename('v2'), 0o600);
+  const next = clientFor('v2'); assert.equal((await next.call('health', {})).schemaVersion, 3);
+  assert.equal((await next.call('catalog.roots', { userId: actor.userId, expectedAuthVersion: 1 })).roots[0]?.dirId, dirId);
+  const backups = (await readdir(join(root, 'v2'))).filter(file => file.includes('.pre-v3-') && file.endsWith('.bak'));
+  assert.equal(backups.length, 1); const backup = join(root, 'v2', backups[0]!);
+  assert.equal((await stat(backup)).mode & 0o777, 0o600);
+  const old = new Database(backup, { readonly: true }); assert.equal(old.pragma('user_version', { simple: true }), 2); old.close();
+  await next.close();
+});
+
+test('invalid task inputs fail before allocation and empty tasks have valid snapshots', async () => {
+  const { client, actor, dirId } = await fixture('inputs');
+  const base = upload(actor, dirId, 'input');
+  for (const size of ['-1', '01', '2147483649', '18446744073709551616']) {
+    await assert.rejects(client.call('tasks.beginUpload', { ...base, size }), { code: 'DB_BAD_REQUEST' });
+  }
+  await assert.rejects(client.call('tasks.beginUpload', { ...base, size: '0' }), { code: 'DB_BAD_REQUEST' });
+  await assert.rejects(client.call('tasks.beginUpload', { ...base, name: '../escape' }), { code: 'DB_BAD_REQUEST' });
+  await assert.rejects(client.call('tasks.beginUpload', { ...base, expectedAuthVersion: 2 }), { code: 'AUTH_REQUIRED' });
+  const empty = await client.call('tasks.beginUpload', upload(actor, dirId, 'empty', '0')); validateSnapshot(empty.task);
+  const lease = await start(client, actor, empty.task.transferId);
+  validateSnapshot(await client.call('tasks.checkpoint', { ...lease, durableOffset: '0', durablePrefixSha256: EMPTY_SHA256 }));
+  await client.close();
+});

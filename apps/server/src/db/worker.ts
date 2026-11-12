@@ -8,7 +8,7 @@ const data: unknown = workerData;
 if (!data || typeof data !== 'object' || !('path' in data) || typeof data.path !== 'string') throw new Error('Invalid database configuration');
 let store: MetadataStore;
 try {
-  store = new MetadataStore(data.path);
+  store = await MetadataStore.open(data.path);
   port.postMessage({ ready: true });
   port.on('message', (value: unknown) => {
     if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'number' || !Number.isSafeInteger(value.id) || value.id < 1 || !('command' in value) || !('input' in value) || Object.keys(value).length !== 3) {
