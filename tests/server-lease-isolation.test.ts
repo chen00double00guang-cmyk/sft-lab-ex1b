@@ -33,6 +33,7 @@ interface DownloadRuntime {
   sent: number; durable: number; seenDurable: number; seenHash: string; limit: number; windowSeen: boolean;
   permitted: boolean; responseReady: boolean; announced: boolean; stopping: boolean; admitted: boolean; detached: boolean; finishSent: boolean; lastProgressAt: number;
   lane: Promise<void>; preparing: Promise<void> | null; pumping: Promise<void> | null; retiring: Promise<void> | null;
+  finishExchange: Promise<void> | null;
   decision: Promise<void> | null; disconnect(): void;
 }
 interface DownloadView {
@@ -153,7 +154,7 @@ async function replaceDownload(f: Fixture, old: DownloadRuntime, epoch: string):
   const value: DownloadRuntime = { ...old, creditId: randomUUID(), admitted: true,
     file: await f.files.openObject(old.task.file.objectId), controller: new AbortController(),
     actor: { ...old.actor, leaseEpoch: epoch }, task: { ...old.task, leaseEpoch: epoch }, stopping: false, detached: false,
-    hash: old.hash.copy(), points: new Map(old.points), preparing: null, pumping: null, retiring: null,
+    hash: old.hash.copy(), points: new Map(old.points), preparing: null, pumping: null, retiring: null, finishExchange: null,
     decision: null, lane: Promise.resolve(), disconnect: () => {} };
   f.view.credit.admit(value.creditId, value.actor.connectionId, value.actor.userId);
   assert.equal(f.view.credit.reserve(value.creditId, 257), true); f.downloads.downloads.set(value.task.transferId, value);
@@ -230,7 +231,7 @@ test('late download retire closes only its descriptor and preserves replacement 
   const file = await f.files.openObject(old.task.file.objectId), newController = new AbortController(); let oldCloses = 0;
   const replacement: DownloadRuntime = { ...old, creditId: newCredit, admitted: true, detached: false, file, controller: newController,
     actor: { ...old.actor, leaseEpoch: '2' }, task: { ...old.task, leaseEpoch: '2' }, stopping: false,
-    preparing: null, pumping: null, retiring: null, decision: null, lane: Promise.resolve(), points: new Map(),
+    preparing: null, pumping: null, retiring: null, finishExchange: null, decision: null, lane: Promise.resolve(), points: new Map(),
     hash: createHash('sha256'), disconnect: () => newController.abort() };
   assert.equal(f.view.credit.reserve(old.creditId ?? old.task.transferId, 113), true);
   oldFile.close = async () => { oldCloses++; entered.resolve(); await proceed.promise; await originalClose(); };
@@ -389,15 +390,15 @@ test('late download FINISH protocol error and failed stop cannot close the repla
   try {
     await f.coordinator.event(f.peer, transferEvent(MessageType.WINDOW, { leaseEpoch: old.actor.leaseEpoch, sendLimit: old.task.size }, old.task.transferId));
     await entered.promise; assert.equal(old.task.state, 'AWAITING_RECEIPT'); assert.equal(old.file, null);
-    const pumping = old.pumping, current = await replaceDownload(f, old, '2'); values.push(current); const emitted = f.events.length;
-    proceed.resolve(); await pumping; await old.retiring;
+    const exchange = old.finishExchange, current = await replaceDownload(f, old, '2'); values.push(current); const emitted = f.events.length;
+    proceed.resolve(); await exchange; await old.retiring;
     assert.equal(finishes, 1); assert.equal(f.peer.wire.signal.aborted, false); assert.equal(current.controller.signal.aborted, false);
     assert.equal(f.downloads.downloads.get(old.task.transferId) === current, true);
     assert.deepEqual(f.view.credit.stats(), { activeTasks: 1, reservedBytes: 257, connections: 1, users: 1 });
     assert.equal(f.events.length, emitted); assert.deepEqual(f.logs, [['DOWNLOAD_STOP_FAILED', 'DB_QUEUE_FULL']]);
     const output = Buffer.alloc(f.content.length); assert(current.file); await current.file.read(output, 0, output.length, 0); assert.deepEqual(output, f.content);
   } finally {
-    proceed.resolve(); await old.pumping; await old.retiring;
+    proceed.resolve(); await old.finishExchange; await old.retiring;
     f.peer.wire.request = request; f.db.call = call; await forgetDownloads(f, values);
   }
 });

@@ -6,6 +6,8 @@ export interface TransferPeer {
   connectionId: string;
   wire: WireConnection;
   principal(): Principal | null;
+  /** True only after both endpoints explicitly negotiated resume. */
+  resume?: boolean;
 }
 export const terminal = (task: TaskSnapshot): boolean => ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'].includes(task.state);
 export const bytes = (id: string): Buffer => Buffer.from(id.replaceAll('-', ''), 'hex');
@@ -31,3 +33,12 @@ export function transferError(code: string) {
   return createErrorMetadata({ code, message: messages[code] ?? '任务未完成，请检查状态后重试。',
     retryable: ['TASK_LIMIT', 'DB_QUEUE_FULL', 'HASH_QUEUE_FULL'].includes(code) });
 }
+
+/** Abort reasons are transport facts; authentication/protocol rejection must stay terminal. */
+export function disconnectCode(peer: TransferPeer): string {
+  return codeOf(peer.wire.signal.reason) === 'TRANSFER_FAILED' ? 'CONNECTION_CLOSED' : codeOf(peer.wire.signal.reason);
+}
+export const interruption = (code: string): boolean => ['CONNECTION_CLOSED', 'SOCKET_CLOSED', 'SOCKET_ERROR', 'PEER_ENDED',
+  'WRITE_FAILED', 'WRITE_TIMEOUT', 'READ_FAILED', 'HEARTBEAT_TIMEOUT', 'SERVER_SHUTDOWN', 'TRANSFER_TIMEOUT'].includes(code);
+export const uncertain = (code: string): boolean => ['DB_BUSY', 'DB_QUEUE_FULL', 'DB_UNAVAILABLE', 'EIO', 'ENOSPC',
+  'STORAGE_UNAVAILABLE', 'HASH_TIMEOUT', 'HASH_QUEUE_FULL'].includes(code);

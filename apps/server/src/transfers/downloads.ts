@@ -6,26 +6,30 @@ import { DatabaseError, type TaskActor, type TaskLeaseActor } from '../db/types.
 import { CreditLedger } from '../../../../packages/domain/src/credits.js';
 import { LIMITS } from '../../../../packages/domain/src/limits.js';
 import { MessageType, ProtocolError, EMPTY_SHA256, createSuccessMetadata, validateG2Event, validateG2Response,
-  type DownloadBeginRequestMetadata, type DownloadTaskSnapshot, type Frame, type ReceiptProof, type TaskSnapshot } from '../../../../packages/protocol/src/index.js';
+  type PauseRequestMetadata, type DownloadBeginRequestMetadata, type DownloadTaskSnapshot, type Frame, type ReceiptProof, type TaskSnapshot } from '../../../../packages/protocol/src/index.js';
 import { HashPool } from '../../../../packages/storage/src/hash-pool.js';
 import { ServerFiles, type FileIdentity } from '../../../../packages/storage/src/server-files.js';
-import { bytes, codeOf, idOf, leaseKey, terminal, transferError, type TransferPeer } from './common.js';
+import { bytes, codeOf, disconnectCode, interruption, uncertain, idOf, leaseKey, terminal, transferError, type TransferPeer } from './common.js';
 
 interface Point { hash: string; written: Promise<void> }
 interface Download {
   peer: TransferPeer; actor: TaskLeaseActor; task: DownloadTaskSnapshot; controller: AbortController;
-  readonly creditId: string;
+  readonly creditId: string; readonly resumable: boolean;
+  pausing: boolean; pauseReady: boolean; pauseDeadline: number | null;
+  pausePromise: Promise<void> | null; confirmPoint: { offset: number; hash: string } | null; confirmPromise: Promise<void> | null;
+  interrupting: Promise<void> | null; persistenceFailure: unknown; fileClose: Promise<void> | null;
   file: FileHandle | null; identity: FileIdentity | null; hash: Hash; points: Map<number, Point>;
   sent: number; durable: number; seenDurable: number; seenHash: string; limit: number; windowSeen: boolean;
   permitted: boolean; responseReady: boolean; announced: boolean; stopping: boolean; admitted: boolean; detached: boolean; finishSent: boolean; lastProgressAt: number;
   lane: Promise<void>; preparing: Promise<void> | null; pumping: Promise<void> | null; retiring: Promise<void> | null;
+  finishExchange: Promise<void> | null;
   decision: Promise<void> | null; disconnect(): void;
 }
 interface Retired { actor: TaskLeaseActor; sent: number; seenDurable: number; seenHash: string; limit: number; size: number;
   points: Map<number, Point>; expiresAt: number }
 export interface DownloadCoordinatorOptions {
   database: DatabaseClient; files: ServerFiles; hashes: HashPool; credit: CreditLedger;
-  log?(event: string, code: string): void;
+  enableResume?: boolean; log?(event: string, code: string): void;
 }
 function downloadTask(task: TaskSnapshot): DownloadTaskSnapshot {
   if (task.direction !== 'download') throw new DatabaseError('BAD_STATE');
@@ -41,17 +45,20 @@ export class DownloadCoordinator {
   private readonly downloads = new Map<string, Download>();
   private readonly retired = new Map<string, Retired>();
   private readonly pending = new Set<Promise<void>>();
+  private readonly beginnings = new Set<Promise<void>>();
+  private drainPromise: Promise<void> | null = null;
   private readonly db: DatabaseClient;
   private readonly files: ServerFiles;
   private readonly hashes: HashPool;
   private readonly credit: CreditLedger;
   private readonly log: (event: string, code: string) => void;
   private readonly chunkBytes: number;
+  private readonly enableResume: boolean;
   private closing = false;
   private checking = false;
   private closePromise: Promise<void> | null = null;
   constructor(options: DownloadCoordinatorOptions) {
-    this.db = options.database; this.files = options.files; this.hashes = options.hashes;
+    this.enableResume = options.enableResume === true; this.db = options.database; this.files = options.files; this.hashes = options.hashes;
     this.chunkBytes = Math.min(64 * 1024, this.db.resources.maxPayloadBytes);
     this.credit = options.credit; this.log = options.log ?? (() => {});
   }
@@ -77,11 +84,12 @@ export class DownloadCoordinator {
     const result = value.lane.then(operation); value.lane = result.then(() => {}, () => {}); return result;
   }
   begin(peer: TransferPeer, frame: Frame, metadata: DownloadBeginRequestMetadata): Promise<void> {
-    return this.track(this.beginOnce(peer, frame, metadata));
+    const job = this.track(this.beginOnce(peer, frame, metadata));
+    this.beginnings.add(job); void job.finally(() => this.beginnings.delete(job)).catch(() => {}); return job;
   }
   private async beginOnce(peer: TransferPeer, frame: Frame, metadata: DownloadBeginRequestMetadata): Promise<void> {
     const actor = this.actor(peer);
-    const result = await this.db.call('tasks.beginDownload', { ...actor, ...metadata });
+    const result = await this.db.call('tasks.beginDownload', { ...actor, ...metadata, resumable: this.enableResume && peer.resume === true });
     const task = downloadTask(result.task);
     if (!result.created) {
       const value = this.downloads.get(task.transferId);
@@ -94,12 +102,13 @@ export class DownloadCoordinator {
       } else await response;
       return;
     }
-    const value: Download = { peer, actor: { ...actor, transferId: task.transferId, leaseEpoch: '0' }, task, creditId: randomUUID(),
+    const value: Download = { peer, actor: { ...actor, transferId: task.transferId, leaseEpoch: '0' }, task, creditId: randomUUID(), resumable: this.enableResume && peer.resume === true,
+      pausing: false, pauseReady: false, pauseDeadline: null, pausePromise: null, confirmPoint: null, confirmPromise: null, interrupting: null, persistenceFailure: null, fileClose: null,
       controller: new AbortController(), file: null, identity: null, hash: createHash('sha256'), points: new Map(),
       sent: 0, durable: 0, seenDurable: 0, seenHash: EMPTY_SHA256, limit: 0, windowSeen: false,
       permitted: false, responseReady: false, announced: false, stopping: false, admitted: false, detached: false, finishSent: false, lastProgressAt: performance.now(),
-      lane: Promise.resolve(), preparing: null, pumping: null, retiring: null, decision: null,
-      disconnect: () => { void this.stop(value, 'CONNECTION_CLOSED', true).catch(error => this.log('DOWNLOAD_STOP_FAILED', codeOf(error))); } };
+      lane: Promise.resolve(), preparing: null, pumping: null, retiring: null, finishExchange: null, decision: null,
+      disconnect: () => { void this.stop(value, disconnectCode(peer), true).catch(error => this.log('DOWNLOAD_STOP_FAILED', codeOf(error))); } };
     this.downloads.set(task.transferId, value); peer.wire.signal.addEventListener('abort', value.disconnect, { once: true });
     try {
       this.actor(peer); this.credit.admit(value.creditId, actor.connectionId, actor.userId); value.admitted = true;
@@ -108,7 +117,7 @@ export class DownloadCoordinator {
       value.announced = true; await response;
       if (value.stopping) return;
       value.preparing = this.track(this.prepare(value));
-    } catch (error) { await this.stop(value, codeOf(error)); if (!value.announced) throw error; }
+    } catch (error) { await this.stop(value, peer.wire.signal.aborted ? disconnectCode(peer) : this.closing ? 'SERVER_SHUTDOWN' : codeOf(error)); if (!value.announced) throw error; }
   }
   private async prepare(value: Download): Promise<void> {
     try {
@@ -122,11 +131,13 @@ export class DownloadCoordinator {
         if (value.stopping) return;
         this.actor(value.peer);
         const ready = await this.db.call('tasks.ready', { ...this.catalogActor(value.actor), connectionId: value.actor.connectionId, transferId: value.task.transferId });
-        value.task = downloadTask(ready.task); value.actor.leaseEpoch = ready.lease.leaseEpoch;
-        if (!value.stopping) value.task = downloadTask(await this.db.call('tasks.start', value.actor));
+        this.remember(value, ready.task); value.actor.leaseEpoch = ready.lease.leaseEpoch;
+        if (!value.stopping) this.remember(value, await this.db.call('tasks.start', value.actor));
       });
       if (!value.stopping) await this.notify(value);
-    } catch (error) { await this.stop(value, codeOf(error)); }
+    } catch (error) {
+      if (!(value.stopping && codeOf(error) === 'HASH_ABORTED')) await this.stop(value, codeOf(error));
+    }
   }
 
   /** Validation/seenDurable advance cannot yield: the next WINDOW may arrive before SQLite commits. */
@@ -142,7 +153,7 @@ export class DownloadCoordinator {
       if (!Number.isSafeInteger(limit) || limit < value.limit || limit > Number(value.task.size)
         || limit > value.seenDurable + LIMITS.taskWindowBytes) throw new ProtocolError('BAD_FRAME', 'Invalid download window');
       value.limit = limit; value.windowSeen = true;
-      if (!value.stopping) this.kick(value);
+      if (!value.stopping && !value.pausing) this.kick(value);
       return Promise.resolve();
     }
     const offset = Number(frame.header.offset), hash = message.metadata.durablePrefixSha256;
@@ -156,12 +167,12 @@ export class DownloadCoordinator {
     if (value.stopping) return Promise.resolve();
     const job = this.enqueue(value, async () => {
       await point.written;
-      if (value.stopping || terminal(value.task)) return;
-      value.task = downloadTask(await this.db.call('tasks.checkpoint', { ...value.actor, durableOffset: String(offset), durablePrefixSha256: hash }));
+      if ((value.stopping && !value.pausing) || terminal(value.task)) return;
+      this.remember(value, await this.db.call('tasks.checkpoint', { ...value.actor, durableOffset: String(offset), durablePrefixSha256: hash }));
       if (value.admitted) this.credit.release(value.creditId, offset - value.durable);
       value.durable = offset; value.lastProgressAt = performance.now();
       this.releaseAcknowledged(value);
-    }).then(() => { this.kickAll(); }, error => this.stop(value, codeOf(error)));
+    }).then(() => { this.kickAll(); }, error => { value.persistenceFailure ??= error; return this.stop(value, codeOf(error)); });
     return this.track(job);
   }
   private retiredEvent(peer: TransferPeer, frame: Frame): Promise<void> {
@@ -187,12 +198,12 @@ export class DownloadCoordinator {
   }
   private kickAll(): void { for (const value of this.downloads.values()) this.kick(value); }
   private kick(value: Download): void {
-    if (this.downloads.get(value.task.transferId) !== value || value.pumping || value.stopping
+    if (this.downloads.get(value.task.transferId) !== value || value.pumping || value.stopping || value.pausing
       || !value.responseReady || !value.windowSeen || value.task.state !== 'TRANSFERRING') return;
     value.pumping = this.track(this.pump(value).finally(() => {
       value.pumping = null;
-      if (value.stopping || value.task.state === 'AWAITING_RECEIPT') this.retire(value);
-      else if (this.downloads.get(value.task.transferId) === value && value.sent < Number(value.task.size)
+      if ((value.stopping && !value.interrupting) || value.task.state === 'AWAITING_RECEIPT') this.retire(value);
+      else if (!value.pausing && this.downloads.get(value.task.transferId) === value && value.sent < Number(value.task.size)
         && value.sent + Math.min(this.chunkBytes, Number(value.task.size) - value.sent) <= value.limit
         && value.admitted && this.credit.available(value.creditId) >= Math.min(this.chunkBytes, Number(value.task.size) - value.sent)) this.kick(value);
     }));
@@ -201,18 +212,18 @@ export class DownloadCoordinator {
     this.owned(value.actor, value.peer, value.actor.leaseEpoch);
     const actor = this.catalogActor(value.actor);
     const task = downloadTask(await this.db.call('tasks.get', { ...actor, transferId: value.task.transferId }));
-    if (terminal(task)) throw new DatabaseError(task.error?.code ?? 'BAD_STATE');
+    if (terminal(task)) { this.remember(value, task); throw new DatabaseError('TERMINAL'); }
     if (task.expiresAtMs !== null && task.expiresAtMs <= Date.now()) throw new DatabaseError('TASK_EXPIRED');
     await this.db.call('catalog.authorize', { ...actor, resourceKind: 'file', resourceId: value.task.file.fileId, action: 'READ' });
   }
   private async pump(value: Download): Promise<void> {
     try {
-      while (!value.stopping && value.sent < Number(value.task.size)) {
+      while (!value.stopping && !value.pausing && value.sent < Number(value.task.size)) {
         const count = Math.min(this.chunkBytes, Number(value.task.size) - value.sent);
         if (value.sent + count > value.limit || !value.admitted || !this.credit.reserve(value.creditId, count)) return;
         // Recheck on every chunk, bounding post-revocation reads to at most 64 KiB.
         await this.current(value);
-        if (value.stopping) return;
+        if (value.stopping || value.pausing) return;
         const buffer = Buffer.allocUnsafe(count);
         try {
           let read = 0;
@@ -221,7 +232,7 @@ export class DownloadCoordinator {
             if (!result.bytesRead) throw new DatabaseError('SIZE_MISMATCH');
             read += result.bytesRead;
           }
-          if (value.stopping) return;
+          if (value.stopping || value.pausing) return;
           const offset = value.sent; value.hash.update(buffer); value.sent += count;
           const point: Point = { hash: value.hash.copy().digest('hex'), written: Promise.resolve() };
           value.points.set(value.sent, point);
@@ -230,36 +241,109 @@ export class DownloadCoordinator {
           await point.written; value.lastProgressAt = performance.now();
         } finally { buffer.fill(0); }
       }
-      if (!value.stopping && value.sent === Number(value.task.size)) await this.finish(value);
+      if (!value.stopping && !value.pausing && value.sent === Number(value.task.size)) await this.finish(value);
     } catch (error) { await this.stop(value, codeOf(error), value.peer.wire.signal.aborted); }
   }
   private async finish(value: Download): Promise<void> {
-    if (value.finishSent || value.stopping) return;
+    if (value.finishSent || value.stopping || value.pausing) return;
     await this.current(value);
     if (value.hash.copy().digest('hex') !== value.task.sha256) throw new DatabaseError('HASH_MISMATCH');
     checkIdentity(await value.file!.stat({ bigint: true }), value.identity!);
     const path = await this.files.openObject(value.task.file.objectId);
     try { checkIdentity(await path.stat({ bigint: true }), value.identity!); } finally { await path.close(); }
     await this.enqueue(value, async () => {
-      if (!value.stopping) value.task = downloadTask(await this.db.call('tasks.awaitingReceipt', value.actor));
+      if (!value.stopping && !value.pausing) this.remember(value, await this.db.call('tasks.awaitingReceipt', value.actor));
     });
-    if (value.stopping) return;
+    if (value.stopping || value.task.state !== 'AWAITING_RECEIPT') return;
     value.finishSent = true;
     // No DATA write remains. Keep unacknowledged credit until a durable checkpoint or receipt.
-    await value.file!.close(); value.file = null;
+    await this.closeFile(value);
     this.releaseAcknowledged(value);
+    // The data/local-file barrier ends here. A remote FINISH response may wait
+    // for seconds and must not keep the pump (or a future pause barrier) alive.
+    value.finishExchange = this.track(this.exchangeFinish(value).finally(() => { value.finishExchange = null; }));
+  }
+  private async exchangeFinish(value: Download): Promise<void> {
+    const leaseEpoch = value.actor.leaseEpoch;
     try {
       const response = validateG2Response(await value.peer.wire.request(MessageType.FINISH,
-        { leaseEpoch: value.actor.leaseEpoch, size: value.task.size, sha256: value.task.sha256,
+        { leaseEpoch, size: value.task.size, sha256: value.task.sha256,
           objectId: value.task.file.objectId, version: value.task.file.version }, { transferId: bytes(value.task.transferId) }), 'client');
       if (response.type === MessageType.ERROR) throw new DatabaseError(response.metadata.code);
-      if (response.type !== MessageType.FINISH || !('state' in response.metadata) || response.metadata.leaseEpoch !== value.actor.leaseEpoch) throw new ProtocolError('BAD_FRAME', 'Invalid download finish acknowledgement');
-      if (response.metadata.state === 'LOCAL_COMMITTED') await this.complete(value.peer, value.task.transferId, response.metadata.receipt);
+      if (response.type !== MessageType.FINISH || !('state' in response.metadata) || response.metadata.leaseEpoch !== leaseEpoch) throw new ProtocolError('BAD_FRAME', 'Invalid download finish acknowledgement');
+      if (response.metadata.state === 'LOCAL_COMMITTED') {
+        if (this.downloads.get(value.task.transferId) !== value || value.detached || value.actor.leaseEpoch !== leaseEpoch) return;
+        await this.complete(value.peer, value.task.transferId, response.metadata.receipt, { value, leaseEpoch });
+      }
     } catch (error) {
       if (value.peer.wire.signal.aborted || codeOf(error) === 'REQUEST_TIMEOUT') return; // Durable receipt can arrive on a later connection.
+      if (codeOf(error) === 'STALE_LEASE'
+        && (this.downloads.get(value.task.transferId) !== value || value.detached || value.actor.leaseEpoch !== leaseEpoch)) return;
       if (error instanceof ProtocolError && this.downloads.get(value.task.transferId) === value) value.peer.wire.close('BAD_FRAME');
-      throw error;
+      // This exchange is independent of the pump. stop returns its DB decision;
+      // it schedules retirement without waiting on this network operation.
+      await this.stop(value, codeOf(error), value.peer.wire.signal.aborted);
     }
+  }
+  private remember(value: Download, task: TaskSnapshot): void {
+    if (BigInt(task.taskRevision) >= BigInt(value.task.taskRevision)) value.task = downloadTask(task);
+  }
+  async pause(peer: TransferPeer, frame: Frame, metadata: PauseRequestMetadata): Promise<void> {
+    const actor = this.actor(peer), transferId = idOf(frame), value = this.downloads.get(transferId);
+    if (!this.enableResume || peer.resume !== true) throw new DatabaseError('UNSUPPORTED_OPERATION');
+    if (!value) {
+      const task = await this.db.call('tasks.get', { ...this.catalogActor(actor), transferId });
+      if (task.direction !== 'download' || task.leaseEpoch !== metadata.leaseEpoch) throw new DatabaseError('STALE_LEASE');
+      if (task.state !== 'PAUSED' && !terminal(task)) throw new DatabaseError('BAD_STATE');
+      if (metadata.phase === 'confirm' && !terminal(task) && (metadata.durableOffset !== task.durableOffset
+        || metadata.durablePrefixSha256 !== task.durablePrefixSha256)) throw new DatabaseError('HASH_MISMATCH');
+      await peer.wire.respond(frame, { ...createSuccessMetadata(), task }); return;
+    }
+    this.owned(value.actor, peer, metadata.leaseEpoch);
+    if (!value.resumable) throw new DatabaseError('RESUME_DISABLED');
+    if (value.stopping || value.task.state === 'AWAITING_RECEIPT') throw new DatabaseError('BAD_STATE');
+    if (metadata.phase === 'request') {
+      if (!value.pausePromise) {
+        value.pausing = true; value.pauseDeadline = performance.now() + 120_000;
+        const begun = this.enqueue(value, async () => { this.remember(value, await this.db.call('tasks.pauseBegin', value.actor)); });
+        value.pausePromise = (async () => {
+          await begun;
+          await value.pumping;
+          await this.closeFile(value);
+          value.pauseReady = true;
+        })().catch(error => { value.persistenceFailure ??= error; throw error; });
+      }
+      try { await value.pausePromise; } catch (error) { await this.pauseFailed(value, error); throw error; }
+    } else {
+      if (!value.pauseReady || !value.pausing) throw new DatabaseError('BAD_STATE');
+      const offset = Number(metadata.durableOffset), hash = metadata.durablePrefixSha256;
+      if (!Number.isSafeInteger(offset) || offset < value.seenDurable || offset > value.sent
+        || (offset === value.seenDurable ? hash !== value.seenHash : value.points.get(offset)?.hash !== hash)) throw new DatabaseError('HASH_MISMATCH');
+      if (value.confirmPoint && (offset !== value.confirmPoint.offset || hash !== value.confirmPoint.hash)) throw new DatabaseError('BAD_STATE');
+      if (!value.confirmPromise) {
+        value.confirmPoint = { offset, hash };
+        value.confirmPromise = this.enqueue(value, async () => {
+          this.remember(value, await this.db.call('tasks.checkpoint', { ...value.actor, durableOffset: String(offset), durablePrefixSha256: hash }));
+          this.remember(value, await this.db.call('tasks.suspend', { ...value.actor, state: value.interrupting ? 'INTERRUPTED' : 'PAUSED' }));
+        }).catch(error => { value.persistenceFailure ??= error; throw error; });
+      }
+      try { await value.confirmPromise; } catch (error) { await this.pauseFailed(value, error); throw error; }
+      value.stopping = true; this.retire(value); await value.retiring;
+    }
+    const task = await this.db.call('tasks.get', { ...this.catalogActor(actor), transferId });
+    if (task.state === 'AWAITING_RECEIPT') throw new DatabaseError('BAD_STATE');
+    this.actor(peer); await peer.wire.respond(frame, { ...createSuccessMetadata(), task });
+  }
+  private async pauseFailed(value: Download, error: unknown): Promise<void> {
+    if (value.task.state === 'AWAITING_RECEIPT') { value.pausing = false; value.pausePromise = null; return; }
+    this.log('DOWNLOAD_PAUSE_FAILED', codeOf(error));
+    if (['AUTH_REQUIRED', 'RESOURCE_NOT_FOUND', 'TASK_EXPIRED'].includes(codeOf(error))) await this.stop(value, codeOf(error));
+    value.stopping = true; value.controller.abort(); this.retire(value); await value.retiring;
+  }
+  expire(task: TaskSnapshot): void {
+    const value = this.downloads.get(task.transferId);
+    if (!value) return;
+    this.remember(value, task); value.stopping = true; value.controller.abort(); this.retire(value);
   }
   receipt(peer: TransferPeer, frame: Frame, proof: ReceiptProof): Promise<void> {
     return this.track((async () => {
@@ -267,9 +351,16 @@ export class DownloadCoordinator {
       this.actor(peer); await peer.wire.respond(frame, { ...createSuccessMetadata(), task });
     })());
   }
-  private async complete(peer: TransferPeer, transferId: string, proof: ReceiptProof): Promise<DownloadTaskSnapshot> {
-    const actor = this.catalogActor(this.actor(peer)), value = this.downloads.get(transferId);
-    const operation = async () => downloadTask(await this.db.call('tasks.receipt', { ...actor, transferId, receipt: proof }));
+  private async complete(peer: TransferPeer, transferId: string, proof: ReceiptProof,
+    expected?: { value: Download; leaseEpoch: string }): Promise<DownloadTaskSnapshot> {
+    const actor = this.catalogActor(this.actor(peer)), value = expected?.value ?? this.downloads.get(transferId);
+    const operation = async () => {
+      // Independent RECEIPT requests intentionally allow a later connection.
+      // A FINISH callback is instead bound to the runtime that sent the request.
+      if (expected && (this.downloads.get(transferId) !== expected.value || expected.value.detached
+        || expected.value.actor.leaseEpoch !== expected.leaseEpoch)) throw new DatabaseError('STALE_LEASE');
+      return downloadTask(await this.db.call('tasks.receipt', { ...actor, transferId, receipt: proof }));
+    };
     const task = value ? await this.enqueue(value, operation) : await operation();
     if (value) { value.task = task; value.stopping = true; value.controller.abort(); await this.notify(value); this.retire(value); }
     return task;
@@ -280,12 +371,44 @@ export class DownloadCoordinator {
     if (peer.principal()?.userId !== value.actor.userId) throw new DatabaseError('RESOURCE_NOT_FOUND');
     value.task = downloadTask(task); value.stopping = true; value.controller.abort(); this.retire(value);
   }
+  private closeFile(value: Download): Promise<void> {
+    value.fileClose ??= (async () => { await value.file?.close(); value.file = null; })();
+    return value.fileClose;
+  }
+  private interrupt(value: Download, code: string): void {
+    value.stopping = true; value.pausing = true; value.controller.abort();
+    value.interrupting ??= this.track((async () => {
+      // The pump/prepare caller must return before this outer owner joins it.
+      await Promise.resolve();
+      await Promise.allSettled([value.preparing, value.pumping, value.pausePromise, value.confirmPromise]);
+      await value.lane;
+      try {
+        await this.closeFile(value);
+        if (value.persistenceFailure) throw value.persistenceFailure;
+        if (uncertain(code)) throw new DatabaseError(code);
+        if (!terminal(value.task) && value.task.state !== 'PAUSED' && value.task.state !== 'AWAITING_RECEIPT') {
+          this.remember(value, await this.db.call('tasks.suspend', { ...value.actor, state: 'INTERRUPTED' }));
+        }
+      } catch (error) {
+        const failure = codeOf(error);
+        if (['AUTH_REQUIRED', 'RESOURCE_NOT_FOUND', 'TASK_EXPIRED'].includes(failure)) {
+          this.remember(value, await this.db.call('tasks.terminate', { transferId: value.task.transferId,
+            connectionId: value.actor.connectionId, leaseEpoch: value.actor.leaseEpoch,
+            state: failure === 'TASK_EXPIRED' ? 'EXPIRED' : 'FAILED', error: transferError(failure) }));
+        } else this.log('DOWNLOAD_SUSPEND_FAILED', failure);
+      } finally { this.retire(value); }
+    })());
+  }
   private stop(value: Download, code: string, preserveAwaiting = false): Promise<void> {
+    if (value.interrupting && (interruption(code) || uncertain(code) || (this.closing && code === 'AUTH_REQUIRED'))) return Promise.resolve();
+    if (value.resumable && !terminal(value.task) && value.task.state !== 'AWAITING_RECEIPT'
+      && (interruption(code) || uncertain(code))) { this.interrupt(value, code); return Promise.resolve(); }
+
     value.stopping = true; value.controller.abort();
     value.decision ??= this.enqueue(value, async () => {
       if (preserveAwaiting && value.task.state === 'AWAITING_RECEIPT') return;
-      value.task = downloadTask(await this.db.call('tasks.terminate', { transferId: value.task.transferId,
-        connectionId: value.actor.connectionId, leaseEpoch: value.actor.leaseEpoch, state: 'FAILED', error: transferError(code) }));
+      this.remember(value, await this.db.call('tasks.terminate', { transferId: value.task.transferId,
+        connectionId: value.actor.connectionId, leaseEpoch: value.actor.leaseEpoch, state: code === 'TASK_EXPIRED' ? 'EXPIRED' : 'FAILED', error: transferError(code) }));
       await this.notify(value);
     }).catch(error => {
       this.log('DOWNLOAD_STOP_FAILED', codeOf(error));
@@ -309,7 +432,7 @@ export class DownloadCoordinator {
     value.retiring = this.track((async () => {
       await Promise.allSettled([value.preparing, value.pumping]); await value.lane;
       // Disk close failures are observable, but cannot strand a drained task's memory budget.
-      try { await value.file?.close(); }
+      try { await this.closeFile(value); }
       catch (error) { this.log('DOWNLOAD_CLEANUP_FAILED', codeOf(error)); }
       finally { value.file = null; }
       if (value.admitted && (value.stopping || terminal(value.task))) { this.credit.remove(value.creditId); value.admitted = false; }
@@ -342,16 +465,38 @@ export class DownloadCoordinator {
         if (value.stopping) continue;
         try {
           await this.current(value);
-          if (value.task.state !== 'AWAITING_RECEIPT' && performance.now() - value.lastProgressAt > 120_000) throw new DatabaseError('TRANSFER_TIMEOUT');
+          if ((value.pausing && value.pauseDeadline !== null && performance.now() >= value.pauseDeadline)
+            || (!value.pausing && value.task.state !== 'AWAITING_RECEIPT' && performance.now() - value.lastProgressAt > 120_000)) throw new DatabaseError('TRANSFER_TIMEOUT');
           this.kick(value);
-        } catch (error) { await this.stop(value, codeOf(error), value.peer.wire.signal.aborted); }
+        } catch (error) {
+          const code = codeOf(error);
+          if (['AUTH_REQUIRED', 'RESOURCE_NOT_FOUND', 'TASK_EXPIRED', 'TERMINAL', 'TRANSFER_TIMEOUT', 'STORAGE_CHANGED', 'HASH_MISMATCH'].includes(code)) {
+            await this.stop(value, code, value.peer.wire.signal.aborted);
+          } else this.log('DOWNLOAD_CHECK_FAILED', code);
+        }
       }
     } finally { this.checking = false; }
   }
+  /** Fence synchronously; join local work without joining remote FINISH replies. */
+  drain(): Promise<void> {
+    this.closing = true;
+    this.drainPromise ??= (async () => {
+      const stop = async (values: Download[]) => {
+        await Promise.all(values.map(value => this.stop(value, 'SERVER_SHUTDOWN', true)));
+        await Promise.allSettled(values.map(async value => {
+          await Promise.allSettled([value.preparing, value.pumping, value.interrupting, value.pausePromise, value.confirmPromise]);
+          await value.lane; await value.retiring;
+        }));
+      };
+      const running = stop([...this.downloads.values()]);
+      await Promise.allSettled([...this.beginnings]); await running;
+      await stop([...this.downloads.values()]);
+    })();
+    return this.drainPromise;
+  }
   close(): Promise<void> {
     this.closePromise ??= (async () => {
-      this.closing = true;
-      await Promise.all([...this.downloads.values()].map(value => this.stop(value, 'SERVER_SHUTDOWN', true)));
+      await this.drain();
       while (this.pending.size) await Promise.allSettled([...this.pending]);
       this.retired.clear();
     })();

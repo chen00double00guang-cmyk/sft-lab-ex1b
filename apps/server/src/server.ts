@@ -148,6 +148,7 @@ export class SftServer {
   private async request(peer: Peer, frame: Frame): Promise<void> {
     const wire = peer.wire;
     if (!wire) return;
+    if (this.stopping) { await wire.respond(frame, this.error('SERVICE_MAINTENANCE'), { type: MessageType.ERROR }); return; }
     if (!peer.requests.take()) { await wire.respond(frame, this.error('RATE_LIMITED'), { type: MessageType.ERROR }); wire.close('RATE_LIMITED'); return; }
     if (frame.header.type === MessageType.LIST) { await this.listDirectory(peer, frame); return; }
     if (peer.hello && this.transfers?.handles(frame.header.type)) {
@@ -251,8 +252,10 @@ export class SftServer {
       await Promise.allSettled(peers.map(async peer => {
         peer.heartbeat?.stop();
         try { if (peer.hello && peer.wire) await peer.wire.request(MessageType.GOAWAY, { reason: 'SERVER_SHUTDOWN', retryAfterMs: 1000 }, { timeoutMs: 1000 }); }
-        finally { peer.wire?.close('SERVER_SHUTDOWN'); peer.raw.destroy(); }
+        catch { /* Drain still proceeds when GOAWAY cannot be acknowledged. */ }
       }));
+      await this.transfers?.drain();
+      for (const peer of peers) { peer.wire?.close('SERVER_SHUTDOWN'); peer.raw.destroy(); }
       this.auth.close(); this.passwords.close();
       // The listener callback may precede individual socket close handlers.
       await Promise.all([closed, ...peers.map(peer => peer.closed)]);
