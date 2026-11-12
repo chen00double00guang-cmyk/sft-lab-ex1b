@@ -59,6 +59,28 @@ function fileFixture(name: string, owner: string, dirId: string, size = '10'): s
   } finally { db.close(); }
 }
 
+async function prepareUpload(client: DatabaseClient, actor: TaskActor, dirId: string, name: string, size = '10') {
+  const input = upload(actor, dirId, name, size);
+  const begun = await client.call('tasks.beginUpload', input);
+  const lease = await start(client, actor, begun.task.transferId);
+  await client.call('tasks.verifying', lease);
+  await client.call('tasks.checkpoint', { ...lease, durableOffset: size, durablePrefixSha256: input.sha256 });
+  const evidence = { verifiedSize: size, verifiedSha256: input.sha256 };
+  const prepared = await client.call('tasks.committing', { ...lease, ...evidence });
+  return { ...prepared, lease, evidence, commit: { ...lease, ...evidence, objectId: prepared.intent.objectId } };
+}
+
+async function prepareDownload(client: DatabaseClient, actor: TaskActor, fileId: string) {
+  const begun = await client.call('tasks.beginDownload', { ...actor, fileId, clientOperationId: randomUUID() });
+  const lease = await start(client, actor, begun.task.transferId);
+  const awaiting = await client.call('tasks.awaitingReceipt', lease);
+  assert.equal(awaiting.direction, 'download');
+  if (awaiting.direction !== 'download') throw new Error('Invalid fixture direction');
+  const { objectId, version, size, sha256 } = awaiting.file;
+  return { task: awaiting, lease, receipt: { receiptId: randomUUID(), objectId, version, size, sha256 },
+    actor: { userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion, transferId: awaiting.transferId } };
+}
+
 test('upload BEGIN is persistent, canonical and idempotent; it reserves once and only ready grants a lease', async () => {
   const { client, actor, dirId } = await fixture('begin');
   const input = upload(actor, dirId, 'e\u0301.txt');
@@ -379,12 +401,12 @@ test('task pages include only owned snapshots, fit full JSON and use bound curso
   await client.close();
 });
 
-test('v2 upgrades to schema 3 after a verified private backup without changing catalog grants', async () => {
+test('v2 upgrades to the current schema after a verified private backup without changing catalog grants', async () => {
   const { client, actor, dirId } = await fixture('v2'); await client.close();
   const db = new Database(filename('v2'));
-  db.exec('DROP TRIGGER directory_reserved_name; DROP TRIGGER directory_rename_reserved_name; DROP TABLE name_reservations; DROP TABLE transfers; DROP INDEX file_owner_usage; PRAGMA user_version=2;');
+  db.exec('DROP TABLE download_receipts; DROP TABLE upload_commit_intents; DROP TRIGGER directory_reserved_name; DROP TRIGGER directory_rename_reserved_name; DROP TABLE name_reservations; DROP TABLE transfers; DROP INDEX file_owner_usage; PRAGMA user_version=2;');
   db.close(); await chmod(filename('v2'), 0o600);
-  const next = clientFor('v2'); assert.equal((await next.call('health', {})).schemaVersion, 3);
+  const next = clientFor('v2'); assert.equal((await next.call('health', {})).schemaVersion, 4);
   assert.equal((await next.call('catalog.roots', { userId: actor.userId, expectedAuthVersion: 1 })).roots[0]?.dirId, dirId);
   const backups = (await readdir(join(root, 'v2'))).filter(file => file.includes('.pre-v3-') && file.endsWith('.bak'));
   assert.equal(backups.length, 1); const backup = join(root, 'v2', backups[0]!);
@@ -406,4 +428,280 @@ test('invalid task inputs fail before allocation and empty tasks have valid snap
   const lease = await start(client, actor, empty.task.transferId);
   validateSnapshot(await client.call('tasks.checkpoint', { ...lease, durableOffset: '0', durablePrefixSha256: EMPTY_SHA256 }));
   await client.close();
+});
+
+test('upload verification drains accepted checkpoints, freezes one intent and publishes metadata exactly once', async () => {
+  const { client, actor, dirId } = await fixture('commit');
+  const input = upload(actor, dirId, 'complete.bin');
+  const begun = await client.call('tasks.beginUpload', input);
+  const ready = await client.call('tasks.ready', { ...actor, transferId: begun.task.transferId });
+  const lease = { ...actor, transferId: begun.task.transferId, leaseEpoch: ready.lease.leaseEpoch };
+  await assert.rejects(client.call('tasks.verifying', lease), { code: 'BAD_STATE' });
+  await client.call('tasks.start', lease);
+  const verifying = await client.call('tasks.verifying', lease);
+  assert.equal(verifying.state, 'VERIFYING'); assert.equal(verifying.durableOffset, '0'); validateSnapshot(verifying);
+  assert.deepEqual(await client.call('tasks.verifying', lease), verifying);
+  const evidence = { ...lease, verifiedSize: '10', verifiedSha256: input.sha256 };
+  await assert.rejects(client.call('tasks.committing', evidence), { code: 'LENGTH_MISMATCH' });
+  await client.call('tasks.checkpoint', { ...lease, durableOffset: '5', durablePrefixSha256: 'c'.repeat(64) });
+  await client.call('tasks.checkpoint', { ...lease, durableOffset: '10', durablePrefixSha256: input.sha256 });
+  await assert.rejects(client.call('tasks.committing', { ...evidence, verifiedSize: '9' }), { code: 'LENGTH_MISMATCH' });
+  await assert.rejects(client.call('tasks.committing', { ...evidence, verifiedSha256: 'b'.repeat(64) }), { code: 'HASH_MISMATCH' });
+  const prepared = await client.call('tasks.committing', evidence); validateSnapshot(prepared.task);
+  assert.equal(prepared.task.state, 'COMMITTING'); assert.equal(prepared.intent.version, '1');
+  assert.deepEqual(await client.call('tasks.committing', evidence), prepared);
+  await assert.rejects(client.call('tasks.checkpoint', { ...lease, durableOffset: '10', durablePrefixSha256: input.sha256 }), { code: 'BAD_STATE' });
+  const view = { userId: actor.userId, expectedAuthVersion: 1, dirId };
+  assert.equal((await client.call('catalog.list', view)).entries.length, 0);
+  const commit = { ...evidence, objectId: prepared.intent.objectId };
+  await assert.rejects(client.call('tasks.commitUpload', { ...commit, objectId: randomUUID() }), { code: 'COMMIT_MISMATCH' });
+  await assert.rejects(client.call('tasks.commitUpload', { ...commit, connectionId: randomUUID() }), { code: 'STALE_LEASE' });
+  const complete = await client.call('tasks.commitUpload', commit); validateSnapshot(complete);
+  assert.equal(complete.state, 'COMPLETED'); assert.equal(complete.direction, 'upload');
+  if (complete.direction === 'upload') { assert.equal(complete.reservation, 'CONVERTED'); assert.equal(complete.file?.fileId, prepared.intent.fileId); }
+  assert.deepEqual(await client.call('tasks.commitUpload', commit), complete);
+  assert.deepEqual(await client.call('tasks.cancel', lease), complete);
+  assert.equal((await client.call('catalog.list', view)).entries.length, 1);
+  const usage = await client.call('tasks.usage', { userId: actor.userId });
+  assert.equal(usage.usedBytes, '10'); assert.equal(usage.reservedBytes, '0'); assert.equal(usage.serviceCommittedBytes, '10'); assert.equal(usage.serviceCleanupBytes, '0');
+  const record = (await client.call('tasks.recovery', {})).tasks[0]!;
+  assert.equal(record.cleanupPending, true); assert.equal(record.storageChargeBytes, '0'); assert.deepEqual(record.commitIntent, prepared.intent);
+  assert.equal(record.connectionId, null); assert.equal(record.userId, actor.userId); assert.equal(record.expectedAuthVersion, 1);
+  assert.deepEqual(await client.call('tasks.cleanupComplete', { transferId: complete.transferId }), { releasedBytes: '0' });
+  assert.deepEqual((await client.call('tasks.recovery', {})).tasks, []);
+  assert.equal((await client.call('catalog.list', view)).entries.length, 1);
+  await client.close();
+});
+
+test('commit rejects a false durable prefix, lost name reservation and cancelled or revoked intents', async () => {
+  const { client, actor, dirId } = await fixture('commit-rejections');
+  const bad = await client.call('tasks.beginUpload', upload(actor, dirId, 'bad-prefix'));
+  const badLease = await start(client, actor, bad.task.transferId);
+  await client.call('tasks.verifying', badLease);
+  await client.call('tasks.checkpoint', { ...badLease, durableOffset: '10', durablePrefixSha256: 'b'.repeat(64) });
+  await assert.rejects(client.call('tasks.committing', { ...badLease, verifiedSize: '10', verifiedSha256: 'a'.repeat(64) }), { code: 'HASH_MISMATCH' });
+  await client.call('tasks.cancel', badLease);
+  const cancelled = await prepareUpload(client, actor, dirId, 'cancelled');
+  await client.call('tasks.cancel', cancelled.lease);
+  await assert.rejects(client.call('tasks.commitUpload', cancelled.commit), { code: 'BAD_STATE' });
+  const revoked = await prepareUpload(client, actor, dirId, 'revoked');
+  await client.call('acl.replace', { userId: actor.userId, rules: [] });
+  await assert.rejects(client.call('tasks.commitUpload', revoked.commit), { code: 'BAD_STATE' });
+  assert.equal((await client.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 1, transferId: revoked.task.transferId })).state, 'FAILED');
+  await client.call('acl.replace', { userId: actor.userId, rules: [rule(actor, dirId)] });
+  const lost = await prepareUpload(client, actor, dirId, 'lost-name');
+  const db = new Database(filename('commit-rejections'));
+  db.prepare('DELETE FROM name_reservations WHERE transfer_id=?').run(lost.task.transferId);
+  await assert.rejects(client.call('tasks.commitUpload', lost.commit), { code: 'RESERVATION_LOST' });
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number }).n, 0);
+  db.close();
+  const debts = await client.call('tasks.recovery', {});
+  assert.deepEqual(debts.tasks.find(item => item.task.transferId === revoked.task.transferId)?.commitIntent, revoked.intent);
+  assert.deepEqual(debts.tasks.find(item => item.task.transferId === cancelled.task.transferId)?.commitIntent, cancelled.intent);
+  await client.close();
+});
+
+test('a harmless ACL version change permits final commit but a disabled identity cannot publish', async () => {
+  const { client, actor, dirId } = await fixture('commit-auth');
+  const prepared = await prepareUpload(client, actor, dirId, 'allowed');
+  await client.call('acl.replace', { userId: actor.userId, rules: [rule(actor, dirId)] });
+  assert.equal((await client.call('tasks.commitUpload', prepared.commit)).state, 'COMPLETED');
+  const denied = await prepareUpload(client, actor, dirId, 'disabled');
+  await client.call('users.setEnabled', { userId: actor.userId, enabled: false });
+  await assert.rejects(client.call('tasks.commitUpload', denied.commit), { code: 'AUTH_REQUIRED' });
+  const db = new Database(filename('commit-auth'));
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number }).n, 1);
+  assert.equal((db.prepare('SELECT state FROM transfers WHERE id=?').get(denied.task.transferId) as { state: string }).state, 'FAILED');
+  db.close(); await client.close();
+});
+
+test('commit intent and final publication roll back completely when their audit event fails', async () => {
+  const { client, actor, dirId } = await fixture('commit-atomic');
+  const begun = await client.call('tasks.beginUpload', upload(actor, dirId, 'atomic'));
+  const lease = await start(client, actor, begun.task.transferId);
+  await client.call('tasks.verifying', lease);
+  await client.call('tasks.checkpoint', { ...lease, durableOffset: '10', durablePrefixSha256: 'a'.repeat(64) });
+  const evidence = { ...lease, verifiedSize: '10', verifiedSha256: 'a'.repeat(64) };
+  const db = new Database(filename('commit-atomic'));
+  db.exec("CREATE TRIGGER fail_prepare BEFORE INSERT ON audit_events WHEN NEW.event='UPLOAD_COMMIT_PREPARED' BEGIN SELECT RAISE(ABORT,'injected'); END");
+  await assert.rejects(client.call('tasks.committing', evidence), { code: 'DB_UNAVAILABLE' });
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM upload_commit_intents').get() as { n: number }).n, 0);
+  assert.equal((db.prepare('SELECT state FROM transfers WHERE id=?').get(lease.transferId) as { state: string }).state, 'VERIFYING');
+  db.exec('DROP TRIGGER fail_prepare');
+  const prepared = await client.call('tasks.committing', evidence);
+  db.exec("CREATE TRIGGER fail_complete BEFORE INSERT ON audit_events WHEN NEW.event='TASK_COMPLETED' BEGIN SELECT RAISE(ABORT,'injected'); END");
+  const commit = { ...evidence, objectId: prepared.intent.objectId };
+  await assert.rejects(client.call('tasks.commitUpload', commit), { code: 'DB_UNAVAILABLE' });
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number }).n, 0);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM name_reservations').get() as { n: number }).n, 1);
+  assert.equal((await client.call('tasks.usage', { userId: actor.userId })).reservedBytes, '10');
+  assert.equal((await client.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 1, transferId: lease.transferId })).state, 'COMMITTING');
+  db.exec('DROP TRIGGER fail_complete');
+  assert.equal((await client.call('tasks.commitUpload', commit)).state, 'COMPLETED');
+  db.close(); await client.close();
+});
+
+test('COMMITTING recovery exposes the same immutable intent and identity for checked publication after restart', async () => {
+  const { client, actor, dirId } = await fixture('commit-recovery');
+  const prepared = await prepareUpload(client, actor, dirId, 'recovered');
+  await client.close();
+  const restarted = clientFor('commit-recovery');
+  const record = (await restarted.call('tasks.recovery', {})).tasks[0]!;
+  assert.equal(record.task.state, 'COMMITTING'); assert.equal(record.userId, actor.userId);
+  assert.equal(record.expectedAuthVersion, actor.expectedAuthVersion); assert.equal(record.connectionId, actor.connectionId);
+  assert.deepEqual(record.commitIntent, prepared.intent);
+  const complete = await restarted.call('tasks.commitUpload', { userId: record.userId, expectedAuthVersion: record.expectedAuthVersion,
+    transferId: record.task.transferId, connectionId: record.connectionId!, leaseEpoch: record.task.leaseEpoch,
+    objectId: record.commitIntent!.objectId, verifiedSize: '10', verifiedSha256: 'a'.repeat(64) });
+  validateSnapshot(complete); assert.equal(complete.state, 'COMPLETED');
+  await restarted.call('tasks.cleanupComplete', { transferId: complete.transferId });
+  await restarted.close();
+  const again = clientFor('commit-recovery');
+  assert.deepEqual(await again.call('tasks.commitUpload', prepared.commit), complete);
+  assert.deepEqual(await again.call('tasks.recovery', {}), { tasks: [], nextCursor: null });
+  await again.close();
+});
+
+test('empty uploads follow the same verifying, intent, publication and cleanup path', async () => {
+  const { client, actor, dirId } = await fixture('empty-commit');
+  const prepared = await prepareUpload(client, actor, dirId, 'empty', '0');
+  const complete = await client.call('tasks.commitUpload', prepared.commit); validateSnapshot(complete);
+  assert.equal(complete.sha256, EMPTY_SHA256); assert.equal(complete.durableOffset, '0');
+  await client.call('tasks.cleanupComplete', { transferId: complete.transferId });
+  await client.close();
+});
+
+test('download receipt survives reconnect, accepts late checkpoints and completes once with bound proof', async () => {
+  const { client, actor, dirId } = await fixture('receipts');
+  const fileId = fileFixture('receipts', actor.userId, dirId);
+  const pending = await prepareDownload(client, actor, fileId);
+  validateSnapshot(pending.task); assert.equal(pending.task.durableOffset, '0');
+  assert.deepEqual(await client.call('tasks.awaitingReceipt', pending.lease), pending.task);
+  await client.call('tasks.checkpoint', { ...pending.lease, durableOffset: '5', durablePrefixSha256: 'c'.repeat(64) });
+  await assert.rejects(client.call('tasks.checkpoint', { ...pending.lease, connectionId: randomUUID(), durableOffset: '10', durablePrefixSha256: pending.receipt.sha256 }), { code: 'STALE_LEASE' });
+  // Waiting for client receipts releases active slots while retaining the unfinished-record bound.
+  for (let i = 0; i < 5; i++) await prepareDownload(client, actor, fileId);
+  await client.close();
+  const restarted = clientFor('receipts');
+  const records = await restarted.call('tasks.recovery', {});
+  assert.equal(records.tasks.length, 6); assert(records.tasks.every(record => record.task.state === 'AWAITING_RECEIPT'));
+  const command = { ...pending.actor, receipt: pending.receipt };
+  for (const proof of [{ ...pending.receipt, size: '9' }, { ...pending.receipt, sha256: 'a'.repeat(64) },
+    { ...pending.receipt, objectId: randomUUID() }, { ...pending.receipt, version: '2' }]) {
+    await assert.rejects(restarted.call('tasks.receipt', { ...pending.actor, receipt: proof }), { code: 'RECEIPT_MISMATCH' });
+  }
+  const complete = await restarted.call('tasks.receipt', command); validateSnapshot(complete);
+  assert.equal(complete.state, 'COMPLETED'); assert.equal(complete.durableOffset, '10'); assert.equal(complete.durablePrefixSha256, pending.receipt.sha256);
+  assert.deepEqual(await restarted.call('tasks.receipt', command), complete);
+  assert.deepEqual(await restarted.call('tasks.receipt', { ...command, receipt: { ...pending.receipt, receiptId: randomUUID() } }), complete);
+  await assert.rejects(restarted.call('tasks.receipt', { ...command, receipt: { ...pending.receipt, sha256: 'a'.repeat(64) } }), { code: 'IDEMPOTENCY_CONFLICT' });
+  const another = records.tasks.find(record => record.task.transferId !== pending.task.transferId)!;
+  await assert.rejects(restarted.call('tasks.receipt', { ...command, transferId: another.task.transferId }), { code: 'IDEMPOTENCY_CONFLICT' });
+  const otherUser = await restarted.call('users.create', { username: 'other', credential: secret() });
+  await assert.rejects(restarted.call('tasks.receipt', { ...command, userId: otherUser.userId }), { code: 'RESOURCE_NOT_FOUND' });
+  const db = new Database(filename('receipts'));
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM download_receipts').get() as { n: number }).n, 1);
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event='TASK_COMPLETED'").get() as { n: number }).n, 1);
+  db.close();
+  assert.equal((await restarted.call('tasks.recovery', {})).tasks.length, 5);
+  await restarted.close();
+});
+
+test('receipt cannot skip transfer state or revive a cancelled, revoked or expired download', async () => {
+  const { client, actor, dirId } = await fixture('receipt-rejections');
+  const fileId = fileFixture('receipt-rejections', actor.userId, dirId);
+  const notSent = await client.call('tasks.beginDownload', { ...actor, fileId, clientOperationId: randomUUID() });
+  assert.equal(notSent.task.direction, 'download');
+  if (notSent.task.direction !== 'download') throw new Error('Invalid fixture');
+  const { objectId, version, size, sha256 } = notSent.task.file;
+  const early = { userId: actor.userId, expectedAuthVersion: 1, transferId: notSent.task.transferId,
+    receipt: { receiptId: randomUUID(), objectId, version, size, sha256 } };
+  await assert.rejects(client.call('tasks.receipt', early), { code: 'BAD_STATE' });
+  await client.call('tasks.cancel', { ...actor, transferId: notSent.task.transferId });
+  await assert.rejects(client.call('tasks.receipt', early), { code: 'BAD_STATE' });
+  const cancelled = await prepareDownload(client, actor, fileId);
+  await client.call('tasks.cancel', cancelled.lease);
+  await assert.rejects(client.call('tasks.receipt', { ...cancelled.actor, receipt: cancelled.receipt }), { code: 'BAD_STATE' });
+  const revoked = await prepareDownload(client, actor, fileId);
+  await client.call('acl.replace', { userId: actor.userId, rules: [] });
+  await assert.rejects(client.call('tasks.receipt', { ...revoked.actor, receipt: revoked.receipt }), { code: 'BAD_STATE' });
+  await client.call('acl.replace', { userId: actor.userId, rules: [rule(actor, dirId)] });
+  const expired = await prepareDownload(client, actor, fileId);
+  const db = new Database(filename('receipt-rejections'));
+  db.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(expired.task.transferId);
+  await assert.rejects(client.call('tasks.receipt', { ...expired.actor, receipt: expired.receipt }), { code: 'TASK_EXPIRED' });
+  await client.call('tasks.terminate', { transferId: expired.task.transferId, connectionId: actor.connectionId,
+    leaseEpoch: expired.lease.leaseEpoch, state: 'EXPIRED', error: failed });
+  await assert.rejects(client.call('tasks.receipt', { ...expired.actor, receipt: expired.receipt }), { code: 'BAD_STATE' });
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM download_receipts').get() as { n: number }).n, 0);
+  db.close(); await client.close();
+});
+
+test('receipt and completion audit are atomic, and malformed proof never changes state', async () => {
+  const { client, actor, dirId } = await fixture('receipt-atomic');
+  const pending = await prepareDownload(client, actor, fileFixture('receipt-atomic', actor.userId, dirId, '0'));
+  const command = { ...pending.actor, receipt: pending.receipt };
+  for (const version of ['0', '01', '18446744073709551616']) {
+    await assert.rejects(client.call('tasks.receipt', { ...command, receipt: { ...pending.receipt, version } }), { code: 'DB_BAD_REQUEST' });
+  }
+  const db = new Database(filename('receipt-atomic'));
+  db.exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON audit_events WHEN NEW.event='TASK_COMPLETED' BEGIN SELECT RAISE(ABORT,'injected'); END");
+  await assert.rejects(client.call('tasks.receipt', command), { code: 'DB_UNAVAILABLE' });
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM download_receipts').get() as { n: number }).n, 0);
+  assert.equal((await client.call('tasks.get', pending.actor)).state, 'AWAITING_RECEIPT');
+  db.exec('DROP TRIGGER fail_receipt');
+  const complete = await client.call('tasks.receipt', command); validateSnapshot(complete); assert.equal(complete.state, 'COMPLETED');
+  db.close(); await client.close();
+});
+
+test('v3 completion migration preserves an active task and creates one consistent private backup', async () => {
+  const { client, actor, dirId } = await fixture('v3');
+  const begun = await client.call('tasks.beginUpload', upload(actor, dirId, 'legacy'));
+  await client.call('tasks.ready', { ...actor, transferId: begun.task.transferId });
+  await client.close();
+  const db = new Database(filename('v3'));
+  db.exec('DROP TABLE download_receipts; DROP TABLE upload_commit_intents; PRAGMA user_version=3;');
+  db.close();
+  const next = clientFor('v3'); assert.equal((await next.call('health', {})).schemaVersion, 4);
+  const record = (await next.call('tasks.recovery', {})).tasks[0]!;
+  assert.equal(record.task.transferId, begun.task.transferId); assert.equal(record.task.state, 'READY'); assert.equal(record.commitIntent, null);
+  const backups = (await readdir(join(root, 'v3'))).filter(file => file.includes('.pre-v4-') && file.endsWith('.bak'));
+  assert.equal(backups.length, 1); const backup = join(root, 'v3', backups[0]!);
+  assert.equal((await stat(backup)).mode & 0o777, 0o600);
+  const old = new Database(backup, { readonly: true });
+  assert.equal(old.pragma('user_version', { simple: true }), 3);
+  assert.equal((old.prepare('SELECT state FROM transfers WHERE id=?').get(begun.task.transferId) as { state: string }).state, 'READY'); old.close();
+  await next.close();
+  const again = clientFor('v3'); await again.call('health', {}); await again.close();
+  assert.equal((await readdir(join(root, 'v3'))).filter(file => file.endsWith('.bak')).length, 1);
+});
+
+test('an expired upload intent and a contradictory full download checkpoint cannot become complete', async () => {
+  const { client, actor, dirId } = await fixture('final-evidence');
+  const prepared = await prepareUpload(client, actor, dirId, 'expired');
+  const db = new Database(filename('final-evidence'));
+  db.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(prepared.task.transferId);
+  await assert.rejects(client.call('tasks.commitUpload', prepared.commit), { code: 'TASK_EXPIRED' });
+  const pending = await prepareDownload(client, actor, fileFixture('final-evidence', actor.userId, dirId));
+  await client.call('tasks.checkpoint', { ...pending.lease, durableOffset: '10', durablePrefixSha256: 'c'.repeat(64) });
+  await assert.rejects(client.call('tasks.receipt', { ...pending.actor, receipt: pending.receipt }), { code: 'HASH_MISMATCH' });
+  assert.equal((await client.call('tasks.get', pending.actor)).state, 'AWAITING_RECEIPT');
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM download_receipts').get() as { n: number }).n, 0);
+  db.close(); await client.close();
+});
+
+test('a failed completion migration leaves schema 3 tasks and name reservations unchanged', async () => {
+  const { client, actor, dirId } = await fixture('v3-failure');
+  const begun = await client.call('tasks.beginUpload', upload(actor, dirId, 'pending'));
+  await client.close();
+  const db = new Database(filename('v3-failure'));
+  db.exec('DROP TABLE upload_commit_intents; DROP TABLE download_receipts; CREATE TABLE download_receipts(incompatible TEXT); PRAGMA user_version=3;');
+  const next = clientFor('v3-failure');
+  await assert.rejects(next.call('health', {}), { code: 'DB_UNAVAILABLE' });
+  assert.equal(db.pragma('user_version', { simple: true }), 3);
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='upload_commit_intents'").get(), undefined);
+  assert.equal((db.prepare('SELECT state FROM transfers WHERE id=?').get(begun.task.transferId) as { state: string }).state, 'PREPARING');
+  assert.equal((db.prepare('SELECT transfer_id FROM name_reservations').get() as { transfer_id: string }).transfer_id, begun.task.transferId);
+  assert.equal((await readdir(join(root, 'v3-failure'))).filter(file => file.endsWith('.bak')).length, 1);
+  db.close();
 });

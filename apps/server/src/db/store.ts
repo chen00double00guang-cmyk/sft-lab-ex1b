@@ -4,7 +4,7 @@ import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseError, type DbCommands, type DbRequest, type PasswordCredential, type PasswordRecord, type PublicUser } from './types.js';
 import { CatalogStore } from './catalog.js';
-import { migrateCatalog, migrateTasks } from './migrations.js';
+import { migrateCatalog, migrateTasks, migrateTaskCompletion } from './migrations.js';
 import { TaskStore } from './tasks.js';
 import { identifier, integer, object } from './validation.js';
 
@@ -44,6 +44,7 @@ export class MetadataStore {
     try {
       await migrateCatalog(store.db, databasePath, store.originalVersion === 1);
       await migrateTasks(store.db, databasePath, store.originalVersion === 2);
+      await migrateTaskCompletion(store.db, databasePath, store.originalVersion === 3);
       store.catalog = new CatalogStore(store.db, (event, userId, code) => store.audit(event, userId, code),
         userId => store.tasks.invalidateUser(userId, 'ACCESS_DENIED', true));
       store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code));
@@ -69,7 +70,7 @@ export class MetadataStore {
       db.pragma('synchronous=FULL');
       db.pragma('busy_timeout=2000');
       const version = db.pragma('user_version', { simple: true });
-      if (version !== 0 && version !== 1 && version !== 2 && version !== 3) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
+      if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
       this.originalVersion = version;
       if (version === 0) {
         const tables = db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get() as { count: number };
@@ -115,7 +116,7 @@ export class MetadataStore {
       case 'health': {
         object(input, []);
         const counts = this.db.prepare('SELECT (SELECT COUNT(*) FROM users) AS users,(SELECT COUNT(*) FROM audit_events) AS auditEvents').get() as { users: number; auditEvents: number };
-        return { schemaVersion: 3, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
+        return { schemaVersion: 4, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
       }
       case 'users.create': {
         const data = object(input, ['username', 'credential'], ['quotaBytes', 'uploadBps', 'downloadBps']);
@@ -191,6 +192,11 @@ export class MetadataStore {
       case 'tasks.ready': return this.tasks.ready(input);
       case 'tasks.start': return this.tasks.start(input);
       case 'tasks.checkpoint': return this.tasks.checkpoint(input);
+      case 'tasks.verifying': return this.tasks.verifying(input);
+      case 'tasks.committing': return this.tasks.committing(input);
+      case 'tasks.commitUpload': return this.tasks.commitUpload(input);
+      case 'tasks.awaitingReceipt': return this.tasks.awaitingReceipt(input);
+      case 'tasks.receipt': return this.tasks.receipt(input);
       case 'tasks.cancel': return this.tasks.cancel(input);
       case 'tasks.terminate': return this.tasks.terminate(input);
       case 'tasks.cleanupComplete': return this.tasks.cleanupComplete(input);

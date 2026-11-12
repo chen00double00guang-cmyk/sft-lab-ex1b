@@ -1,5 +1,5 @@
 import type { AccessRule, Action, ResourcePath } from '../../../../packages/domain/src/access.js';
-import type { DirectoryEntry, TaskSnapshot, TransferFile, TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
+import type { DirectoryEntry, ReceiptProof, TaskSnapshot, TransferFile, TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import type { ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
 
 export interface PasswordCredential {
@@ -47,7 +47,15 @@ export interface TaskLeaseActor extends TaskActor { transferId: string; leaseEpo
 export interface TaskBeginResult { task: TaskSnapshot; lease: TransferLease | null; created: boolean }
 export interface TaskReadyResult { task: TaskSnapshot; lease: TransferLease }
 export interface TaskPage { tasks: TaskSnapshot[]; nextCursor: string | null }
-export interface TaskRecoveryRecord { task: TaskSnapshot; connectionId: string | null; cleanupPending: boolean; storageChargeBytes: string }
+export interface UploadCommitIntent {
+  transferId: string; fileId: string; objectId: string; version: string; size: string; sha256: string;
+  authVersion: number; aclVersion: number; createdAtMs: number;
+}
+export interface TaskCommittingResult { task: TaskSnapshot; intent: UploadCommitIntent }
+export interface TaskRecoveryRecord {
+  task: TaskSnapshot; userId: string; connectionId: string | null; expectedAuthVersion: number; cleanupPending: boolean;
+  storageChargeBytes: string; commitIntent: UploadCommitIntent | null;
+}
 export interface TaskRecoveryPage { tasks: TaskRecoveryRecord[]; nextCursor: string | null }
 export interface TaskUsage {
   usedBytes: string; reservedBytes: string; serviceCommittedBytes: string; serviceReservedBytes: string;
@@ -77,6 +85,13 @@ export interface DbCommands {
   'tasks.ready': { input: TaskActor & { transferId: string }; output: TaskReadyResult };
   'tasks.start': { input: TaskLeaseActor; output: TaskSnapshot };
   'tasks.checkpoint': { input: TaskLeaseActor & { durableOffset: string; durablePrefixSha256: string }; output: TaskSnapshot };
+  'tasks.verifying': { input: TaskLeaseActor; output: TaskSnapshot };
+  /** Internal coordinator: evidence comes from an independent hash of the synchronized staging file. */
+  'tasks.committing': { input: TaskLeaseActor & { verifiedSize: string; verifiedSha256: string }; output: TaskCommittingResult };
+  /** Internal coordinator: call only after the verified final object and its directory are synchronized. */
+  'tasks.commitUpload': { input: TaskLeaseActor & { objectId: string; verifiedSize: string; verifiedSha256: string }; output: TaskSnapshot };
+  'tasks.awaitingReceipt': { input: TaskLeaseActor; output: TaskSnapshot };
+  'tasks.receipt': { input: CatalogActor & { transferId: string; receipt: ReceiptProof }; output: TaskSnapshot };
   'tasks.cancel': { input: TaskActor & { transferId: string; leaseEpoch?: string }; output: TaskSnapshot };
   /** Internal coordinator only; never dispatch a client frame directly to this command. */
   'tasks.terminate': { input: { transferId: string; connectionId: string; leaseEpoch: string; state: 'FAILED' | 'CANCELLED' | 'EXPIRED'; error: ErrorMetadata }; output: TaskSnapshot };

@@ -4,7 +4,7 @@ import { LIMITS } from '../../../../packages/domain/src/limits.js';
 import { createErrorMetadata, createSuccessMetadata, type ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
 import { EMPTY_SHA256, normalizeName, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import { CatalogStore } from './catalog.js';
-import { DatabaseError, type CatalogActor, type TaskBeginResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskUsage } from './types.js';
+import { DatabaseError, type CatalogActor, type TaskBeginResult, type TaskCommittingResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskUsage, type UploadCommitIntent } from './types.js';
 import { identifier, integer, object } from './validation.js';
 
 const TERMINAL = ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'];
@@ -19,6 +19,8 @@ type TaskRow = {
   error_json: string | null; reservation: 'HELD' | 'CONVERTED' | 'RELEASED'; cleanup_pending: number; storage_charge_bytes: number;
 };
 type Position = { time: number; id: string };
+type IntentRow = { transfer_id: string; file_id: string; object_id: string; version: string; size: number; sha256: string;
+  auth_version: number; acl_version: number; created_at_ms: number };
 
 function decimal(value: unknown, maximum: number, minimum = 0): number {
   if (typeof value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(value) || value.length > 20) throw new DatabaseError('DB_BAD_REQUEST');
@@ -28,6 +30,10 @@ function decimal(value: unknown, maximum: number, minimum = 0): number {
 }
 function digest(value: unknown): string {
   if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) throw new DatabaseError('DB_BAD_REQUEST');
+  return value;
+}
+function version(value: unknown): string {
+  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value) || value.length > 20 || BigInt(value) > (1n << 64n) - 1n) throw new DatabaseError('DB_BAD_REQUEST');
   return value;
 }
 function logicalName(value: unknown): string { try { return normalizeName(value); } catch { throw new DatabaseError('DB_BAD_REQUEST'); } }
@@ -92,6 +98,24 @@ export class TaskStore {
   }
   private now(row: TaskRow): number { return Math.max(Date.now(), row.created_at_ms, row.updated_at_ms); }
 
+  private intent(transferId: string): UploadCommitIntent | null {
+    const row = this.db.prepare('SELECT * FROM upload_commit_intents WHERE transfer_id=?').get(transferId) as IntentRow | undefined;
+    return row ? { transferId: row.transfer_id, fileId: row.file_id, objectId: row.object_id, version: row.version, size: String(row.size),
+      sha256: row.sha256, authVersion: row.auth_version, aclVersion: row.acl_version, createdAtMs: row.created_at_ms } : null;
+  }
+
+  private reservation(row: TaskRow): void {
+    const held = this.db.prepare('SELECT transfer_id FROM name_reservations WHERE dir_id=? AND name_key=?').get(row.dir_id, row.name_key) as { transfer_id: string } | undefined;
+    if (row.reservation !== 'HELD' || held?.transfer_id !== row.id) throw new DatabaseError('RESERVATION_LOST');
+    if (this.db.prepare(`SELECT 1 FROM files WHERE dir_id=? AND name_key=? AND status='AVAILABLE'
+      UNION ALL SELECT 1 FROM directories WHERE parent_id=? AND name_key=? LIMIT 1`).get(row.dir_id, row.name_key, row.dir_id, row.name_key)) throw new DatabaseError('NAME_CONFLICT');
+  }
+
+  private verified(row: TaskRow, size: number, sha256: string): void {
+    if (size !== row.expected_size || row.durable_offset !== row.expected_size) throw new DatabaseError('LENGTH_MISMATCH');
+    if (sha256 !== row.sha256 || row.durable_prefix_sha256 !== row.sha256) throw new DatabaseError('HASH_MISMATCH');
+  }
+
   usage(input: unknown): TaskUsage {
     const data = object(input, ['userId']), userId = identifier(data.userId);
     if (!this.db.prepare('SELECT 1 FROM users WHERE id=?').get(userId)) throw new DatabaseError('DB_NOT_FOUND');
@@ -113,8 +137,8 @@ export class TaskStore {
     const counts = this.db.prepare(`SELECT
       SUM(CASE WHEN state NOT IN (${terminalSql}) OR cleanup_pending=1 THEN 1 ELSE 0 END) AS unfinished,
       SUM(CASE WHEN user_id=? AND (state NOT IN (${terminalSql}) OR cleanup_pending=1) THEN 1 ELSE 0 END) AS userUnfinished,
-      SUM(CASE WHEN connection_id IS NOT NULL AND state NOT IN (${terminalSql}) THEN 1 ELSE 0 END) AS active,
-      SUM(CASE WHEN user_id=? AND connection_id IS NOT NULL AND state NOT IN (${terminalSql}) THEN 1 ELSE 0 END) AS userActive
+      SUM(CASE WHEN connection_id IS NOT NULL AND state NOT IN (${terminalSql},'AWAITING_RECEIPT') THEN 1 ELSE 0 END) AS active,
+      SUM(CASE WHEN user_id=? AND connection_id IS NOT NULL AND state NOT IN (${terminalSql},'AWAITING_RECEIPT') THEN 1 ELSE 0 END) AS userActive
       FROM transfers`).get(actor.userId, actor.userId) as { unfinished: number | null; userUnfinished: number | null; active: number | null; userActive: number | null };
     if ((counts.active ?? 0) >= LIMITS.maxActiveTasks || (counts.userActive ?? 0) >= LIMITS.maxUserActiveTasks
       || (counts.unfinished ?? 0) >= 200 || (counts.userUnfinished ?? 0) >= 20) throw new DatabaseError('TASK_LIMIT');
@@ -210,7 +234,8 @@ export class TaskStore {
     if (offset === 0 && sha256 !== EMPTY_SHA256) throw new DatabaseError('DB_BAD_REQUEST');
     return this.db.transaction(() => {
       const { actor, row } = this.owned(data); this.active(actor, row); this.lease(row, connectionId, epoch);
-      if (row.state !== 'TRANSFERRING') throw new DatabaseError('BAD_STATE');
+      if (row.state !== 'TRANSFERRING' && !(row.direction === 'upload' && row.state === 'VERIFYING')
+        && !(row.direction === 'download' && row.state === 'AWAITING_RECEIPT')) throw new DatabaseError('BAD_STATE');
       if (offset < row.durable_offset || offset > row.expected_size) throw new DatabaseError('OFFSET_MISMATCH');
       if (offset === row.durable_offset) {
         if (sha256 !== row.durable_prefix_sha256) throw new DatabaseError('HASH_MISMATCH');
@@ -219,6 +244,112 @@ export class TaskStore {
       const now = this.now(row);
       this.db.prepare('UPDATE transfers SET durable_offset=?,durable_prefix_sha256=?,task_revision=?,updated_at_ms=?,expires_at_ms=? WHERE id=?')
         .run(offset, sha256, this.nextRevision(row), now, Math.min(now + DAY, row.created_at_ms + 7 * DAY), row.id);
+      return snapshot(this.get(row.id));
+    }).immediate();
+  }
+
+  verifying(input: unknown): TaskSnapshot {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'leaseEpoch']);
+    const connectionId = identifier(data.connectionId), epoch = decimal(data.leaseEpoch, Number.MAX_SAFE_INTEGER, 1);
+    return this.db.transaction(() => {
+      const { actor, row } = this.owned(data); this.active(actor, row); this.lease(row, connectionId, epoch);
+      if (row.direction !== 'upload' || !['TRANSFERRING', 'VERIFYING'].includes(row.state)) throw new DatabaseError('BAD_STATE');
+      if (row.state === 'TRANSFERRING') this.db.prepare("UPDATE transfers SET state='VERIFYING',task_revision=?,updated_at_ms=? WHERE id=?")
+        .run(this.nextRevision(row), this.now(row), row.id);
+      return snapshot(this.get(row.id));
+    }).immediate();
+  }
+
+  committing(input: unknown): TaskCommittingResult {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'leaseEpoch', 'verifiedSize', 'verifiedSha256']);
+    const connectionId = identifier(data.connectionId), epoch = decimal(data.leaseEpoch, Number.MAX_SAFE_INTEGER, 1);
+    const size = decimal(data.verifiedSize, LIMITS.maxFileBytes), sha256 = digest(data.verifiedSha256);
+    return this.db.transaction(() => {
+      const { actor, row } = this.owned(data); this.active(actor, row); this.lease(row, connectionId, epoch);
+      if (row.direction !== 'upload' || !['VERIFYING', 'COMMITTING'].includes(row.state)) throw new DatabaseError('BAD_STATE');
+      this.verified(row, size, sha256); this.reservation(row);
+      if (row.state === 'VERIFYING') {
+        const now = this.now(row);
+        this.db.prepare(`INSERT INTO upload_commit_intents(transfer_id,file_id,object_id,version,size,sha256,auth_version,acl_version,created_at_ms)
+          VALUES(?,?,?,'1',?,?,?,?,?)`).run(row.id, randomUUID(), randomUUID(), size, sha256, actor.expectedAuthVersion, actor.aclVersion, now);
+        this.db.prepare("UPDATE transfers SET state='COMMITTING',task_revision=?,updated_at_ms=? WHERE id=?")
+          .run(this.nextRevision(row), now, row.id);
+        this.audit('UPLOAD_COMMIT_PREPARED', actor.userId, 'OK');
+      }
+      const intent = this.intent(row.id);
+      if (!intent) throw new DatabaseError('DB_CORRUPT');
+      return { task: snapshot(this.get(row.id)), intent };
+    }).immediate();
+  }
+
+  commitUpload(input: unknown): TaskSnapshot {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'leaseEpoch', 'objectId', 'verifiedSize', 'verifiedSha256']);
+    const connectionId = identifier(data.connectionId), epoch = decimal(data.leaseEpoch, Number.MAX_SAFE_INTEGER, 1), objectId = identifier(data.objectId);
+    const size = decimal(data.verifiedSize, LIMITS.maxFileBytes), sha256 = digest(data.verifiedSha256);
+    return this.db.transaction(() => {
+      const { actor, row } = this.owned(data);
+      if (row.direction !== 'upload' || !['COMMITTING', 'COMPLETED'].includes(row.state)) throw new DatabaseError('BAD_STATE');
+      const intent = this.intent(row.id);
+      if (!intent) throw new DatabaseError('DB_CORRUPT');
+      if (intent.objectId !== objectId || intent.size !== String(size) || intent.sha256 !== sha256) throw new DatabaseError('COMMIT_MISMATCH');
+      this.verified(row, size, sha256);
+      if (row.state === 'COMPLETED') return snapshot(row);
+      this.active(actor, row); this.lease(row, connectionId, epoch); this.reservation(row);
+      const now = this.now(row);
+      const file: TransferFile = { fileId: intent.fileId, dirId: row.dir_id, objectId, version: intent.version,
+        name: row.name, size: String(size), sha256, committedAtMs: now };
+      this.db.prepare(`INSERT INTO files(id,dir_id,name,name_key,object_id,version,size,sha256,owner_id,committed_at_ms,status)
+        VALUES(?,?,?,?,?,?,?,?,?,?,'AVAILABLE')`).run(file.fileId, row.dir_id, row.name, row.name_key, objectId, file.version, file.size, sha256, actor.userId, now);
+      this.db.prepare(`UPDATE transfers SET state='COMPLETED',connection_id=NULL,task_revision=?,updated_at_ms=?,expires_at_ms=?,
+        file_id=?,file_snapshot=?,reservation='CONVERTED',cleanup_pending=1,storage_charge_bytes=0,error_json=NULL WHERE id=?`)
+        .run(this.nextRevision(row), now, now + 7 * DAY, file.fileId, JSON.stringify(file), row.id);
+      this.db.prepare('DELETE FROM name_reservations WHERE transfer_id=?').run(row.id);
+      this.audit('TASK_COMPLETED', actor.userId, 'OK');
+      return snapshot(this.get(row.id));
+    }).immediate();
+  }
+
+  awaitingReceipt(input: unknown): TaskSnapshot {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'connectionId', 'leaseEpoch']);
+    const connectionId = identifier(data.connectionId), epoch = decimal(data.leaseEpoch, Number.MAX_SAFE_INTEGER, 1);
+    return this.db.transaction(() => {
+      const { actor, row } = this.owned(data); this.active(actor, row); this.lease(row, connectionId, epoch);
+      if (row.direction !== 'download' || !['TRANSFERRING', 'AWAITING_RECEIPT'].includes(row.state)) throw new DatabaseError('BAD_STATE');
+      if (row.state === 'TRANSFERRING') {
+        const now = this.now(row);
+        this.db.prepare("UPDATE transfers SET state='AWAITING_RECEIPT',task_revision=?,updated_at_ms=?,expires_at_ms=? WHERE id=?")
+          .run(this.nextRevision(row), now, Math.min(now + DAY, row.created_at_ms + 7 * DAY), row.id);
+      }
+      return snapshot(this.get(row.id));
+    }).immediate();
+  }
+
+  receipt(input: unknown): TaskSnapshot {
+    const data = object(input, ['userId', 'expectedAuthVersion', 'transferId', 'receipt']);
+    const proof = object(data.receipt, ['receiptId', 'objectId', 'version', 'size', 'sha256']);
+    const receiptId = identifier(proof.receiptId), objectId = identifier(proof.objectId), fileVersion = version(proof.version);
+    const size = decimal(proof.size, LIMITS.maxFileBytes), sha256 = digest(proof.sha256);
+    return this.db.transaction(() => {
+      const { actor, row } = this.owned(data);
+      if (row.direction !== 'download') throw new DatabaseError('BAD_STATE');
+      const existing = this.db.prepare('SELECT * FROM download_receipts WHERE user_id=? AND receipt_id=?').get(actor.userId, receiptId) as {
+        transfer_id: string; object_id: string; version: string; size: number; sha256: string;
+      } | undefined;
+      if (existing && (existing.transfer_id !== row.id || existing.object_id !== objectId || existing.version !== fileVersion
+        || existing.size !== size || existing.sha256 !== sha256)) throw new DatabaseError('IDEMPOTENCY_CONFLICT');
+      const file = JSON.parse(row.file_snapshot!) as TransferFile;
+      if (file.objectId !== objectId || file.version !== fileVersion || file.size !== String(size) || file.sha256 !== sha256) throw new DatabaseError('RECEIPT_MISMATCH');
+      if (row.state === 'COMPLETED') return snapshot(row);
+      if (row.state !== 'AWAITING_RECEIPT') throw new DatabaseError('BAD_STATE');
+      this.active(actor, row);
+      if (row.durable_offset === row.expected_size && row.durable_prefix_sha256 !== row.sha256) throw new DatabaseError('HASH_MISMATCH');
+      const now = this.now(row);
+      this.db.prepare(`INSERT INTO download_receipts(user_id,receipt_id,transfer_id,object_id,version,size,sha256,received_at_ms)
+        VALUES(?,?,?,?,?,?,?,?)`).run(actor.userId, receiptId, row.id, objectId, fileVersion, size, sha256, now);
+      this.db.prepare(`UPDATE transfers SET state='COMPLETED',connection_id=NULL,task_revision=?,updated_at_ms=?,expires_at_ms=?,
+        durable_offset=expected_size,durable_prefix_sha256=sha256,error_json=NULL WHERE id=?`)
+        .run(this.nextRevision(row), now, now + 7 * DAY, row.id);
+      this.audit('TASK_COMPLETED', actor.userId, 'OK');
       return snapshot(this.get(row.id));
     }).immediate();
   }
@@ -331,8 +462,8 @@ export class TaskStore {
     let last: TaskRow | undefined;
     for (const row of rows) {
       if (tasks.length >= limit) break;
-      const item = recovery ? { task: snapshot(row), connectionId: row.connection_id, cleanupPending: row.cleanup_pending === 1,
-        storageChargeBytes: String(row.storage_charge_bytes) } : snapshot(row);
+      const item = recovery ? { task: snapshot(row), userId: row.user_id, connectionId: row.connection_id, expectedAuthVersion: row.auth_version,
+        cleanupPending: row.cleanup_pending === 1, storageChargeBytes: String(row.storage_charge_bytes), commitIntent: this.intent(row.id) } : snapshot(row);
       const wire = { ...createSuccessMetadata(), tasks: [...tasks, item], nextCursor: 'A'.repeat(2048) };
       if (Buffer.byteLength(JSON.stringify(wire)) + 6 * 512 > 16 * 1024) {
         if (!tasks.length) throw new DatabaseError('METADATA_TOO_LARGE');

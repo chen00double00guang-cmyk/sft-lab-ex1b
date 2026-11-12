@@ -87,7 +87,7 @@ export async function migrateCatalog(db: Database.Database, path: string, existi
 }
 
 export async function migrateTasks(db: Database.Database, path: string, existingVersionTwo: boolean): Promise<void> {
-  if (db.pragma('user_version', { simple: true }) === 3) return;
+  if ((db.pragma('user_version', { simple: true }) as number) >= 3) return;
   if (existingVersionTwo) await backupBeforeMigration(db, path, 3);
   db.transaction(() => {
     db.exec(`
@@ -123,6 +123,29 @@ export async function migrateTasks(db: Database.Database, path: string, existing
         WHEN EXISTS(SELECT 1 FROM name_reservations WHERE dir_id=NEW.parent_id AND name_key=NEW.name_key)
         BEGIN SELECT RAISE(ABORT,'catalog name reserved'); END;
       PRAGMA user_version=3;
+    `);
+    if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
+  })();
+}
+
+export async function migrateTaskCompletion(db: Database.Database, path: string, existingVersionThree: boolean): Promise<void> {
+  if ((db.pragma('user_version', { simple: true }) as number) >= 4) return;
+  if (existingVersionThree) await backupBeforeMigration(db, path, 4);
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE upload_commit_intents (
+        transfer_id TEXT PRIMARY KEY REFERENCES transfers(id), file_id TEXT NOT NULL UNIQUE, object_id TEXT NOT NULL UNIQUE,
+        version TEXT NOT NULL, size INTEGER NOT NULL CHECK(size BETWEEN 0 AND 2147483648), sha256 TEXT NOT NULL,
+        auth_version INTEGER NOT NULL CHECK(auth_version>0), acl_version INTEGER NOT NULL CHECK(acl_version>0),
+        created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0)
+      );
+      CREATE TABLE download_receipts (
+        user_id TEXT NOT NULL REFERENCES users(id), receipt_id TEXT NOT NULL,
+        transfer_id TEXT NOT NULL UNIQUE REFERENCES transfers(id), object_id TEXT NOT NULL,
+        version TEXT NOT NULL, size INTEGER NOT NULL CHECK(size BETWEEN 0 AND 2147483648), sha256 TEXT NOT NULL,
+        received_at_ms INTEGER NOT NULL CHECK(received_at_ms>=0), PRIMARY KEY(user_id,receipt_id)
+      );
+      PRAGMA user_version=4;
     `);
     if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
   })();
