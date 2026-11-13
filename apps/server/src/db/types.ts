@@ -92,6 +92,7 @@ export interface DbCommands {
   'users.get': { input: { userId: string }; output: PublicUser | null };
   'users.setPassword': { input: { userId: string; credential: PasswordCredential }; output: PublicUser };
   'users.setEnabled': { input: { userId: string; enabled: boolean }; output: PublicUser };
+  'users.setBandwidth': { input: { userId: string; uploadBps: number; downloadBps: number }; output: PublicUser };
   'auth.lookupPassword': { input: { username: string }; output: PasswordRecord | null };
   'auth.confirmPassword': { input: { userId: string; expectedAuthVersion: number; attemptId: string; connectionId: string }; output: Principal | null };
   'auth.recordFailure': { input: { attemptId: string; connectionId: string }; output: null };

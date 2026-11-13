@@ -150,6 +150,16 @@ export class MetadataStore {
         const row = this.getUser(identifier(data.userId));
         return row ? publicUser(row) : null;
       }
+      case 'users.setBandwidth': {
+        const data = object(input, ['userId', 'uploadBps', 'downloadBps']), userId = identifier(data.userId);
+        const upload = integer(data.uploadBps, 65536, 64 * 1024 ** 2), download = integer(data.downloadBps, 65536, 64 * 1024 ** 2);
+        return this.db.transaction(() => {
+          if (!this.getUser(userId)) throw new DatabaseError('DB_NOT_FOUND');
+          this.db.prepare('UPDATE users SET upload_bps=?,download_bps=? WHERE id=?').run(upload, download, userId);
+          this.audit('BANDWIDTH_CHANGED', userId, 'OK');
+          return publicUser(this.getUser(userId)!);
+        }).immediate();
+      }
       case 'users.setPassword':
       case 'users.setEnabled': {
         const isPassword = request.command === 'users.setPassword';

@@ -12,6 +12,8 @@ import { UploadWriter } from './upload-writer.js';
 import { DownloadCoordinator } from './downloads.js';
 import { StartupRecovery } from './recovery.js';
 import { ResumeCoordinator } from './resume.js';
+import { TransferBandwidth } from './bandwidth.js';
+import type { UserRates } from '../../../../packages/domain/src/bandwidth.js';
 import { bytes, codeOf, disconnectCode, interruption, uncertain, idOf, leaseKey, terminal, transferError, type TransferPeer } from './common.js';
 export type { TransferPeer } from './common.js';
 export { transferError } from './common.js';
@@ -35,6 +37,7 @@ export class TransferCoordinator {
   private readonly credit: CreditLedger;
   private readonly downloads: DownloadCoordinator;
   private readonly resumes: ResumeCoordinator;
+  private readonly bandwidth: TransferBandwidth | null;
   private readonly retired = new Map<string, RetiredUpload>();
   private readonly pending = new Set<Promise<void>>();
   private readonly keyRequests = new Map<string, Set<Promise<void>>>();
@@ -47,10 +50,17 @@ export class TransferCoordinator {
   private drainPromise: Promise<void> | null = null;
   private constructor(private readonly db: DatabaseClient, private readonly files: ServerFiles,
     private readonly dataDir: string, private readonly hashes: HashPool,
-    private readonly log: (event: string, code: string) => void, private readonly enableResume: boolean) {
+    private readonly log: (event: string, code: string) => void, private readonly enableResume: boolean, enableBandwidth: boolean) {
     this.credit = new CreditLedger({ activeTasks: db.resources.maxActiveTasks,
       userTasks: Math.min(db.resources.maxActiveTasks, db.resources.maxUserActiveTasks) });
-    this.downloads = new DownloadCoordinator({ database: db, files, hashes, credit: this.credit, log, enableResume });
+    this.bandwidth = enableBandwidth ? new TransferBandwidth(db, () => this.kickAll(), (error, id) => {
+      this.log('BANDWIDTH_SCHEDULE_FAILED', codeOf(error));
+      const upload = [...this.uploads.values()].find(value => value.creditId === id);
+      if (upload) void this.fail(upload, codeOf(error)).catch(() => {});
+      else this.downloads.scheduleFailed(id, error);
+    }) : null;
+    this.downloads = new DownloadCoordinator({ database: db, files, hashes, credit: this.credit, log, enableResume,
+      ...(this.bandwidth ? { bandwidth: this.bandwidth } : {}) });
     this.resumes = new ResumeCoordinator(db, files, hashes, {
       handoff: (actor, task) => this.handoff(actor, task),
       reserve: actor => { const id = randomUUID(); this.credit.admit(id, actor.connectionId, actor.userId); return id; },
@@ -63,10 +73,10 @@ export class TransferCoordinator {
     }, log);
   }
 
-  static async open(options: { database: DatabaseClient; dataDir: string; hashWorkerUrl?: URL; enableResume?: boolean; log?(event: string, code: string): void }): Promise<TransferCoordinator> {
+  static async open(options: { database: DatabaseClient; dataDir: string; hashWorkerUrl?: URL; enableResume?: boolean; enableBandwidth?: boolean; log?(event: string, code: string): void }): Promise<TransferCoordinator> {
     const files = await ServerFiles.open(options.dataDir);
     const hashes = new HashPool(options.hashWorkerUrl ? { workerUrl: options.hashWorkerUrl } : {});
-    const value = new TransferCoordinator(options.database, files, options.dataDir, hashes, options.log ?? (() => {}), options.enableResume === true);
+    const value = new TransferCoordinator(options.database, files, options.dataDir, hashes, options.log ?? (() => {}), options.enableResume === true, options.enableBandwidth === true);
     try { await value.recover(); }
     catch (error) { await hashes.close(); throw error; }
     value.timer = setInterval(() => {
@@ -82,7 +92,18 @@ export class TransferCoordinator {
       MessageType.TASK_STATUS, MessageType.TASK_LIST, MessageType.CANCEL].some(value => value === type);
   }
   stats() { const downloads = this.downloads.stats(); return { ...this.credit.stats(), uploads: this.uploads.size,
-    downloads: downloads.downloads, pending: this.pending.size + downloads.pending + this.resumes.stats().pending }; }
+    downloads: downloads.downloads, pending: this.pending.size + downloads.pending + this.resumes.stats().pending,
+    ...(this.bandwidth ? { bandwidth: this.bandwidth.stats() } : {}) }; }
+  async setBandwidth(userId: string, rates: UserRates): Promise<void> {
+    if (!this.bandwidth || this.closing) throw new DatabaseError('SERVICE_MAINTENANCE');
+    await this.bandwidth.setRates(userId, rates);
+  }
+  bandwidthSnapshot(userId: string) { return this.bandwidth?.snapshot(userId) ?? null; }
+  private kickAll(): void {
+    if (this.closing) return;
+    for (const upload of this.uploads.values()) void this.grant(upload).catch(error => this.fail(upload, codeOf(error))).catch(() => {});
+    this.downloads.wake();
+  }
   private actor(peer: TransferPeer) {
     const principal = peer.principal();
     if (!principal || peer.wire.signal.aborted || this.closing) throw new DatabaseError('AUTH_REQUIRED');
@@ -118,9 +139,9 @@ export class TransferCoordinator {
     if (frame.header.type === MessageType.PAUSE || frame.header.type === MessageType.RESUME) {
       const message = validateResumeRequest(frame, 'client');
       try {
-        this.actor(peer);
+        const actor = this.actor(peer);
         if (!this.enableResume || peer.resume !== true) throw new DatabaseError('UNSUPPORTED_OPERATION');
-        if (message.type === MessageType.RESUME) { await this.resumes.request(peer, frame, message.metadata); return; }
+        if (message.type === MessageType.RESUME) { await this.bandwidth?.ensure(actor.userId); this.actor(peer); await this.resumes.request(peer, frame, message.metadata); return; }
         if (this.downloads.owns(idOf(frame))) await this.downloads.pause(peer, frame, message.metadata);
         else {
           const upload = this.uploads.get(idOf(frame));
@@ -140,6 +161,7 @@ export class TransferCoordinator {
     const message = validateG2Request(frame, 'client');
     try {
       const actor = this.actor(peer), transferId = idOf(frame);
+      if (message.type === MessageType.UPLOAD_BEGIN || message.type === MessageType.DOWNLOAD_BEGIN) { await this.bandwidth?.ensure(actor.userId); this.actor(peer); }
       if (message.type === MessageType.UPLOAD_BEGIN) { await this.begin(peer, actor, frame, message.metadata); return; }
       if (message.type === MessageType.DOWNLOAD_BEGIN) { await this.downloads.begin(peer, frame, message.metadata); return; }
       if (message.type === MessageType.RECEIPT) { await this.downloads.receipt(peer, frame, message.metadata); return; }
@@ -212,7 +234,9 @@ export class TransferCoordinator {
       const tail = { offset: upload.drainingOffset ?? upload.writer.snapshot().acceptedOffset, limit: upload.limit };
       this.drainData(tail, frame); upload.drainingOffset = tail.offset; return Promise.resolve();
     }
+    const accepted = upload.writer.snapshot().acceptedOffset;
     const job = upload.writer.receive(Number(frame.header.offset), frame.payload);
+    if (upload.writer.snapshot().acceptedOffset > accepted) this.bandwidth?.consume(upload.creditId, frame.payload.byteLength);
     return job.catch(async error => {
       if (codeOf(error) === 'FLOW_CONTROL' && this.uploads.get(upload.task.transferId) === upload) peer.wire.close('FLOW_CONTROL');
       if (upload.pausing) {
@@ -274,7 +298,7 @@ export class TransferCoordinator {
       catch (failure) { closed = false; this.log('TRANSFER_SUSPEND_FAILED', codeOf(failure)); }
       try { await file?.close(); }
       catch (failure) { closed = false; this.log('TRANSFER_CLEANUP_FAILED', codeOf(failure)); }
-      finally { if (!upload) this.credit.remove(creditId); }
+      finally { if (!upload) { this.credit.remove(creditId); this.bandwidth?.detach(creditId); } }
       if (upload) { await this.fail(upload, code); }
       else if (resumable && (interruption(code) || uncertain(code))) {
         if (closed && interruption(code)) {
@@ -335,6 +359,7 @@ export class TransferCoordinator {
         if (!current.stopping && !current.pausing && !terminal(current.task)) void this.fail(current, codeOf(error)).catch(failure => this.log('TRANSFER_FAILED', codeOf(failure)));
       }); },
     });
+    this.bandwidth?.attach(creditId, actor.userId, 'upload');
     return current;
   }
   private async handoff(actor: TaskActor, task: TaskSnapshot): Promise<void> {
@@ -362,7 +387,7 @@ export class TransferCoordinator {
       this.remember(upload, await this.db.call('tasks.start', upload.actor)); this.actor(peer);
     } catch (error) {
       if (upload) await this.fail(upload, peer.wire.signal.aborted ? disconnectCode(peer) : this.closing ? 'SERVER_SHUTDOWN' : codeOf(error));
-      else this.credit.remove(creditId);
+      else { this.credit.remove(creditId); this.bandwidth?.detach(creditId); }
       throw error;
     }
   }
@@ -375,12 +400,29 @@ export class TransferCoordinator {
   }
 
   private async grant(upload: Upload): Promise<void> {
-    if (upload.stopping || upload.pausing || !upload.admitted || this.uploads.get(upload.task.transferId) !== upload || upload.writer.snapshot().sealed) return;
+    if (this.closing || upload.stopping || upload.pausing || !upload.admitted || this.uploads.get(upload.task.transferId) !== upload || upload.writer.snapshot().sealed) return;
+    if (this.bandwidth) {
+      this.bandwidth.schedule(upload.actor.userId, upload.creditId, async () => this.grantQuantum(upload)); return;
+    }
     this.owned(upload, upload.peer, upload.actor.leaseEpoch);
     const extra = Math.min(Number(upload.task.size) - upload.limit, this.credit.available(upload.creditId));
     if (!this.credit.reserve(upload.creditId, extra)) throw new DatabaseError('SERVER_BUSY');
     upload.limit += extra; upload.writer.grant(upload.limit);
     await upload.peer.wire.event(MessageType.WINDOW, { leaseEpoch: upload.actor.leaseEpoch, sendLimit: String(upload.limit) }, { transferId: bytes(upload.task.transferId) });
+  }
+  private async grantQuantum(upload: Upload): Promise<number | null> {
+    if (this.closing || upload.stopping || upload.pausing || !upload.admitted || this.uploads.get(upload.task.transferId) !== upload
+      || upload.writer.snapshot().sealed || !this.bandwidth!.allowed(upload.actor.userId)) return null;
+    const count = Math.min(this.db.resources.maxPayloadBytes, 64 * 1024, Number(upload.task.size) - upload.limit);
+    if (count === 0 || this.credit.available(upload.creditId) < count) return null;
+    try {
+      this.owned(upload, upload.peer, upload.actor.leaseEpoch);
+      if (!this.bandwidth!.take(upload.creditId, count)) return this.bandwidth!.delay(upload.creditId, count);
+      if (!this.credit.reserve(upload.creditId, count)) throw new DatabaseError('SERVER_BUSY');
+      upload.limit += count; upload.writer.grant(upload.limit);
+      await upload.peer.wire.event(MessageType.WINDOW, { leaseEpoch: upload.actor.leaseEpoch, sendLimit: String(upload.limit) }, { transferId: bytes(upload.task.transferId) });
+      return 0;
+    } catch (error) { await this.fail(upload, codeOf(error)); return null; }
   }
 
   private remember(upload: Upload, task: TaskSnapshot): void {
@@ -533,6 +575,7 @@ export class TransferCoordinator {
       }
       upload.peer.wire.signal.removeEventListener('abort', upload.disconnect);
       this.credit.remove(upload.creditId); upload.admitted = false;
+      this.bandwidth?.detach(upload.creditId);
       if (this.uploads.get(upload.task.transferId) === upload) this.uploads.delete(upload.task.transferId);
     }
   }
@@ -660,7 +703,7 @@ export class TransferCoordinator {
   }
   close(): Promise<void> {
     this.closePromise ??= (async () => {
-      await this.drain(); await this.downloads.close(); await this.hashes.close();
+      await this.drain(); await this.downloads.close(); await this.bandwidth?.close(); await this.hashes.close();
     })();
     return this.closePromise;
   }

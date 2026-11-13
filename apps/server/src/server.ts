@@ -10,6 +10,7 @@ import { createServerTlsOptions, PasswordService, KEY_AUTH_EXPORTER_LABEL, type 
 import { WireConnection } from '../../../packages/transport/src/connection.js';
 import { Heartbeat } from '../../../packages/transport/src/heartbeat.js';
 import { MessageType, ProtocolError, G1_DEFAULT_LIMITS, G1_HEARTBEAT, createSuccessMetadata as successMetadata, validateG1Request, validateG2Request, type Frame, type JsonObject } from '../../../packages/protocol/src/index.js';
+import type { UserRates } from '../../../packages/domain/src/bandwidth.js';
 
 interface Peer {
   id: string; raw: Socket; wire: WireConnection | null; hello: boolean;
@@ -31,6 +32,8 @@ export interface ServerOptions {
   enableResume?: boolean;
   /** Enabled only once the staged public-key authentication handlers are requested. */
   enableKeyAuth?: boolean;
+  /** Staged until the aggregate bandwidth measurement gate passes. */
+  enableBandwidth?: boolean;
   log?: (entry: { event: string; code: string; connectionId?: string }) => void;
 }
 
@@ -86,6 +89,7 @@ export class SftServer {
     if (this.options.dataDir) this.transfers = await TransferCoordinator.open({ database: this.options.database,
       dataDir: this.options.dataDir, ...(this.options.hashWorkerUrl ? { hashWorkerUrl: this.options.hashWorkerUrl } : {}),
       enableResume: this.options.enableResume === true,
+      enableBandwidth: this.options.enableBandwidth === true,
       log: (event, code) => this.log(event, code) });
     if (this.stopping) throw new Error('Server startup cancelled');
     await new Promise<void>((resolve, reject) => {
@@ -270,6 +274,11 @@ export class SftServer {
       transfers: this.transfers?.stats() ?? null,
       peers: [...this.peers.values()].map(peer => ({ connectionId: peer.id, hello: peer.hello, heartbeat: peer.heartbeat?.stats() ?? null })) };
   }
+  async setBandwidth(userId: string, rates: UserRates): Promise<void> {
+    if (!this.transfers || this.stopping) throw new DatabaseError('SERVICE_MAINTENANCE');
+    await this.transfers.setBandwidth(userId, rates);
+  }
+  bandwidthSnapshot(userId: string) { return this.transfers?.bandwidthSnapshot(userId) ?? null; }
 
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;

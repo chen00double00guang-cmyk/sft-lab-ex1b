@@ -50,6 +50,17 @@ test('DB Worker uses WAL/FULL, persists identities through restart and exposes n
   await restarted.close();
 });
 
+test('bandwidth adjustments persist atomically with audit and reject out-of-range input', async () => {
+  const client = clientFor('bandwidth'), user = await client.call('users.create', { username: 'bandwidth', credential: secret() });
+  for (const value of [65535, 67108865, 1.5]) await assert.rejects(client.call('users.setBandwidth', { userId: user.userId, uploadBps: value, downloadBps: 65536 }), { code: 'DB_BAD_REQUEST' });
+  const adjusted = await client.call('users.setBandwidth', { userId: user.userId, uploadBps: 65536, downloadBps: 67108864 });
+  assert.equal(adjusted.authVersion, user.authVersion); assert.equal(adjusted.uploadBps, 65536); assert.equal(adjusted.downloadBps, 67108864);
+  await client.close(); const restarted = clientFor('bandwidth'); assert.deepEqual(await restarted.call('users.get', { userId: user.userId }), adjusted);
+  assert.equal((await restarted.call('health', {})).auditEvents, 2); await restarted.close();
+  const db = new Database(join(root, 'bandwidth/metadata.db'), { readonly: true });
+  try { assert.equal((db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event='BANDWIDTH_CHANGED'").get() as { n: number }).n, 1); } finally { db.close(); }
+});
+
 test('DB confirmation rechecks disable/reset versions and writes safe audit atomically', async () => {
   const client = clientFor('versions');
   const user = await client.call('users.create', { username: 'alice', credential: secret() });
@@ -123,7 +134,9 @@ test('DB Worker startup/schema failure rejects every waiter without exposing SQL
 test('DB request timeout/worker death rejects in-flight work instead of hanging or reusing connection', async () => {
   const hanging = join(root, 'hanging.mjs');
   await writeFile(hanging, "import {parentPort} from 'node:worker_threads'; parentPort.postMessage({ready:true}); parentPort.on('message',()=>{});\n");
-  const client = clientFor('timeout', { workerUrl: pathToFileURL(hanging), timeoutMs: 300 });
+  // Allow the inherited TS loader to start under the concurrent suite, then
+  // exercise an unanswered request rather than an accidental startup timeout.
+  const client = clientFor('timeout', { workerUrl: pathToFileURL(hanging), timeoutMs: 2000 });
   await assert.rejects(client.call('health', {}), { code: 'DB_REQUEST_TIMEOUT' });
   assert.equal(client.stats().pending, 0);
   await assert.rejects(client.call('health', {}), { code: 'DB_REQUEST_TIMEOUT' });
