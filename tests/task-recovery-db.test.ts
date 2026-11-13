@@ -255,7 +255,7 @@ test('recoveryFail cannot cross a reset or newer lease and rolls back all termin
     await assert.rejects(f.client.call('tasks.recoveryFail', { ...pending, expectedResetOperationId: null }), { code: 'STALE_LEASE' });
     const before = persisted(db);
     db.exec("CREATE TRIGGER fail_recovery BEFORE INSERT ON audit_events WHEN NEW.event='TASK_TERMINATED' BEGIN SELECT RAISE(ABORT,'injected'); END");
-    await assert.rejects(f.client.call('tasks.recoveryFail', pending), { code: 'DB_UNAVAILABLE' });
+    await assert.rejects(f.client.call('tasks.recoveryFail', pending), { code: 'AUDIT_WRITE_FAILED' });
     assert.deepEqual(persisted(db), before); db.exec('DROP TRIGGER fail_recovery');
     const committed = await f.client.call('tasks.resetCommit', commit(input, prepared.task.taskRevision));
     await assert.rejects(f.client.call('tasks.recoveryFail', pending), { code: 'STALE_LEASE' });

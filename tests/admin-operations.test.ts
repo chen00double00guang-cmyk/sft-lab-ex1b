@@ -103,18 +103,20 @@ test('quota adjustment atomically preserves committed and reserved occupancy; or
   try { assert.equal((sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event='QUOTA_CHANGED'").get() as { n: number }).n, 1); } finally { sqlite.close(); }
   assert(pending.task.transferId);
 });
-test('real audit failure rolls back an ordinary command and moves the production service into visible maintenance', async t => {
+test('real ordinary audit failure rolls back, durably blocks new writes and preserves authorized sessions', async t => {
   const f = await fixture(); t.after(() => f.close()); const client = await f.connect(), userId = f.users[0]!.userId;
   const sqlite = new Sqlite(join(f.dataDir, 'metadata/metadata.db')); t.after(() => sqlite.close());
   sqlite.exec("CREATE TRIGGER quota_audit_failure BEFORE INSERT ON audit_events WHEN NEW.event='QUOTA_CHANGED' BEGIN SELECT RAISE(ABORT,'controlled audit failure'); END;");
-  await assert.rejects(f.call('users.setQuota', { userId, quotaBytes: f.size }), { code: 'ADMIN_MAINTENANCE_REQUIRED' });
+  await assert.rejects(f.call('users.setQuota', { userId, quotaBytes: f.size }), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((await f.db.call('users.get', { userId }))!.quotaBytes, f.users[0]!.quotaBytes);
-  const end = performance.now() + 2000; while (client.session.snapshot().state !== 'disconnected' && performance.now() < end) await delay(5);
-  assert.equal(client.session.snapshot().state, 'disconnected');
-  const health = await f.call('health'); assert.equal(health.healthy, false); assert.equal(health.phase, 'MAINTENANCE');
+  assert.equal(client.session.snapshot().state, 'authenticated');
+  const health = await f.call('health'); assert.equal(health.healthy, false); assert.equal(health.phase, 'READY');
   assert.equal((health.database as { integrity: string }).integrity, 'ok');
-  await assert.rejects(f.call('directories.create', { parentId: null, name: '禁止后续写' }), { code: 'ADMIN_MAINTENANCE_REQUIRED' });
-  assert.equal((await f.call('maintenance.status')).maintenance, true);
+  assert.equal((health.audit as { blocked: boolean }).blocked, true);
+  await assert.rejects(f.call('directories.create', { parentId: null, name: '禁止后续写' }), { code: 'AUDIT_RECOVERY_REQUIRED' });
+  assert.equal((await f.call('maintenance.status')).maintenance, false);
+  sqlite.exec('DROP TRIGGER quota_audit_failure'); assert.equal((await f.call('audit.recover')).blocked, false);
+  assert.equal((await f.call('health')).healthy, true); assert.equal(client.session.snapshot().state, 'authenticated');
 });
 test('bandwidth maintenance reaches the shared live scheduler and abort before admission leaves no side effect', async t => {
   const f = await fixture(); t.after(() => f.close()); const client = await f.connect(), userId = f.users[0]!.userId;

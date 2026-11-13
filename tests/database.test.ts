@@ -167,8 +167,9 @@ test('DB rollback includes account mutation when audit insert fails', async () =
   const db = new Database(join(root, 'audit/metadata.db'));
   db.exec("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT, 'injected failure'); END;");
   try {
-    await assert.rejects(client.call('users.setEnabled', { userId: user.userId, enabled: false }), { code: 'DB_UNAVAILABLE' });
+    await assert.rejects(client.call('users.setEnabled', { userId: user.userId, enabled: false }), { code: 'AUDIT_WRITE_FAILED' });
     assert.deepEqual(await client.call('users.get', { userId: user.userId }), user);
+    assert.equal((await client.call('maintenance.auditStatus', {})).blocked, true);
   } finally { db.close(); await client.close(); }
 });
 

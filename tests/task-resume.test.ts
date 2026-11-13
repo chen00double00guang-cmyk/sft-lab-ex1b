@@ -257,13 +257,15 @@ test('exactly 256 unique resume operations are retained and further operations f
 test('reset audit failures roll back intent admission and epoch/offset changes atomically', async () => {
   const f = await fixture('audit'), p = await paused(f), input = preparation(f, p.task), db = new Database(filename(f.name));
   db.exec("CREATE TRIGGER fail_reset BEFORE INSERT ON audit_events WHEN NEW.event='TASK_RESET_PREPARED' BEGIN SELECT RAISE(ABORT,'injected'); END");
-  await assert.rejects(f.client.call('tasks.resumePrepare', input), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(f.client.call('tasks.resumePrepare', input), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((db.prepare('SELECT COUNT(*) AS n FROM transfer_resume_operations').get() as { n: number }).n, 0);
   assert.equal((await f.client.call('tasks.recovery', {})).tasks[0]!.connectionId, null);
   db.exec('DROP TRIGGER fail_reset');
+  assert.equal((await f.client.call('maintenance.auditStatus', {})).blocked, true);
+  await f.client.call('maintenance.auditRecover', {});
   const prepared = await f.client.call('tasks.resumePrepare', input), command = commit(input, prepared.task.taskRevision);
   db.exec("CREATE TRIGGER fail_reset BEFORE INSERT ON audit_events WHEN NEW.event='TASK_RESET_COMMITTED' BEGIN SELECT RAISE(ABORT,'injected'); END");
-  await assert.rejects(f.client.call('tasks.resetCommit', command), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(f.client.call('tasks.resetCommit', command), { code: 'AUDIT_WRITE_FAILED' });
   const recovery = (await f.client.call('tasks.recovery', {})).tasks[0]!;
   assert.equal(recovery.task.leaseEpoch, '1'); assert.equal(recovery.task.state, 'PREPARING'); assert(recovery.resetIntent);
   db.exec('DROP TRIGGER fail_reset');

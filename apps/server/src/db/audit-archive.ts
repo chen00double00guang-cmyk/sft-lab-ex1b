@@ -192,6 +192,7 @@ export class AuditArchive {
     const result = this.db.prepare("SELECT COALESCE(SUM(pgsize),0) AS bytes FROM dbstat WHERE aggregate=TRUE AND name IN('audit_events','audit_events_time')").get() as { bytes: number };
     if (!Number.isSafeInteger(result.bytes) || result.bytes < 8192) unsafe(); return result.bytes;
   }
+  bytes(): number { return this.guard(() => this.liveBytes() + this.archiveBytes()); }
   status(): AuditArchiveStatus { return this.guard(() => {
     const liveBytes = this.liveBytes(), archiveBytes = this.archiveBytes(), totalBytes = liveBytes + archiveBytes;
     const liveRows = (this.db.prepare('SELECT COUNT(*) AS count FROM audit_events').get() as { count: number }).count;

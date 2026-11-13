@@ -45,13 +45,16 @@ export class RuntimeHealth {
   private async capture(): Promise<JsonObject> {
     const began = performance.now();
     const results = await Promise.allSettled([this.database.call('health', {}), this.database.call('maintenance.inspect', {}),
-      storageProbe(this.dataDir, this.database.resources.diskReserveBytes), this.database.call('maintenance.walStatus', {}), descriptorCount()]);
-    const [db, inspection, storage, wal, descriptors] = results, warnings: string[] = [];
+      storageProbe(this.dataDir, this.database.resources.diskReserveBytes), this.database.call('maintenance.walStatus', {}), descriptorCount(),
+      this.database.call('maintenance.auditStatus', {})]);
+    const [db, inspection, storage, wal, descriptors, audit] = results, warnings: string[] = [];
     const state = this.server.stats(), operational = this.server.operationalStats(), memory = process.memoryUsage(), logging = this.runtimeLog?.();
     const p95Ms = this.delay.count ? Math.round(this.delay.percentile(95) / 10000) / 100 : 0;
     if (p95Ms >= 100) warnings.push('EVENT_LOOP_DELAY');
     if (wal.status === 'fulfilled' && wal.value.warning) warnings.push('WAL_WARNING');
     if (wal.status === 'fulfilled' && wal.value.blocked) warnings.push('WAL_LIMIT');
+    if (audit.status === 'fulfilled' && audit.value.measurement?.warning) warnings.push('AUDIT_WARNING');
+    if (audit.status === 'rejected' || audit.value.blocked) warnings.push('AUDIT_RECOVERY_REQUIRED');
     if (descriptors.status === 'rejected') warnings.push('FD_UNAVAILABLE');
     if (memory.rss >= 900 * 1024 ** 2) warnings.push('MEMORY_PRESSURE');
     if (descriptors.status === 'fulfilled' && descriptors.value >= 900) warnings.push('FD_PRESSURE');
@@ -61,18 +64,22 @@ export class RuntimeHealth {
     const databaseOk = db.status === 'fulfilled' && db.value.integrity === 'ok' && inspection.status === 'fulfilled';
     const healthy = state.ready && databaseOk && storage.status === 'fulfilled' && wal.status === 'fulfilled' && !wal.value.blocked
       && !state.authentication.maintenance && operational.transfers?.recovery?.status === 'completed'
-      && !state.transfers?.bandwidth?.maintenance && !logging?.failed && !warnings.includes('MEMORY_PRESSURE') && !warnings.includes('FD_PRESSURE');
+      && !state.transfers?.bandwidth?.maintenance && !logging?.failed && audit.status === 'fulfilled' && !audit.value.blocked
+      && !warnings.includes('MEMORY_PRESSURE') && !warnings.includes('FD_PRESSURE');
     return {
       schemaVersion: 1, sampledAt: new Date().toISOString(), healthy, ready: state.ready,
       phase: state.authentication.maintenance ? 'MAINTENANCE' : state.admission.draining ? 'DRAINING' : state.ready ? 'READY' : 'STARTING', uptimeMs: Math.round(performance.now() - this.started), durationMs: Math.round(performance.now() - began),
       checks: { database: databaseOk ? 'ok' : 'failed', storage: storage.status === 'fulfilled' ? 'ok' : 'failed', eventLoop: this.delay.count ? 'sampled' : 'warming',
-        logging: logging ? logging.failed ? 'failed' : 'ok' : 'not-configured' },
+        logging: logging ? logging.failed ? 'failed' : 'ok' : 'not-configured',
+        audit: audit.status === 'fulfilled' && !audit.value.blocked ? 'ok' : 'failed' },
       eventLoop: { samples: this.delay.count, p95Ms, maxMs: this.delay.count ? Math.round(this.delay.max / 10000) / 100 : 0, targetP95Ms: 100 },
       database: db.status === 'fulfilled' ? { ...db.value } : { status: 'failed' },
       persisted: inspection.status === 'fulfilled' ? { tasks: { ...inspection.value.tasks }, storage: { ...inspection.value.storage }, files: { ...inspection.value.files } } : { status: 'failed' },
       storage: storage.status === 'fulfilled' ? storage.value : { status: 'failed' },
       wal: wal.status === 'fulfilled' ? { ...wal.value } : { bytes: null, warningBytes: 64 * 1024 ** 2, stopNewWritesBytes: 256 * 1024 ** 2, blocked: true },
       logging: logging ? { ...logging } : null,
+      audit: audit.status === 'fulfilled' ? { ...audit.value, measurement: audit.value.measurement ? { ...audit.value.measurement } : null }
+        : { blocked: true, faultCode: 'AUDIT_UNAVAILABLE', measurement: null },
       resources: { memory: { ...memory }, descriptors: descriptors.status === 'fulfilled' ? descriptors.value : null, active: process.getActiveResourcesInfo().slice(0, 128) },
       connections: { ...state.admission, authenticated: state.authentication.authenticated, hello: state.peers.filter(value => value.hello).length },
       tasks: state.transfers ? { ...state.transfers, bandwidth: state.transfers.bandwidth ? { ...state.transfers.bandwidth, scheduler: { ...state.transfers.bandwidth.scheduler } } : null } : {},

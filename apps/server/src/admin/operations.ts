@@ -13,16 +13,20 @@ import { validateRule, type AccessRule } from '../../../../packages/domain/src/a
 import { CleanupSchedule } from './cleanup-schedule.js';
 import { WalSchedule } from './wal-schedule.js';
 import type { WalCheckpoint } from '../db/types.js';
+import { auditRefusal } from '../db/audit-budget.js';
+import { AuditSchedule } from './audit-schedule.js';
 
-const ordinaryRefusals = new Set(['DB_NOT_FOUND', 'DB_CONFLICT', 'QUOTA_IN_USE', 'CATALOG_LIMIT', 'DIRECTORY_DEPTH_LIMIT', 'KEY_LIMIT', 'WAL_RECOVERY_BUSY']);
+const ordinaryRefusals = new Set(['DB_NOT_FOUND', 'DB_CONFLICT', 'QUOTA_IN_USE', 'CATALOG_LIMIT', 'DIRECTORY_DEPTH_LIMIT', 'KEY_LIMIT', 'WAL_RECOVERY_BUSY', 'AUDIT_RECOVERY_BUSY']);
 /** Explicit business allowlist, never a generic database-command proxy. */
 export class MaintenanceOperations {
   readonly writes: MaintenanceCoordinator;
   private readonly cleanupSchedule: CleanupSchedule;
   private readonly walSchedule: WalSchedule;
+  private readonly auditSchedule: AuditSchedule;
   private lastWalCheckpoint: WalCheckpoint | null = null;
   constructor(private readonly database: DatabaseClient, private readonly server: SftServer,
-    private readonly health: () => Promise<JsonObject>, private readonly receipts?: SecurityReceipts, logCleanup?: (code: string) => void, logWal?: (code: string) => void) {
+    private readonly health: () => Promise<JsonObject>, private readonly receipts?: SecurityReceipts, logCleanup?: (code: string) => void,
+    logWal?: (code: string) => void, logAudit?: (code: string) => void) {
     this.writes = new MaintenanceCoordinator({ onMaintenance: () => server.enterMaintenance() });
     if (receipts?.stats().maintenanceRequired) this.writes.failClosed();
     this.cleanupSchedule = new CleanupSchedule(() => this.collect(), logCleanup);
@@ -30,9 +34,22 @@ export class MaintenanceOperations {
       const result = await this.checkpoint();
       if (result.blocked || result.warning) logWal?.(result.blocked ? 'WAL_LIMIT' : 'WAL_WARNING');
     }, logWal);
+    this.auditSchedule = new AuditSchedule(async () => {
+      const result = await this.collectAudit();
+      const status = result.status as { blocked: boolean; measurement: { warning: boolean } | null };
+      if (status.blocked || status.measurement?.warning) logAudit?.(status.blocked ? 'AUDIT_RECOVERY_REQUIRED' : 'AUDIT_WARNING');
+    }, logAudit);
   }
   startCleanup(): void { this.cleanupSchedule.start(); }
   startWal(): void { this.walSchedule.start(); }
+  startAudit(): void { this.auditSchedule.start(); }
+  private collectAudit(signal?: AbortSignal): Promise<JsonObject> {
+    return this.write(async () => {
+      const result = await this.database.call('maintenance.auditCollect', {});
+      return { ...result, pruned: { ...result.pruned }, exported: { ...result.exported },
+        status: { ...result.status, measurement: result.status.measurement ? { ...result.status.measurement } : null } };
+    }, signal);
+  }
   private checkpoint(signal?: AbortSignal): Promise<JsonObject> {
     return this.write(async () => {
       const result = await this.database.call('maintenance.walCheckpoint', {}); this.lastWalCheckpoint = result;
@@ -46,6 +63,15 @@ export class MaintenanceOperations {
     switch (request.command) {
       case 'health': case 'status': fields(input, []); return this.health();
       case 'maintenance.status': fields(input, []); return { ...this.writes.stats() };
+      case 'audit.status': {
+        fields(input, []); const result = await this.database.call('maintenance.auditStatus', {});
+        return { ...result, measurement: result.measurement ? { ...result.measurement } : null, schedule: { ...this.auditSchedule.stats() } };
+      }
+      case 'audit.collect': fields(input, []); return this.collectAudit(signal);
+      case 'audit.recover': fields(input, []); return this.write(async () => {
+        const result = await this.database.call('maintenance.auditRecover', {});
+        return { ...result, measurement: result.measurement ? { ...result.measurement } : null };
+      }, signal);
       case 'wal.status': {
         fields(input, []); const status = await this.database.call('maintenance.walStatus', {});
         return { ...status, schedule: { ...this.walSchedule.stats() }, lastCheckpoint: this.lastWalCheckpoint
@@ -74,13 +100,15 @@ export class MaintenanceOperations {
         });
         const expected = data.expectedAclVersion === undefined ? {} : { expectedAclVersion: number(data.expectedAclVersion, 1, Number.MAX_SAFE_INTEGER) };
         return this.secure({ kind: 'ACL_REPLACED', userId, rules }, () => this.server.fenceAcl(userId, rules),
-          async () => ({ user: { ...(await this.database.call('acl.replace', { userId, rules, ...expected })) } }), signal);
+          async () => ({ user: { ...(await this.database.call('acl.replace', { userId, rules, ...expected })) } }), signal,
+          async () => { await this.database.call('acl.checkReplacement', { userId, rules, ...expected }); });
       }
       case 'users.setEnabled': {
         const data = fields(input, ['userId', 'enabled']), userId = id(data.userId);
         if (typeof data.enabled !== 'boolean') throw new AdminError('ADMIN_BAD_INPUT'); const enabled = data.enabled;
         return this.secure({ kind: enabled ? 'USER_ENABLED' : 'USER_DISABLED', userId }, () => this.server.fenceUser(userId),
-          async () => ({ user: { ...(await this.server.auth.setEnabled(userId, enabled)) } }), signal);
+          async () => ({ user: { ...(await this.server.auth.setEnabled(userId, enabled)) } }), signal,
+          enabled ? async () => { await this.database.call('maintenance.auditAdmit', {}); } : undefined);
       }
       case 'users.resetPassword': {
         const data = fields(input, ['userId', 'password']), userId = id(data.userId);
@@ -179,20 +207,23 @@ export class MaintenanceOperations {
     return this.writes.submit({ execute: async () => {
       try { return await action(); }
       catch (error) {
-        if (error instanceof DatabaseError && ordinaryRefusals.has(error.code)) throw new MaintenanceRefusal(error.code);
+        if (auditRefusal(error) || error instanceof DatabaseError && ordinaryRefusals.has(error.code)) throw new MaintenanceRefusal(error.code);
         if (error instanceof PasswordError && error.code === 'KDF_BUSY') throw new MaintenanceRefusal('SERVER_BUSY');
         throw error;
       }
     } }, signal ? { signal } : {});
   }
-  private secure(change: SecurityChange, fence: () => WriteFence, action: () => Promise<JsonObject>, signal: AbortSignal): Promise<JsonObject> {
+  private secure(change: SecurityChange, fence: () => WriteFence, action: () => Promise<JsonObject>, signal: AbortSignal,
+    preflight?: () => Promise<void>): Promise<JsonObject> {
     if (!this.receipts) return Promise.reject(new AdminError('ADMIN_UNKNOWN_COMMAND'));
     let operationId: string | undefined;
-    return this.writes.submit({ fence, execute: async () => { operationId = await this.receipts!.begin(change); return action(); },
+    return this.writes.submit({ fence, ...(preflight ? { preflight: async () => {
+      try { await preflight(); } catch (error) { if (auditRefusal(error)) throw new MaintenanceRefusal(error.code); throw error; }
+    } } : {}), execute: async () => { operationId = await this.receipts!.begin(change); return action(); },
       record: async () => { if (!operationId) throw new AdminError('RECEIPT_BAD_STATE'); await this.receipts!.complete(operationId); } }, { signal });
   }
   close(): Promise<void> {
-    this.cleanupSchedule.stop(); this.walSchedule.stop();
-    return Promise.all([this.writes.close(), this.cleanupSchedule.close(), this.walSchedule.close()]).then(() => undefined);
+    this.cleanupSchedule.stop(); this.walSchedule.stop(); this.auditSchedule.stop();
+    return Promise.all([this.writes.close(), this.cleanupSchedule.close(), this.walSchedule.close(), this.auditSchedule.close()]).then(() => undefined);
   }
 }

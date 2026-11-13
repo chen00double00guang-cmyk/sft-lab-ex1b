@@ -130,7 +130,7 @@ test('an audit failure after one deletion rolls back the entire batch and all re
   await f.db.call('tasks.cancel', { ...f.actor, connectionId: reset.connectionId, transferId: reset.task.transferId, leaseEpoch: reset.task.leaseEpoch });
   await clean(f, reset.task); await cancelled(f); await f.advance(RETENTION);
   f.raw(db => db.exec("CREATE TRIGGER history_audit_failure BEFORE INSERT ON audit_events WHEN NEW.event='TASK_HISTORY_PRUNED' AND (SELECT COUNT(*) FROM audit_events WHERE event='TASK_HISTORY_PRUNED')=1 BEGIN SELECT RAISE(ABORT,'controlled history audit failure'); END;"));
-  const before = snapshot(f); await assert.rejects(f.db.call('tasks.pruneHistory', {}), { code: 'DB_UNAVAILABLE' }); assert.deepEqual(snapshot(f), before);
+  const before = snapshot(f); await assert.rejects(f.db.call('tasks.pruneHistory', {}), { code: 'AUDIT_WRITE_FAILED' }); assert.deepEqual(snapshot(f), before);
   await f.restart(); assert.deepEqual(snapshot(f), before); f.raw(db => db.exec('DROP TRIGGER history_audit_failure'));
   const result = await f.db.call('tasks.pruneHistory', {}); assert.equal(result.tasks, 2); assert.equal(result.resumeOperations, 1);
   assert.equal(f.raw(db => (db.prepare('PRAGMA foreign_key_check').all()).length), 0);
@@ -195,7 +195,7 @@ test('one task maintenance budget combines expiry, charged cleanup debt and hist
 test('task maintenance audit failure atomically rolls back both expiry and history deletion', async t => {
   const f = await fixture(t), history = await cancelled(f), active = await begin(f); await f.advance(RETENTION);
   f.raw(db => db.exec("CREATE TRIGGER maintenance_audit_failure BEFORE INSERT ON audit_events WHEN NEW.event='TASK_HISTORY_PRUNED' BEGIN SELECT RAISE(ABORT,'controlled collection audit failure'); END;"));
-  const before = snapshot(f); await assert.rejects(f.db.call('tasks.maintenanceBatch', {}), { code: 'DB_UNAVAILABLE' }); assert.deepEqual(snapshot(f), before);
+  const before = snapshot(f); await assert.rejects(f.db.call('tasks.maintenanceBatch', {}), { code: 'AUDIT_WRITE_FAILED' }); assert.deepEqual(snapshot(f), before);
   await f.restart(); assert.deepEqual(snapshot(f), before); f.raw(db => db.exec('DROP TRIGGER maintenance_audit_failure'));
   const page = await f.db.call('tasks.maintenanceBatch', {}); assert.equal(page.examined, 2); assert.equal(page.expired, 1); assert.equal(page.pruned.tasks, 1);
   assert.equal(page.records[0]!.task.transferId, active.task.transferId);

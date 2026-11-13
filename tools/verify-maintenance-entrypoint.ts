@@ -66,22 +66,23 @@ try {
   try {
     auditRows = (sqlite.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event IN ('USER_CREATED','DIRECTORY_CREATED','QUOTA_CHANGED','BANDWIDTH_CHANGED')").get() as { n: number }).n;
     sqlite.exec("CREATE TRIGGER production_quota_audit_failure BEFORE INSERT ON audit_events WHEN NEW.event='QUOTA_CHANGED' BEGIN SELECT RAISE(ABORT,'controlled failure'); END;");
-    assert.equal((await cli('users.setQuota', { userId: user.userId, quotaBytes: 3145728 }, 1)).code, 'ADMIN_MAINTENANCE_REQUIRED');
+    assert.equal((await cli('users.setQuota', { userId: user.userId, quotaBytes: 3145728 }, 1)).code, 'AUDIT_WRITE_FAILED');
     assert.equal((sqlite.prepare('SELECT quota_bytes AS n FROM users WHERE id=?').get(user.userId) as { n: number }).n, 2097152);
   } finally { sqlite.close(); }
-  await until(() => session.snapshot().state === 'disconnected', 3000);
-  const maintenance = await cli('health'); assert.equal(maintenance.healthy, false); assert.equal(maintenance.phase, 'MAINTENANCE');
+  assert.equal(session.snapshot().state, 'authenticated');
+  const maintenance = await cli('health'); assert.equal(maintenance.healthy, false); assert.equal(maintenance.phase, 'READY');
   assert.equal((maintenance.database as { integrity: string }).integrity, 'ok');
-  assert.equal((await cli('directories.create', { parentId: null, name: '禁止维护后写' }, 1)).code, 'ADMIN_MAINTENANCE_REQUIRED');
+  assert.equal((maintenance.audit as { blocked: boolean }).blocked, true);
+  assert.equal((await cli('directories.create', { parentId: null, name: '禁止维护后写' }, 1)).code, 'AUDIT_RECOVERY_REQUIRED');
   child.kill('SIGTERM'); await until(() => exited, 23000); assert.deepEqual(await done, { code: 0, signal: null });
   await assert.rejects(fs.lstat(socketPath), { code: 'ENOENT' }); assert.throws(() => process.kill(child.pid!, 0), { code: 'ESRCH' });
-  const evidence = { schemaVersion: 1, stage: 'g5b2-production', status: 'passed', startedAt, finishedAt: new Date().toISOString(),
+  const evidence = { schemaVersion: 2, stage: 'g5b2-production', status: 'passed', startedAt, finishedAt: new Date().toISOString(),
     observed: { realCliRuns: cliExits.length, cliExits, createdUserAuthenticatedOverTls: true, directoriesCreated: 1,
       quotaBytes: 2097152, uploadBps: queried.uploadBps, downloadBps: queried.downloadBps, auditRows,
-      auditFailureRolledBack: true, maintenance: true, oldSessionDisconnected: true, readIntegrity: 'ok', laterWriteRefused: true,
+      auditFailureRolledBack: true, maintenance: false, auditGate: true, oldSessionDisconnected: false, oldSessionPreserved: true, readIntegrity: 'ok', laterWriteRefused: true,
       passwordAbsentFromPublicResultsAndServerLogs: true, socketRemoved: true, processExitConfirmed: true },
     inspection: { cleanCompletedTaskVisible: true, availableFileVisible: true },
-    scope: 'Actual built server and CLI ordinary maintenance plus complete task/file inspection; online file retirement remains separate.' };
+    scope: 'Actual built server/CLI ordinary maintenance and complete inspection. A real audit INSERT failure rolls back the ordinary mutation, durably gates later writes and preserves the already-authorized session. Unknown or security-tightening failures retain separate fail-closed checks.' };
   const path = '.runtime/g5b2-production-evidence.json'; await fs.writeFile(path, JSON.stringify(evidence, null, 2) + '\n', { mode: 0o600 });
   process.stdout.write(`G5B2_PRODUCTION_EVIDENCE ${JSON.stringify(evidence)}\n`);
 } finally {

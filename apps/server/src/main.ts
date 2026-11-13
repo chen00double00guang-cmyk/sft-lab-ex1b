@@ -47,7 +47,8 @@ async function runService(configFile: string): Promise<void> {
   const health = new RuntimeHealth(database, config.dataDir, service, () => runtimeLog.stats());
   const operations = new MaintenanceOperations(database, service, () => health.sample(), receipts,
     code => { runtimeLog.record({ event: 'CLEANUP_FAILED', code }); },
-    code => { runtimeLog.record({ event: 'WAL_MAINTENANCE', code }); });
+    code => { runtimeLog.record({ event: 'WAL_MAINTENANCE', code }); },
+    code => { runtimeLog.record({ event: 'AUDIT_MAINTENANCE', code }); });
   let stopping = false;
   const shutdown = new ShutdownDeadline(() => {
     writeSync(2, `${JSON.stringify({ event: 'SHUTDOWN_DEADLINE', code: 'RECOVERY_REQUIRED', timeoutMs: 20000 })}\n`); process.exit(1);
@@ -69,7 +70,7 @@ async function runService(configFile: string): Promise<void> {
   process.on('SIGINT', signal); process.on('SIGTERM', signal);
   try {
     const address = await service.start();
-    if (service.stats().ready) { operations.startCleanup(); operations.startWal(); }
+    if (service.stats().ready) { operations.startCleanup(); operations.startWal(); operations.startAudit(); }
     runtimeLog.record({ event: service.stats().ready ? 'SERVER_LISTENING' : 'SERVER_MAINTENANCE', code: 'OK' });
     process.stdout.write(`${JSON.stringify({ event: service.stats().ready ? 'SERVER_LISTENING' : 'SERVER_MAINTENANCE', stage: 'G5-admin', ...address })}\n`);
   } catch (error) {

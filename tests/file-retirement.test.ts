@@ -140,7 +140,7 @@ test('retirement audit failure rolls back unlisting, download tombstones, reset 
   const before = await f.db.call('files.inspect', {}), recovery = await f.db.call('tasks.recovery', {}), audit = (await f.db.call('health', {})).auditEvents;
   const sqlite = new Sqlite(f.path); t.after(() => sqlite.close());
   sqlite.exec("CREATE TRIGGER fail_retirement BEFORE INSERT ON audit_events WHEN NEW.event='FILE_RETIREMENT_REQUESTED' BEGIN SELECT RAISE(ABORT,'retirement audit failure'); END;");
-  await assert.rejects(f.db.call('files.retire', { fileId: seed.file.fileId }), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(f.db.call('files.retire', { fileId: seed.file.fileId }), { code: 'AUDIT_WRITE_FAILED' });
   assert.deepEqual(await f.db.call('files.inspect', {}), before); assert.deepEqual(await f.db.call('tasks.recovery', {}), recovery);
   assert.equal((await f.db.call('files.retirementDebts', {})).files.length, 0); assert.equal((await f.db.call('health', {})).auditEvents, audit);
   assert.equal((await f.db.call('tasks.get', { userId: f.actor.userId, expectedAuthVersion: 1, transferId: reset.task.transferId })).state, 'PREPARING');
@@ -165,7 +165,7 @@ test('deletion followed by completion-audit failure or process loss never releas
   const f = await fixture(t), seed = await publish(f), sqlite = new Sqlite(f.path); t.after(() => sqlite.close());
   await f.db.call('files.retire', { fileId: seed.file.fileId }); await f.files.removeObject(seed.file.objectId);
   sqlite.exec("CREATE TRIGGER fail_retired BEFORE INSERT ON audit_events WHEN NEW.event='FILE_RETIRED' BEGIN SELECT RAISE(ABORT,'completion audit failure'); END;");
-  await assert.rejects(f.db.call('files.retirementComplete', evidence(seed.file)), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(f.db.call('files.retirementComplete', evidence(seed.file)), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((await f.db.call('files.retirementDebts', {})).files.length, 1); assert.equal((await f.db.call('tasks.usage', { userId: f.user.userId })).usedBytes, seed.file.size);
   await f.db.terminate(); sqlite.exec('DROP TRIGGER fail_retired;');
   const restarted = new DatabaseClient(f.path, { workerUrl }); t.after(() => restarted.terminate());

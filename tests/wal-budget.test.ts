@@ -104,10 +104,13 @@ test('a durable WAL pressure latch survives Worker exit and an externally reset 
   await assert.rejects(db.call('tasks.beginUpload', input), { code: 'WAL_LIMIT' });
   assert.equal((await db.call('maintenance.walCheckpoint', {})).blocked, true);
   pinned.writer.exec("CREATE TRIGGER wal_recovery_audit_failure BEFORE INSERT ON audit_events WHEN NEW.event='WAL_RECOVERY_CHECKED' BEGIN SELECT RAISE(ABORT,'controlled WAL recovery audit failure'); END;");
-  await assert.rejects(db.call('maintenance.walRecover', {}), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(db.call('maintenance.walRecover', {}), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((await db.call('maintenance.walStatus', {})).blocked, true); assert.deepEqual(await fs.readFile(marker), before);
   pinned.writer.exec('DROP TRIGGER wal_recovery_audit_failure');
-  assert.equal((await db.call('maintenance.walRecover', {})).blocked, false); assert.equal((await db.call('tasks.beginUpload', input)).created, true);
+  assert.equal((await db.call('maintenance.walRecover', {})).blocked, false);
+  assert.equal((await db.call('maintenance.auditStatus', {})).blocked, true);
+  await assert.rejects(db.call('tasks.beginUpload', input), { code: 'AUDIT_RECOVERY_REQUIRED' });
+  await db.call('maintenance.auditRecover', {}); assert.equal((await db.call('tasks.beginUpload', input)).created, true);
   t.diagnostic('WAL_BUDGET_EVIDENCE {"scenario":"durable-restart","actualWorkerExit":true,"walResetToZero":true,"latchPreserved":true,"passiveCannotReopen":true,"recoveryAuditFailureKeepsLatch":true,"explicitRecoveryRequired":true,"newUploadAdmittedAfterRecovery":true}');
 });
 

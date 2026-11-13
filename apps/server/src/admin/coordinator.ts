@@ -12,7 +12,7 @@ export interface WriteFence {
   /** Called only after persistence, drain and any required receipt succeed. */
   release(): void;
 }
-export type MaintenanceWrite<T> = { execute(): Promise<T> } & (
+export type MaintenanceWrite<T> = { execute(): Promise<T>; preflight?(): Promise<void> } & (
   // Fenced mutations must explicitly supply their independent receipt writer.
   { fence(): WriteFence; record(result: T): Promise<void> }
   // Storage lifecycle mutations carry their durable intent/audit in SQLite.
@@ -69,6 +69,20 @@ export class MaintenanceCoordinator {
   }
   private async perform<T>(operation: MaintenanceWrite<T>, fence: WriteFence | undefined): Promise<T> {
     let result!: T, failed = this.maintenance;
+    if (!failed && operation.preflight) {
+      try { await operation.preflight(); }
+      catch (error) {
+        // A proven refusal before intent/business persistence can release its
+        // admission-time fence, after joining work already affected by it.
+        if (error instanceof MaintenanceRefusal && !this.maintenance) {
+          try { await fence?.drain(); if (this.maintenance) throw error; fence?.release(); }
+          catch { this.failClosed(); throw new AdminError('ADMIN_MAINTENANCE_REQUIRED'); }
+          throw error;
+        }
+        failed = true; this.failClosed();
+      }
+    }
+    if (this.maintenance) failed = true;
     if (!failed) {
       try { result = await operation.execute(); }
       catch (error) {

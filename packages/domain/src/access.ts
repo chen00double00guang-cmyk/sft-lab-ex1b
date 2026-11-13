@@ -57,6 +57,19 @@ export function effectiveActions(userId: string, resource: ResourcePath, rules: 
     && (resource.kind === 'directory' || action === 'READ'));
 }
 
+/** Conservative bounded proof: new allows are covered by old allows and old
+ * denies are retained or widened. Unproven rewrites need ordinary admission.
+ */
+export function provableAclTightening(previous: readonly AccessRule[], next: readonly AccessRule[]): boolean {
+  for (const rule of [...previous, ...next]) validateRule(rule);
+  if (!next.some(rule => rule.effect === 'ALLOW')) return true;
+  const covered = (rule: AccessRule, candidates: readonly AccessRule[]) => rule.actions.every(action => candidates.some(candidate =>
+    candidate.userId === rule.userId && candidate.resourceKind === rule.resourceKind && candidate.resourceId === rule.resourceId
+    && candidate.effect === rule.effect && candidate.actions.includes(action) && (candidate.inherit || !rule.inherit)));
+  return next.filter(rule => rule.effect === 'ALLOW').every(rule => covered(rule, previous))
+    && previous.filter(rule => rule.effect === 'DENY').every(rule => covered(rule, next));
+}
+
 /** Build a bounded lineage from catalog IDs. Neither OS paths nor renderer breadcrumbs are accepted. */
 export function directoryPath(id: string, parentOf: (id: string) => string | null | undefined): ResourcePath {
   if (!validId(id)) throw new AccessError('RESOURCE_TREE_INVALID');

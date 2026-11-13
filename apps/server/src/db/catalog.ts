@@ -43,7 +43,8 @@ export class CatalogStore {
   // Restart deliberately expires cursors. No unbounded cursor registry is needed.
   private readonly cursorKey = randomBytes(32);
   constructor(private readonly db: Database.Database, private readonly audit: (event: string, userId: string | null, code: string) => void,
-    private readonly onAclChanged: (userId: string) => void = () => undefined) {}
+    private readonly onAclChanged: (userId: string) => void = () => undefined,
+    private readonly admitAcl: (previous: readonly AccessRule[], next: readonly AccessRule[]) => void = () => {}) {}
 
   private context(userId: string): Context {
     const actor = this.db.prepare('SELECT id,username,enabled,auth_version,acl_version FROM users WHERE id=?').get(userId) as Actor | undefined;
@@ -140,7 +141,7 @@ export class CatalogStore {
     }).immediate();
   }
 
-  replace(input: unknown): string {
+  private replacement(input: unknown) {
     const data = object(input, ['userId', 'rules'], ['expectedAclVersion']);
     const userId = identifier(data.userId);
     if (!Array.isArray(data.rules) || data.rules.length > MAX_RULES_PER_USER) throw new DatabaseError('DB_BAD_REQUEST');
@@ -150,9 +151,22 @@ export class CatalogStore {
       try { validateRule(rule); } catch { throw new DatabaseError('DB_BAD_REQUEST'); }
       if (rule.userId !== userId) throw new DatabaseError('DB_BAD_REQUEST');
     }
+    return { userId, rules, expectedAclVersion: data.expectedAclVersion };
+  }
+  checkReplacement(input: unknown): null {
+    const { userId, rules, expectedAclVersion } = this.replacement(input);
     return this.db.transaction(() => {
       const context = this.context(userId);
-      if (data.expectedAclVersion !== undefined && context.actor.acl_version !== data.expectedAclVersion) throw new DatabaseError('ACL_VERSION_CONFLICT');
+      if (expectedAclVersion !== undefined && context.actor.acl_version !== expectedAclVersion) throw new DatabaseError('ACL_VERSION_CONFLICT');
+      this.admitAcl(context.rules, rules); return null;
+    })();
+  }
+  replace(input: unknown): string {
+    const { userId, rules, expectedAclVersion } = this.replacement(input);
+    return this.db.transaction(() => {
+      const context = this.context(userId);
+      if (expectedAclVersion !== undefined && context.actor.acl_version !== expectedAclVersion) throw new DatabaseError('ACL_VERSION_CONFLICT');
+      this.admitAcl(context.rules, rules);
       if (context.actor.acl_version >= Number.MAX_SAFE_INTEGER) throw new DatabaseError('DB_VERSION_EXHAUSTED');
       for (const rule of rules) {
         const exists = rule.resourceKind === 'directory'

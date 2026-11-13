@@ -157,15 +157,22 @@ test('revocation closes only its key sessions and old challenges, preserving sam
   assert.deepEqual(new Set(f.invalidated.map(row => row.id)), new Set([c.id, pending.id]));
 });
 
-for (const phase of ['confirmation', 'failure', 'revocation'] as const) test(`${phase} audit failure retains a deny barrier and enters maintenance`, async t => {
+for (const phase of ['confirmation', 'failure', 'revocation'] as const) test(`${phase} audit failure preserves its audit gate and security boundary`, async t => {
   const f = await fixture(t), c = f.register(), a = await f.begin(c.id);
   if (phase === 'revocation') await f.service.proveKey(c.id, f.proof(a, c.exporter));
   const sqlite = new Sqlite(f.path); sqlite.exec("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT,'injected failure'); END;");
   try {
     if (phase === 'revocation') await assert.rejects(f.service.revokeKey(f.user.userId, f.key.keyId), { code: 'AUTH_UNAVAILABLE' });
     else await assert.rejects(f.service.proveKey(c.id, phase === 'failure' ? { challengeId: a.challengeId, signature: '00'.repeat(64) } : f.proof(a, c.exporter)), { code: 'AUTH_UNAVAILABLE' });
-    assert.equal(f.service.principal(c.id), null); assert.equal(f.service.stats().maintenance, true);
-    assert.throws(() => f.register(), { code: 'SERVICE_MAINTENANCE' });
-    if (phase === 'revocation') assert.equal((await f.db.call('keys.list', { userId: f.user.userId }))[0]!.status, 'ACTIVE');
+    assert.equal(f.service.principal(c.id), null); assert.equal(f.service.stats().maintenance, phase === 'revocation');
+    assert.equal((await f.db.call('maintenance.auditStatus', {})).blocked, true);
+    if (phase === 'revocation') {
+      assert.throws(() => f.register(), { code: 'SERVICE_MAINTENANCE' });
+      assert.equal((await f.db.call('keys.list', { userId: f.user.userId }))[0]!.status, 'ACTIVE');
+    } else {
+      const fresh = f.register();
+      await assert.rejects(f.service.proveKey(fresh.id, { challengeId: a.challengeId, signature: '00'.repeat(64) }), { code: 'AUTH_UNAVAILABLE' });
+      assert.equal(f.service.principal(fresh.id), null);
+    }
   } finally { sqlite.close(); }
 });

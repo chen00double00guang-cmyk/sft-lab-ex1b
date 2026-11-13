@@ -1,6 +1,7 @@
 import type { AccessRule, Action, ResourcePath } from '../../../../packages/domain/src/access.js';
 import type { DirectoryEntry, DownloadTaskSnapshot, ReceiptProof, ResumeRequestMetadata, TaskSnapshot, TransferFile, TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import type { ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
+import type { AuditCollected, AuditStatus } from './audit-budget.js';
 
 export interface PasswordCredential {
   algorithm: 'scrypt-v1';
@@ -124,6 +125,11 @@ export interface DbCommands {
   'maintenance.walStatus': { input: Record<string, never>; output: WalStatus };
   'maintenance.walCheckpoint': { input: Record<string, never>; output: WalCheckpoint };
   'maintenance.walRecover': { input: Record<string, never>; output: WalCheckpoint };
+  'maintenance.auditStatus': { input: Record<string, never>; output: AuditStatus };
+  'maintenance.auditCollect': { input: Record<string, never>; output: AuditCollected };
+  'maintenance.auditRecover': { input: Record<string, never>; output: AuditStatus };
+  'maintenance.auditAdmit': { input: Record<string, never>; output: null };
+  'acl.checkReplacement': { input: DbCommands['acl.replace']['input']; output: null };
   'users.create': { input: { username: string; credential: PasswordCredential; quotaBytes?: number; uploadBps?: number; downloadBps?: number }; output: PublicUser };
   'users.get': { input: { userId: string }; output: PublicUser | null };
   'users.list': { input: { afterId?: string; limit?: number }; output: { users: PublicUser[]; nextId: string | null } };

@@ -82,19 +82,22 @@ try {
   assert.equal((await charged()).usedBytes, String(f.size)); assert.equal((await cli('health')).phase, 'MAINTENANCE');
   sql(db => db.exec('DROP TRIGGER production_retirement_complete_failure')); await restart.stop();
   const missing = launch('retirement-missing-leaf-restart'); await missing.ready();
+  assert.equal((await cli('audit.status')).blocked, true);
   assert.equal((await charged()).usedBytes, String(f.size)); assert.equal(((await cli('storage.inspect')).files as { retirementPending: number }).retirementPending, 1);
   const retried = await retire(faultFileId); assert.equal(retried.state, 'RETIRED'); assert.equal(retried.releasedBytes, String(f.size));
   assert.equal((await retire(faultFileId)).releasedBytes, '0'); assert.equal((await charged()).usedBytes, '0');
   const audits = sql(db => db.prepare("SELECT event,COUNT(*) AS n FROM audit_events WHERE event IN ('FILE_RETIREMENT_REQUESTED','FILE_RETIRED') GROUP BY event ORDER BY event").all()) as { event: string; n: number }[];
   assert.deepEqual(audits, [{ event: 'FILE_RETIRED', n: 2 }, { event: 'FILE_RETIREMENT_REQUESTED', n: 2 }]);
-  assert.equal((await cli('security.status')).sequence, 0); assert.equal((await cli('health')).healthy, true); await missing.stop();
+  assert.equal((await cli('security.status')).sequence, 0); assert.equal((await cli('health')).healthy, false);
+  assert.equal((await cli('audit.recover')).blocked, false); assert.equal((await cli('health')).healthy, true); await missing.stop();
   for (const value of processes) assert.throws(() => process.kill(value.child.pid!, 0), { code: 'ESRCH' });
   await assert.rejects(fs.lstat(socketPath), { code: 'ENOENT' });
-  const evidence = { schemaVersion: 1, stage: 'g5b4b-production', status: 'passed', startedAt, finishedAt: new Date().toISOString(),
+  const evidence = { schemaVersion: 2, stage: 'g5b4b-production', status: 'passed', startedAt, finishedAt: new Date().toISOString(),
     observed: { cliRuns, builtServerRuns: 3, realTlsTasks: 4, affectedDownloads: 2, unrelatedUploadsPreserved: 2, dataAfterRetirement: 0,
       sessionsPreserved: true, realDirectoryFailure: true, chargedDebtSurvivedRestart: true, restartRefusesDownload: true,
       retryReleasedBytes: String(f.size), duplicateReleasedBytes: '0', completionAuditRollback: true, missingLeafDebtSurvivedRestart: true,
-      missingLeafRetryReleasedOnce: true, finalChargedBytes: '0', requestedAuditRows: 2, completedAuditRows: 2,
+      missingLeafRetryReleasedOnce: true, auditFaultLatchSurvivedRestart: true, auditedExplicitRecovery: true,
+      finalChargedBytes: '0', requestedAuditRows: 2, completedAuditRows: 2,
       independentSecurityReceiptSequence: 0, allProcessExitsConfirmed: true, socketRemoved: true },
     scope: 'Actual built service and CLI retirement; cross-user file drain, unrelated uploads, real deletion failure, charged-debt restart and post-unlink audit rollback with missing-leaf restart/retry. Backup window, periodic cleanup, budgets and long runtime remain separate.' };
   await fs.writeFile('.runtime/g5b4b-production-evidence.json', JSON.stringify(evidence, null, 2) + '\n', { mode: 0o600 });

@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import Database from 'better-sqlite3';
 import type { DbCommand, DbCommands, TaskLeaseActor } from '../apps/server/src/db/types.js';
+import { DatabaseError } from '../apps/server/src/db/types.js';
 import { createBandwidthFixture, fileSha256 } from './helpers/bandwidth-fixture.js';
 
 async function until(probe: () => boolean, timeout = 5000): Promise<void> {
@@ -90,17 +91,26 @@ test('online decrease is durable and isolated; cancellation does not wait for fu
   t.diagnostic(`BANDWIDTH_EVIDENCE ${JSON.stringify({ scenario: 'online-adjustment-cancel', userId: alice.user.userId,
     persistedRate: saved?.uploadBps, unrelatedUserRate: 4 * 1024 ** 2, cancellationMs, activeFinally: 0 })}`);
 });
-test('bandwidth audit failure rolls back rates and keeps scheduling fenced', { timeout: 10000 }, async t => {
+test('bandwidth audit failure with an unknown transport outcome keeps scheduling fenced', { timeout: 10000 }, async t => {
   const f = await createBandwidthFixture({ bytes: 2097275 }); t.after(() => f.close()); const client = await f.connect();
   const upload = await f.upload(client); void upload.done.catch(() => {}); await until(() => upload.snapshot().sentBytes >= 65536);
   const database = new Database(join(f.dataDir, 'metadata/metadata.db'));
   database.exec("CREATE TRIGGER deny_bandwidth BEFORE INSERT ON audit_events WHEN NEW.event='BANDWIDTH_CHANGED' BEGIN SELECT RAISE(ABORT,'fixture'); END");
   database.close();
+  const call = f.db.call.bind(f.db);
+  // A real INSERT fault occurs first; this explicit transport seam removes its
+  // rollback proof. Unknown outcomes must retain the original fail-closed path.
+  f.db.call = async <K extends Exclude<DbCommand, 'close'>>(command: K, input: DbCommands[K]['input']): Promise<DbCommands[K]['output']> => {
+    try { return await call(command, input); }
+    catch (error) { if (command === 'users.setBandwidth' && error instanceof DatabaseError && error.code === 'AUDIT_WRITE_FAILED')
+      throw new DatabaseError('DB_UNAVAILABLE'); throw error; }
+  };
+  t.after(() => { f.db.call = call; });
   await assert.rejects(f.server.setBandwidth(client.user.userId, { uploadBps: 65536, downloadBps: 65536 }));
   assert.equal((await f.db.call('users.get', { userId: client.user.userId }))?.uploadBps, 4 * 1024 ** 2);
   assert.equal(f.server.stats().transfers?.bandwidth?.maintenance, true);
   await delay(100); const before = upload.snapshot().sendLimit; await delay(100); assert.equal(upload.snapshot().sendLimit, before);
   await upload.cancel();
   t.diagnostic(`BANDWIDTH_EVIDENCE ${JSON.stringify({ scenario: 'audit-failure-fence', userId: client.user.userId,
-    persistedRate: 4 * 1024 ** 2, maintenance: true, newCreditAfterSettling: 0 })}`);
+    persistedRate: 4 * 1024 ** 2, maintenance: true, newCreditAfterSettling: 0, transportReportedUnknownOutcome: true })}`);
 });

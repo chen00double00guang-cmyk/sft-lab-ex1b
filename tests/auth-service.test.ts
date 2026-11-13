@@ -261,15 +261,19 @@ test('failed security persistence leaves sessions revoked and maintenance blocks
 });
 
 for (const matches of [false, true]) {
-  test(`audit failure during ${matches ? 'confirmation' : 'failure recording'} enters maintenance without binding`, async context => {
-    const { service, filename } = await fixture(context, { passwords: { verify: async () => matches } });
+  test(`audit failure during ${matches ? 'confirmation' : 'failure recording'} durably gates new writes without binding`, async context => {
+    const { service, filename, database } = await fixture(context, { passwords: { verify: async () => matches } });
     const db = new Database(filename);
     db.exec("CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events BEGIN SELECT RAISE(ABORT, 'injected audit failure'); END;");
     try {
       const connectionId = register(service);
       await assert.rejects(service.loginPassword(connectionId, { username: 'alice', password }), { code: 'AUTH_UNAVAILABLE' });
       assert.equal(service.principal(connectionId), null);
-      assert.equal(service.stats().maintenance, true);
+      assert.equal(service.stats().maintenance, false);
+      assert.equal((await database.call('maintenance.auditStatus', {})).blocked, true);
+      db.exec('DROP TRIGGER fail_audit');
+      await assert.rejects(service.loginPassword(connectionId, { username: 'alice', password }), { code: 'AUTH_UNAVAILABLE' });
+      await database.call('maintenance.auditRecover', {});
     } finally { db.close(); }
   });
 }

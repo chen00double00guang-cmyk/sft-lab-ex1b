@@ -11,6 +11,8 @@ import { identifier, integer, object } from './validation.js';
 import { resolveResources, type ResourceOverrides } from '../../../../packages/domain/src/resources.js';
 import { readEd25519PublicKey } from '../../../../packages/security/src/key-auth.js';
 import { WalBudget } from './wal-budget.js';
+import { AuditBudget } from './audit-budget.js';
+import { provableAclTightening } from '../../../../packages/domain/src/access.js';
 
 type UserRow = {
   id: string; username: string; enabled: number; auth_version: number; acl_version: number;
@@ -49,6 +51,7 @@ export class MetadataStore {
   private tasks!: TaskStore;
   private files!: FileStore;
   private wal!: WalBudget;
+  private auditBudget!: AuditBudget;
   private closed = false;
 
   static async open(databasePath: string, inputResources: ResourceOverrides = {}): Promise<MetadataStore> {
@@ -63,13 +66,16 @@ export class MetadataStore {
       await migrateTaskCredentials(store.db, databasePath, store.originalVersion === 6);
       await migrateFileRetirements(store.db, databasePath, store.originalVersion === 7);
       store.wal = new WalBudget(store.db, databasePath);
+      store.auditBudget = new AuditBudget(store.db, databasePath);
       store.catalog = new CatalogStore(store.db, (event, userId, code) => store.audit(event, userId, code),
-        userId => store.tasks.invalidateUser(userId, 'ACCESS_DENIED', true));
-      store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code), resources, () => store.wal.admitUpload());
+        userId => store.tasks.invalidateUser(userId, 'ACCESS_DENIED', true),
+        (previous, next) => { if (!provableAclTightening(previous, next)) store.auditBudget.admitOrdinary(); });
+      store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code), resources,
+        () => store.wal.admitUpload(), () => store.auditBudget.admitOrdinary());
       store.files = new FileStore(store.db, (event, ownerId, fileId) => store.audit(event, ownerId, 'OK', null, null, null, fileId),
         fileId => store.tasks.invalidateFile(fileId));
       return store;
-    } catch (error) { try { store.wal?.close(); } finally { store.db.close(); } throw error; }
+    } catch (error) { try { store.auditBudget?.close(); } finally { try { store.wal?.close(); } finally { store.db.close(); } } throw error; }
   }
 
   private constructor(databasePath: string) {
@@ -126,8 +132,8 @@ export class MetadataStore {
 
   private audit(event: string, userId: string | null, code: string, attemptId: string | null = null, connectionId: string | null = null,
     keyId: string | null = null, fileId: string | null = null): void {
-    this.db.prepare('INSERT INTO audit_events(occurred_at,event,user_id,attempt_id,connection_id,code,key_id,file_id) VALUES(?,?,?,?,?,?,?,?)')
-      .run(Date.now(), event, userId, attemptId, connectionId, code, keyId, fileId);
+    this.auditBudget.record(() => { this.db.prepare('INSERT INTO audit_events(occurred_at,event,user_id,attempt_id,connection_id,code,key_id,file_id) VALUES(?,?,?,?,?,?,?,?)')
+      .run(Date.now(), event, userId, attemptId, connectionId, code, keyId, fileId); });
   }
 
   execute(request: DbRequest): unknown {
@@ -137,6 +143,11 @@ export class MetadataStore {
       case 'maintenance.walStatus': object(input, []); return this.wal.status();
       case 'maintenance.walCheckpoint': object(input, []); return this.wal.passive();
       case 'maintenance.walRecover': object(input, []); return this.wal.recover(() => this.audit('WAL_RECOVERY_CHECKED', null, 'OK'));
+      case 'maintenance.auditStatus': object(input, []); return this.auditBudget.status();
+      case 'maintenance.auditCollect': object(input, []); return this.auditBudget.collect();
+      case 'maintenance.auditRecover': object(input, []); return this.auditBudget.recover(() => this.audit('AUDIT_RECOVERY_CHECKED', null, 'OK'));
+      case 'maintenance.auditAdmit': object(input, []); this.auditBudget.admitOrdinary(); return null;
+      case 'acl.checkReplacement': return this.catalog.checkReplacement(input);
       case 'health': {
         object(input, []);
         const counts = this.db.prepare('SELECT (SELECT COUNT(*) FROM users) AS users,(SELECT COUNT(*) FROM audit_events) AS auditEvents').get() as { users: number; auditEvents: number };
@@ -169,6 +180,7 @@ export class MetadataStore {
         const quota = integer(data.quotaBytes ?? 8 * 1024 ** 3, 0, 32 * 1024 ** 3);
         const upload = integer(data.uploadBps ?? 4 * 1024 ** 2, 65536, 64 * 1024 ** 2);
         const download = integer(data.downloadBps ?? 4 * 1024 ** 2, 65536, 64 * 1024 ** 2);
+        this.auditBudget.admitOrdinary();
         return this.db.transaction(() => {
           const id = randomUUID();
           this.db.prepare('INSERT INTO users(id,username,algorithm,salt,password_hash,enabled,auth_version,acl_version,quota_bytes,upload_bps,download_bps) VALUES(?,?,?,?,?,1,1,1,?,?,?)')
@@ -190,6 +202,7 @@ export class MetadataStore {
       }
       case 'users.setQuota': {
         const data = object(input, ['userId', 'quotaBytes']), userId = identifier(data.userId), quota = integer(data.quotaBytes, 0, 32 * 1024 ** 3);
+        this.auditBudget.admitOrdinary();
         return this.db.transaction(() => {
           if (!this.getUser(userId)) throw new DatabaseError('DB_NOT_FOUND');
           const usage = this.tasks.usage({ userId });
@@ -202,6 +215,7 @@ export class MetadataStore {
       case 'users.setBandwidth': {
         const data = object(input, ['userId', 'uploadBps', 'downloadBps']), userId = identifier(data.userId);
         const upload = integer(data.uploadBps, 65536, 64 * 1024 ** 2), download = integer(data.downloadBps, 65536, 64 * 1024 ** 2);
+        this.auditBudget.admitOrdinary();
         return this.db.transaction(() => {
           if (!this.getUser(userId)) throw new DatabaseError('DB_NOT_FOUND');
           this.db.prepare('UPDATE users SET upload_bps=?,download_bps=? WHERE id=?').run(upload, download, userId);
@@ -216,6 +230,7 @@ export class MetadataStore {
         const id = identifier(data.userId);
         const secret = isPassword ? credential(data.credential) : null;
         if (!isPassword && typeof data.enabled !== 'boolean') throw new DatabaseError('DB_BAD_REQUEST');
+        if (!isPassword && data.enabled === true) this.auditBudget.admitOrdinary();
         return this.db.transaction(() => {
           if (!this.getUser(id)) throw new DatabaseError('DB_NOT_FOUND');
           if (secret) this.db.prepare('UPDATE users SET algorithm=?,salt=?,password_hash=?,auth_version=auth_version+1 WHERE id=?').run(secret.algorithm, Buffer.from(secret.salt), Buffer.from(secret.hash), id);
@@ -236,6 +251,7 @@ export class MetadataStore {
         const id = identifier(data.userId);
         const version = integer(data.expectedAuthVersion, 1, Number.MAX_SAFE_INTEGER);
         const attemptId = identifier(data.attemptId), connectionId = identifier(data.connectionId);
+        this.auditBudget.admitOrdinary();
         return this.db.transaction(() => {
           const row = this.getUser(id);
           if (!row || row.enabled !== 1 || row.auth_version !== version) {
@@ -248,6 +264,7 @@ export class MetadataStore {
       }
       case 'auth.recordFailure': {
         const data = object(input, ['attemptId', 'connectionId']);
+        identifier(data.attemptId); identifier(data.connectionId); this.auditBudget.admitOrdinary();
         this.audit('AUTH_FAILED', null, 'AUTH_FAILED', identifier(data.attemptId), identifier(data.connectionId));
         return null;
       }
@@ -255,6 +272,7 @@ export class MetadataStore {
         const data = object(input, ['userId', 'publicKey']), userId = identifier(data.userId);
         let key: ReturnType<typeof readEd25519PublicKey>;
         try { key = readEd25519PublicKey(data.publicKey); } catch { throw new DatabaseError('DB_BAD_REQUEST'); }
+        this.auditBudget.admitOrdinary();
         return this.db.transaction(() => {
           if (!this.getUser(userId)) throw new DatabaseError('DB_NOT_FOUND');
           const counts = this.db.prepare('SELECT COUNT(*) AS total,SUM(CASE WHEN user_id=? THEN 1 ELSE 0 END) AS owned FROM user_keys').get(userId) as { total: number; owned: number | null };
@@ -296,6 +314,7 @@ export class MetadataStore {
         const id = identifier(data.userId), keyId = identifier(data.keyId), attemptId = identifier(data.attemptId), connectionId = identifier(data.connectionId);
         const version = integer(data.expectedAuthVersion, 1, Number.MAX_SAFE_INTEGER);
         if (typeof data.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(data.fingerprint)) throw new DatabaseError('DB_BAD_REQUEST');
+        this.auditBudget.admitOrdinary();
         return this.db.transaction(() => {
           const user = this.getUser(id), key = this.db.prepare('SELECT * FROM user_keys WHERE id=? AND user_id=?').get(keyId, id) as KeyRow | undefined;
           if (!user || user.enabled !== 1 || user.auth_version !== version || key?.status !== 'ACTIVE' || key.fingerprint !== data.fingerprint) {
@@ -306,7 +325,7 @@ export class MetadataStore {
             authMethod: 'ed25519', keyId, fingerprint: key.fingerprint } satisfies DbCommands['auth.confirmKey']['output'];
         }).immediate();
       }
-      case 'directories.create': return this.catalog.create(input);
+      case 'directories.create': this.auditBudget.admitOrdinary(); return this.catalog.create(input);
       case 'directories.list': {
         const data = object(input, [], ['afterId', 'limit']), limit = integer(data.limit ?? 20, 1, 20);
         const after = data.afterId === undefined ? '' : identifier(data.afterId);
@@ -359,7 +378,9 @@ export class MetadataStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    try { this.db.pragma('wal_checkpoint(TRUNCATE)'); } finally { try { this.wal?.close(); } finally { this.db.close(); } }
+    try { this.db.pragma('wal_checkpoint(TRUNCATE)'); } finally {
+      try { this.auditBudget?.close(); } finally { try { this.wal?.close(); } finally { this.db.close(); } }
+    }
   }
 }
 

@@ -64,6 +64,26 @@ test('ordinary explicit refusal does not poison later writes; a fenced refusal k
     execute: async () => { throw new MaintenanceRefusal('DB_NOT_FOUND'); }, record: async () => {} }), { code: 'ADMIN_MAINTENANCE_REQUIRED' });
   assert.equal(drains, 1); assert.equal(releases, 0); assert.equal(secured.stats().maintenance, true); await secured.close();
 });
+test('known preflight refusal joins its synchronous fence without executing an intent, and a failed drain cannot release it', async () => {
+  for (const failedDrain of [false, true]) {
+    const queue = new MaintenanceCoordinator(), wait = gate(), order: string[] = []; let fenced = false;
+    const job = queue.submit({ fence: () => { fenced = true; return { drain: async () => { order.push('drain'); await wait.promise;
+      if (failedDrain) throw new Error('controlled close fault'); }, release: () => { order.push('release'); } }; },
+      preflight: async () => { order.push('preflight'); throw new MaintenanceRefusal('AUDIT_LIMIT'); },
+      execute: async () => { order.push('intent'); }, record: async () => { order.push('receipt'); } });
+    assert.equal(fenced, true); const refused = assert.rejects(job, { code: failedDrain ? 'ADMIN_MAINTENANCE_REQUIRED' : 'AUDIT_LIMIT' });
+    await until(() => order.includes('drain')); assert(!order.includes('release')); assert.equal(queue.stats().pending, 1);
+    wait.resolve(); await refused; assert.deepEqual(order, failedDrain ? ['preflight', 'drain'] : ['preflight', 'drain', 'release']);
+    assert.equal(queue.stats().maintenance, failedDrain); await queue.close();
+  }
+});
+test('maintenance discovered during preflight prevents intent persistence and retains its already-admitted fence', async () => {
+  const queue = new MaintenanceCoordinator(), entered = gate(), resume = gate(); let executed = false, drained = false, released = false;
+  const job = queue.submit({ fence: () => ({ drain: async () => { drained = true; }, release: () => { released = true; } }),
+    preflight: async () => { entered.resolve(); await resume.promise; }, execute: async () => { executed = true; }, record: async () => {} });
+  const refused = assert.rejects(job, { code: 'ADMIN_MAINTENANCE_REQUIRED' }); await entered.promise; queue.failClosed(); resume.resolve(); await refused;
+  assert.equal(executed, false); assert.equal(drained, true); assert.equal(released, false); await queue.close();
+});
 test('actual SQLite audit failure rolls back the mutation, holds fences and prevents queued writes without hiding read health', async t => {
   const f = await createBandwidthFixture(); t.after(() => f.close());
   const sqlite = new Sqlite(join(f.dataDir, 'metadata/metadata.db')); t.after(() => sqlite.close());

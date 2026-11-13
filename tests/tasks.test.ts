@@ -208,16 +208,18 @@ test('audit failure rolls back task reservation, checkpoint-independent terminal
   const db = new Database(filename('audit'));
   db.exec("CREATE TRIGGER fail_task_create BEFORE INSERT ON audit_events WHEN NEW.event='TASK_CREATED' BEGIN SELECT RAISE(ABORT,'injected'); END");
   const input = upload(actor, dirId, 'reserved');
-  await assert.rejects(client.call('tasks.beginUpload', input), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(client.call('tasks.beginUpload', input), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((await client.call('tasks.usage', { userId: actor.userId })).reservedBytes, '0');
   assert.equal((db.prepare('SELECT COUNT(*) AS n FROM name_reservations').get() as { n: number }).n, 0);
   db.exec('DROP TRIGGER fail_task_create');
+  assert.equal((await client.call('maintenance.auditStatus', {})).blocked, true);
+  await client.call('maintenance.auditRecover', {});
   const begun = await client.call('tasks.beginUpload', input);
   db.exec("CREATE TRIGGER fail_task_end BEFORE INSERT ON audit_events WHEN NEW.event='TASK_TERMINATED' BEGIN SELECT RAISE(ABORT,'injected'); END");
-  await assert.rejects(client.call('users.setEnabled', { userId: actor.userId, enabled: false }), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(client.call('users.setEnabled', { userId: actor.userId, enabled: false }), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((await client.call('users.get', { userId: actor.userId }))?.enabled, true);
   assert.equal((await client.call('tasks.get', { userId: actor.userId, expectedAuthVersion: 1, transferId: begun.task.transferId })).state, 'PREPARING');
-  await assert.rejects(client.call('acl.replace', { userId: actor.userId, rules: [] }), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(client.call('acl.replace', { userId: actor.userId, rules: [] }), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((await client.call('catalog.roots', { userId: actor.userId, expectedAuthVersion: 1 })).roots.length, 1);
   db.close(); await client.close();
 });
@@ -524,14 +526,14 @@ test('commit intent and final publication roll back completely when their audit 
   const evidence = { ...lease, verifiedSize: '10', verifiedSha256: 'a'.repeat(64) };
   const db = new Database(filename('commit-atomic'));
   db.exec("CREATE TRIGGER fail_prepare BEFORE INSERT ON audit_events WHEN NEW.event='UPLOAD_COMMIT_PREPARED' BEGIN SELECT RAISE(ABORT,'injected'); END");
-  await assert.rejects(client.call('tasks.committing', evidence), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(client.call('tasks.committing', evidence), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((db.prepare('SELECT COUNT(*) AS n FROM upload_commit_intents').get() as { n: number }).n, 0);
   assert.equal((db.prepare('SELECT state FROM transfers WHERE id=?').get(lease.transferId) as { state: string }).state, 'VERIFYING');
   db.exec('DROP TRIGGER fail_prepare');
   const prepared = await client.call('tasks.committing', evidence);
   db.exec("CREATE TRIGGER fail_complete BEFORE INSERT ON audit_events WHEN NEW.event='TASK_COMPLETED' BEGIN SELECT RAISE(ABORT,'injected'); END");
   const commit = { ...evidence, objectId: prepared.intent.objectId };
-  await assert.rejects(client.call('tasks.commitUpload', commit), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(client.call('tasks.commitUpload', commit), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number }).n, 0);
   assert.equal((db.prepare('SELECT COUNT(*) AS n FROM name_reservations').get() as { n: number }).n, 1);
   assert.equal((await client.call('tasks.usage', { userId: actor.userId })).reservedBytes, '10');
@@ -646,7 +648,7 @@ test('receipt and completion audit are atomic, and malformed proof never changes
   }
   const db = new Database(filename('receipt-atomic'));
   db.exec("CREATE TRIGGER fail_receipt BEFORE INSERT ON audit_events WHEN NEW.event='TASK_COMPLETED' BEGIN SELECT RAISE(ABORT,'injected'); END");
-  await assert.rejects(client.call('tasks.receipt', command), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(client.call('tasks.receipt', command), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((db.prepare('SELECT COUNT(*) AS n FROM download_receipts').get() as { n: number }).n, 0);
   assert.equal((await client.call('tasks.get', pending.actor)).state, 'AWAITING_RECEIPT');
   db.exec('DROP TRIGGER fail_receipt');
@@ -768,7 +770,7 @@ test('expiry and its audit are atomic; an expired receipt racing maintenance can
   const source = new Database(filename(name));
   source.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(pending.task.transferId);
   source.exec("CREATE TRIGGER fail_expiry BEFORE INSERT ON audit_events WHEN NEW.code='TASK_EXPIRED' BEGIN SELECT RAISE(ABORT,'injected'); END");
-  await assert.rejects(client.call('tasks.expireAwaitingReceipts', {}), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(client.call('tasks.expireAwaitingReceipts', {}), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((await client.call('tasks.get', pending.actor)).state, 'AWAITING_RECEIPT');
   source.exec('DROP TRIGGER fail_expiry');
   const [sweep, receipt] = await Promise.allSettled([

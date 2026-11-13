@@ -1,6 +1,7 @@
 import { UserBandwidth, bandwidthCapacity, type TransferDirection, type UserRates } from '../../../../packages/domain/src/bandwidth.js';
 import { DatabaseClient } from '../db/client.js';
 import { DatabaseError } from '../db/types.js';
+import { auditRefusal } from '../db/audit-budget.js';
 import { FairScheduler } from './fair-scheduler.js';
 
 /** Shared by upload and download coordinators, never constructed per peer. */
@@ -86,7 +87,11 @@ export class TransferBandwidth {
       try {
         const user = await this.db.call('users.setBandwidth', { userId, ...limits });
         this.budget.configure(userId, user); this.blocked.delete(userId); this.wake();
-      } catch (error) { this.maintenance = true; throw error; }
+      } catch (error) {
+        if (auditRefusal(error)) { this.blocked.delete(userId); this.wake(); }
+        else this.maintenance = true;
+        throw error;
+      }
     });
     this.changes = job.then(() => {}, () => {});
     return job.finally(() => { this.changeCount--; });

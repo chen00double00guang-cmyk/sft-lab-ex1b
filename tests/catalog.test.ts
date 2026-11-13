@@ -198,7 +198,7 @@ test('ACL replacement and version/audit are atomic, bounded, and reject invalid 
   await assert.rejects(client.call('acl.replace', { userId: actor.userId, rules: [{ ...rule, resourceId: randomUUID() }] }), { code: 'DB_NOT_FOUND' });
   const db = new Database(filename('acl-atomic'));
   db.exec("CREATE TRIGGER fail_catalog_audit BEFORE INSERT ON audit_events WHEN NEW.event='ACL_REPLACED' BEGIN SELECT RAISE(ABORT,'injected failure'); END");
-  await assert.rejects(client.call('acl.replace', { userId: actor.userId, rules: [] }), { code: 'DB_UNAVAILABLE' });
+  await assert.rejects(client.call('acl.replace', { userId: actor.userId, rules: [] }), { code: 'AUDIT_WRITE_FAILED' });
   assert.equal((await client.call('users.get', { userId: actor.userId }))?.aclVersion, 2);
   assert.equal((await client.call('catalog.roots', actor)).roots.length, 1);
   db.exec('DROP TRIGGER fail_catalog_audit'); db.close();

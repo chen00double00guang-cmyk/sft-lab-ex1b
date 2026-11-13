@@ -81,7 +81,8 @@ export class TaskStore {
   private readonly inspectionCursors = new InspectionCursor();
   constructor(private readonly db: Database.Database, private readonly catalog: CatalogStore,
     private readonly audit: (event: string, userId: string | null, code: string) => void,
-    private readonly resources: Readonly<ResourceLimits> = DEFAULT_RESOURCES, private readonly admitUpload: () => void = () => {}) {}
+    private readonly resources: Readonly<ResourceLimits> = DEFAULT_RESOURCES, private readonly admitUpload: () => void = () => {},
+    private readonly admitOrdinary: () => void = () => {}) {}
 
   private actor(data: Record<string, unknown>): Actor {
     const userId = identifier(data.userId), expectedAuthVersion = integer(data.expectedAuthVersion, 1, Number.MAX_SAFE_INTEGER);
@@ -287,6 +288,7 @@ export class TaskStore {
         if (!TERMINAL.includes(previous.state)) this.active(actor, previous);
         return { task: snapshot(previous), lease: this.grant(previous, connectionId), created: false };
       }
+      this.admitOrdinary();
       let file: TransferFile | null = null;
       if ('fileId' in requested) {
         file = this.catalog.authorize({ userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion,
@@ -486,6 +488,7 @@ export class TaskStore {
       if (!['PAUSED', 'INTERRUPTED'].includes(row.state) || row.connection_id !== null) throw new DatabaseError('BAD_STATE');
       if (request.direction !== row.direction || request.clientOperationId !== row.client_operation_id) throw new DatabaseError('RESUME_MISMATCH');
       if (size !== row.expected_size || request.size !== String(row.expected_size) || fullHash !== row.sha256 || request.sha256 !== row.sha256) throw new DatabaseError('SOURCE_CHANGED');
+      this.admitOrdinary();
       if (row.direction === 'upload') {
         this.admitUpload();
         this.reservation(row);

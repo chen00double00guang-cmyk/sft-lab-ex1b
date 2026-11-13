@@ -6,6 +6,7 @@ import type { PasswordService } from '../../../../packages/security/src/index.js
 import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/domain/src/resources.js';
 import type { DatabaseClient } from '../db/client.js';
 import { DatabaseError } from '../db/types.js';
+import { auditRefusal } from '../db/audit-budget.js';
 import type { KeyRecord, PasswordCredential, Principal, PublicUser, RegisteredKey } from '../db/types.js';
 
 export type AuthErrorCode = 'AUTH_FAILED' | 'AUTH_IN_PROGRESS' | 'ALREADY_AUTHENTICATED'
@@ -198,7 +199,7 @@ export class AuthService {
       const failure = this.translateFailure(error, connection, phase);
       if (!failureRecorded && !(error instanceof DatabaseError)) {
         try { await this.options.database.call('auth.recordFailure', { attemptId, connectionId }); }
-        catch (auditError) { throw this.storageFailure(auditError); }
+        catch (auditError) { if (auditRefusal(auditError)) throw new AuthError('AUTH_UNAVAILABLE', { cause: auditError }); throw this.storageFailure(auditError); }
       }
       throw failure;
     } finally {
@@ -239,7 +240,7 @@ export class AuthService {
       const failure = this.translateFailure(error, connection, 'lookup');
       if (!(error instanceof DatabaseError)) {
         try { await this.options.database.call('auth.recordFailure', { attemptId, connectionId }); }
-        catch (auditError) { throw this.storageFailure(auditError); }
+        catch (auditError) { if (auditRefusal(auditError)) throw new AuthError('AUTH_UNAVAILABLE', { cause: auditError }); throw this.storageFailure(auditError); }
       }
       throw failure;
     } finally { connection.busy = false; connection.attemptUserId = null; connection.attemptKeyId = null; }
@@ -282,7 +283,7 @@ export class AuthService {
       const failure = this.translateFailure(error, connection, 'confirm');
       if (!failureRecorded && !(error instanceof DatabaseError)) {
         try { await this.options.database.call('auth.recordFailure', { attemptId, connectionId }); }
-        catch (auditError) { throw this.storageFailure(auditError); }
+        catch (auditError) { if (auditRefusal(auditError)) throw new AuthError('AUTH_UNAVAILABLE', { cause: auditError }); throw this.storageFailure(auditError); }
       }
       throw failure;
     } finally { connection.busy = false; connection.attemptUserId = null; connection.attemptKeyId = null; }
@@ -414,6 +415,7 @@ export class AuthService {
       return new AuthError('AUTH_UNAVAILABLE', { cause: error });
     }
     if (error instanceof DatabaseError) {
+      if (auditRefusal(error)) return new AuthError('AUTH_UNAVAILABLE', { cause: error });
       if (phase === 'lookup' && error.code === 'DB_QUEUE_FULL') return new AuthError('AUTH_UNAVAILABLE', { cause: error });
       return this.storageFailure(error);
     }
