@@ -14,6 +14,7 @@ export interface ServerConfig {
   readonly certFile: string;
   readonly keyFile: string;
   readonly adminSocketFile?: string;
+  readonly securityStateDir?: string;
   readonly resources?: Readonly<ResourceLimits>;
 }
 
@@ -91,7 +92,7 @@ function absolutePath(configFile: string, value: unknown): string {
 /** Trusted process input only: do not expose filesystem paths to a renderer. */
 export async function loadServerConfig(filename: string): Promise<ServerConfig> {
   const input = await readConfig(filename);
-  fields(input, ['schemaVersion', 'host', 'port', 'dataDir', 'certFile', 'keyFile'], ['listenScope', 'resources', 'adminSocketFile']);
+  fields(input, ['schemaVersion', 'host', 'port', 'dataDir', 'certFile', 'keyFile'], ['listenScope', 'resources', 'adminSocketFile', 'securityStateDir']);
   validateServerListener(input.host, input.listenScope);
   const adminSocketFile = input.adminSocketFile === undefined ? undefined : absolutePath(filename, input.adminSocketFile);
   if (adminSocketFile !== undefined && (Buffer.byteLength(adminSocketFile) > 100
@@ -104,6 +105,7 @@ export async function loadServerConfig(filename: string): Promise<ServerConfig> 
     ...(input.listenScope === 'container' ? { listenScope: 'container' as const } : {}),
     ...(resources ? { resources } : {}),
     ...(adminSocketFile ? { adminSocketFile } : {}),
+    ...(input.securityStateDir === undefined ? {} : { securityStateDir: absolutePath(filename, input.securityStateDir) }),
     dataDir: absolutePath(filename, input.dataDir), certFile: absolutePath(filename, input.certFile), keyFile: absolutePath(filename, input.keyFile) });
 }
 

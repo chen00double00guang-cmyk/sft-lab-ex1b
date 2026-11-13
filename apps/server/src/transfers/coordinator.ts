@@ -42,6 +42,7 @@ export class TransferCoordinator {
   private readonly retired = new Map<string, RetiredUpload>();
   private readonly pending = new Set<Promise<void>>();
   private readonly keyRequests = new Map<string, Set<Promise<void>>>();
+  private readonly userRequests = new Map<string, Set<Promise<void>>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private checking = false;
   private maintenance: Promise<void> | null = null;
@@ -120,9 +121,11 @@ export class TransferCoordinator {
     const principal = peer.principal(), key = principal?.authMethod === 'ed25519' ? `${principal.userId}:${principal.keyId}` : null;
     const job = this.handleRequest(peer, frame);
     this.pending.add(job);
+    if (principal) { const jobs = this.userRequests.get(principal.userId) ?? new Set<Promise<void>>(); jobs.add(job); this.userRequests.set(principal.userId, jobs); }
     if (key) { const jobs = this.keyRequests.get(key) ?? new Set<Promise<void>>(); jobs.add(job); this.keyRequests.set(key, jobs); }
     void job.finally(() => {
       this.pending.delete(job);
+      if (principal) { const jobs = this.userRequests.get(principal.userId); jobs?.delete(job); if (!jobs?.size) this.userRequests.delete(principal.userId); }
       if (key) { const jobs = this.keyRequests.get(key); jobs?.delete(job); if (!jobs?.size) this.keyRequests.delete(key); }
     }).catch(() => {});
     return job;
@@ -140,6 +143,14 @@ export class TransferCoordinator {
     await this.resumes.revokeKey(userId, keyId);
     await Promise.allSettled([...(this.keyRequests.get(`${userId}:${keyId}`) ?? [])]);
     await stopping; await stop();
+  }
+  async revokeUser(userId: string): Promise<void> {
+    const stop = async () => {
+      const running = [...this.uploads.values()].filter(value => value.actor.userId === userId);
+      await Promise.all([this.downloads.revokeUser(userId), ...running.map(async value => { await this.fail(value, 'AUTH_REQUIRED'); await this.retire(value); })]);
+    };
+    const stopping = stop(); await this.resumes.revokeUser(userId);
+    await Promise.allSettled([...(this.userRequests.get(userId) ?? [])]); await stopping; await stop();
   }
   private async handleRequest(peer: TransferPeer, frame: Frame): Promise<void> {
     if (frame.header.type === MessageType.PAUSE || frame.header.type === MessageType.RESUME) {

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import fs, { type FileHandle } from 'node:fs/promises';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { validateRule, type AccessRule } from '../../../../packages/domain/src/access.js';
 import { parseStrictJson } from '../../../../packages/protocol/src/strict-json.js';
 import { fields, id, number } from './input.js';
@@ -93,6 +93,31 @@ export class SecurityReceipts {
   private ledgerId = '';
   private constructor(readonly directory: string, private readonly lock: FileHandle, private readonly limits: { records: number; bytes: number }) {}
 
+  static async forData(dataDir: string, directory: string): Promise<SecurityReceipts> {
+    const inside = (parent: string, child: string) => { const path = relative(parent, child); return path === '' || path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path); };
+    if (!isAbsolute(dataDir) || !isAbsolute(directory) || inside(dataDir, directory) || inside(directory, dataDir)
+      || await fs.realpath(dataDir) !== dataDir) throw new AdminError('RECEIPT_UNSAFE_PATH');
+    const dataInfo = await fs.lstat(dataDir);
+    if (!dataInfo.isDirectory() || dataInfo.uid !== process.getuid?.() || (dataInfo.mode & 0o7777) !== 0o700) throw new AdminError('RECEIPT_UNSAFE_PATH');
+    const referencePath = join(dataDir, 'security-reference.json'); let reference: string | undefined;
+    try {
+      const value = fields(parseStrictJson(await readPrivate(referencePath, 256)), ['version', 'ledgerId']);
+      if (value.version !== 1) throw new AdminError('RECEIPT_CORRUPT'); reference = id(value.ledgerId);
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const value = await SecurityReceipts.open(directory, { create: reference === undefined });
+    try {
+      if (reference !== undefined && reference !== value.checkpoint().ledgerId) throw new AdminError('RECEIPT_CHECKPOINT_MISMATCH');
+      if (reference === undefined) {
+        if (value.checkpoint().sequence !== 0) throw new AdminError('RECEIPT_REFERENCE_REQUIRED');
+        const file = await fs.open(referencePath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+        try { await file.writeFile(JSON.stringify({ version: 1, ledgerId: value.checkpoint().ledgerId }) + '\n'); await file.sync(); }
+        finally { await file.close(); }
+        await syncDirectory(dataDir);
+      }
+      return value;
+    } catch (error) { await value.close(); throw error; }
+  }
+
   static async open(directory: string, options: { create?: boolean; maxRecords?: number; maxBytes?: number } = {}): Promise<SecurityReceipts> {
     const limits = { records: number(options.maxRecords ?? maxRecords, 2, maxRecords), bytes: number(options.maxBytes ?? maxBytes, 512, maxBytes) };
     if (options.create === false) await fs.access(join(directory, 'identity.json'));
@@ -155,8 +180,9 @@ export class SecurityReceipts {
     this.recoveredTail = this.records.length !== savedSequence;
   }
   checkpoint(): ReceiptCheckpoint { return { ledgerId: this.ledgerId, sequence: this.records.length, hash: this.records.at(-1)?.hash ?? zero }; }
-  stats() { return { ...this.checkpoint(), bytes: this.bytes, pendingIntents: this.pending.size, accepted: this.accepted,
-    maintenanceRequired: this.failed || this.recoveredTail || this.pending.size > 0, failed: this.failed, recoveredTail: this.recoveredTail, closed: this.closed }; }
+  stats() { const exhausted = this.records.length >= this.limits.records - 1 || this.bytes + 1024 > this.limits.bytes;
+    return { ...this.checkpoint(), bytes: this.bytes, pendingIntents: this.pending.size, accepted: this.accepted, exhausted,
+      maintenanceRequired: this.failed || this.recoveredTail || this.pending.size > 0 || exhausted, failed: this.failed, recoveredTail: this.recoveredTail, closed: this.closed }; }
   since(checkpoint: ReceiptCheckpoint): SecurityReceipt[] {
     if (checkpoint.ledgerId !== this.ledgerId || !Number.isInteger(checkpoint.sequence) || checkpoint.sequence < 0 || checkpoint.sequence > this.records.length
       || checkpoint.hash !== (checkpoint.sequence ? this.records[checkpoint.sequence - 1]!.hash : zero)) throw new AdminError('RECEIPT_CHECKPOINT_MISMATCH');

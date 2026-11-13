@@ -8,7 +8,7 @@ const created = [], directories = [], chunks = [];
 let seed, bytes = 0;
 try {
   assert.equal(process.getuid(), 10001);
-  for (const path of ['/data', '/run/secrets/sft']) {
+  for (const path of ['/data', '/security', '/run/secrets/sft']) {
     const info = await lstat(path);
     assert(info.isDirectory() && !info.isSymbolicLink());
     assert.equal(info.uid, 10001); assert.equal(info.mode & 0o077, 0);

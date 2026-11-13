@@ -571,8 +571,12 @@ export class DownloadCoordinator {
   }
   /** Fence synchronously; join local work without joining remote FINISH replies. */
   async revokeKey(userId: string, keyId: string): Promise<void> {
-    const running = [...this.downloads.values()].filter(value => value.actor.userId === userId && value.actor.authKeyId === keyId);
-    await Promise.all(running.map(value => this.stop(value, 'CREDENTIAL_REVOKED')));
+    await this.revoke(value => value.actor.userId === userId && value.actor.authKeyId === keyId, 'CREDENTIAL_REVOKED');
+  }
+  async revokeUser(userId: string): Promise<void> { await this.revoke(value => value.actor.userId === userId, 'AUTH_REQUIRED'); }
+  private async revoke(matches: (value: Download) => boolean, code: string): Promise<void> {
+    const running = [...this.downloads.values()].filter(matches);
+    await Promise.all(running.map(value => this.stop(value, code)));
     await Promise.all(running.map(async value => {
       await Promise.allSettled([value.preparing, value.pumping, value.interrupting, value.pausePromise, value.confirmPromise]);
       await value.lane; await value.retiring;

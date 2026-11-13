@@ -144,3 +144,23 @@ test('only explicit nonsecret safety changes are recordable, including a copied 
   if (record.change.kind === 'ACL_REPLACED') assert.equal(record.change.rules.length, 1);
   assert(!JSON.stringify(ledger.since(origin)).includes('never-persist'));
 });
+test('business-volume reference requires its original independent ledger and rejects overlapping or replaced state', async t => {
+  const parent = await root(); t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const data = join(parent, 'data'), directory = join(parent, 'security'); await fs.mkdir(data, { mode: 0o700 });
+  await assert.rejects(SecurityReceipts.forData(data, data), { code: 'RECEIPT_UNSAFE_PATH' });
+  await assert.rejects(SecurityReceipts.forData(data, join(data, 'nested')), { code: 'RECEIPT_UNSAFE_PATH' });
+  await assert.rejects(SecurityReceipts.forData(data, parent), { code: 'RECEIPT_UNSAFE_PATH' });
+  const first = await SecurityReceipts.forData(data, directory), checkpoint = first.checkpoint(); await first.close();
+  const reopened = await SecurityReceipts.forData(data, directory); assert.deepEqual(reopened.checkpoint(), checkpoint); await reopened.close();
+  await fs.rename(directory, join(parent, 'saved'));
+  await assert.rejects(SecurityReceipts.forData(data, directory), { code: 'ENOENT' });
+  const replacement = await SecurityReceipts.open(directory); await replacement.close();
+  await assert.rejects(SecurityReceipts.forData(data, directory), { code: 'RECEIPT_CHECKPOINT_MISMATCH' });
+});
+test('an independent ledger with existing facts cannot be silently adopted by an unrelated fresh business volume', async t => {
+  const parent = await root(); t.after(() => fs.rm(parent, { recursive: true, force: true }));
+  const data = join(parent, 'new-data'), directory = join(parent, 'security'); await fs.mkdir(data, { mode: 0o700 });
+  const ledger = await SecurityReceipts.open(directory), operation = await ledger.begin(disabled()); await ledger.complete(operation); await ledger.close();
+  await assert.rejects(SecurityReceipts.forData(data, directory), { code: 'RECEIPT_REFERENCE_REQUIRED' });
+  await assert.rejects(fs.stat(join(data, 'security-reference.json')), { code: 'ENOENT' });
+});

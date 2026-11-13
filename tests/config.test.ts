@@ -38,6 +38,11 @@ test('server and client paths resolve against configuration directory, independe
   assert.equal([...profile.displayName].length, 64);
   assert(Object.isFrozen(profile));
 });
+test('independent security state is an explicit normalized configuration path with no control characters', async () => {
+  const configFile = await config(JSON.stringify({ ...server, securityStateDir: '../security' }));
+  assert.equal((await loadServerConfig(configFile)).securityStateDir, resolve(directory, '../security'));
+  for (const value of ['', 2, '\u0000security']) await assert.rejects(loadServerConfig(await config(JSON.stringify({ ...server, securityStateDir: value }))), { code: 'CONFIG_INVALID' });
+});
 
 test('configuration accepts exactly 16 KiB but rejects larger files before parsing', async () => {
   const encoded = JSON.stringify(server);

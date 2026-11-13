@@ -13,7 +13,7 @@ RUN node --input-type=module -e 'import Database from "better-sqlite3"; const db
 
 FROM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS runtime
 WORKDIR /app
-RUN groupadd -g 10001 sft && useradd -u 10001 -g 10001 --no-create-home sft && mkdir -p /data /run/secrets/sft /run/app && chown 10001:10001 /data /run/secrets/sft /run/app && chmod 700 /data /run/secrets/sft /run/app
+RUN groupadd -g 10001 sft && useradd -u 10001 -g 10001 --no-create-home sft && mkdir -p /data /security /run/secrets/sft /run/app && chown 10001:10001 /data /security /run/secrets/sft /run/app && chmod 700 /data /security /run/secrets/sft /run/app
 COPY --from=build /app/package.json /app/package-lock.json ./
 COPY --from=build /app/node_modules/ ./node_modules/
 COPY --from=build /app/dist/ ./dist/

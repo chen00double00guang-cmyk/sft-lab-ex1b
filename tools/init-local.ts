@@ -149,7 +149,7 @@ export async function initLocal(options: { directory?: string; workerUrl?: URL; 
     database = undefined;
     await writeExclusive(result.accountsFile, `${JSON.stringify({ schemaVersion: 1, accounts }, null, 2)}\n`);
     await writeExclusive(result.serverConfigFile, `${JSON.stringify({ schemaVersion: 1, host: '127.0.0.1', port,
-      dataDir: '../data', certFile: '../server-secrets/server.pem', keyFile: '../server-secrets/server.key' }, null, 2)}\n`);
+      dataDir: '../data', securityStateDir: '../security', certFile: '../server-secrets/server.pem', keyFile: '../server-secrets/server.key' }, null, 2)}\n`);
     await writeExclusive(result.clientProfileFile, `${JSON.stringify({ schemaVersion: 1, id: randomUUID(),
       displayName: '本机实验服务器', host: '127.0.0.1', port, servername: 'localhost',
       caFile: '../client-trust/ca.pem', crlFile: '../client-trust/crl.pem' }, null, 2)}\n`);

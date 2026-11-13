@@ -4,6 +4,7 @@
   "listenScope": "container",
   "port": 7443,
   "dataDir": "/data",
+  "securityStateDir": "/security",
   "certFile": "/run/secrets/sft/server.pem",
   "keyFile": "/run/secrets/sft/server.key"
 }

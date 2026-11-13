@@ -12,6 +12,7 @@ import { Heartbeat } from '../../../packages/transport/src/heartbeat.js';
 import { MessageType, ProtocolError, G1_DEFAULT_LIMITS, G1_HEARTBEAT, createSuccessMetadata as successMetadata, validateG1Request, validateG2Request, type Frame, type JsonObject } from '../../../packages/protocol/src/index.js';
 import type { UserRates } from '../../../packages/domain/src/bandwidth.js';
 import type { PublicUser } from './db/types.js';
+import type { WriteFence } from './admin/coordinator.js';
 
 interface Peer {
   id: string; raw: Socket; wire: WireConnection | null; hello: boolean;
@@ -89,7 +90,7 @@ export class SftServer {
   private async startListening(): Promise<{ host: string; port: number }> {
     // Startup health check precedes public admission.
     await this.options.database.call('health', {});
-    if (this.options.dataDir) this.transfers = await TransferCoordinator.open({ database: this.options.database,
+    if (this.options.dataDir && !this.auth.stats().maintenance) this.transfers = await TransferCoordinator.open({ database: this.options.database,
       dataDir: this.options.dataDir, ...(this.options.hashWorkerUrl ? { hashWorkerUrl: this.options.hashWorkerUrl } : {}),
       enableResume: this.options.enableResume === true,
       enableBandwidth: this.options.enableBandwidth === true,
@@ -97,6 +98,7 @@ export class SftServer {
     if (this.stopping) throw new Error('Server startup cancelled');
     await this.options.beforeListen?.();
     if (this.stopping) throw new Error('Server startup cancelled');
+    if (this.auth.stats().maintenance) return { host: this.options.host ?? '127.0.0.1', port: this.options.port ?? 7443 };
     await new Promise<void>((resolve, reject) => {
       const error = (failure: Error): void => { this.server.off('listening', listening); reject(failure); };
       const listening = (): void => { this.server.off('error', error); resolve(); };
@@ -289,6 +291,17 @@ export class SftServer {
     const { password, ...publicInput } = input, credential = await this.passwords.hash(password);
     try { return await this.options.database.call('users.create', { ...publicInput, credential }); }
     finally { credential.hash.fill(0); credential.salt.fill(0); }
+  }
+  async resetPassword(userId: string, password: Uint8Array): Promise<PublicUser> {
+    const credential = await this.passwords.hash(password);
+    try { return await this.auth.setPassword(userId, credential); }
+    finally { credential.hash.fill(0); credential.salt.fill(0); }
+  }
+  fenceUser(userId: string): WriteFence {
+    const release = this.auth.fenceUser(userId); return { release, drain: async () => { await this.transfers?.revokeUser(userId); } };
+  }
+  fenceKey(userId: string, keyId: string): WriteFence {
+    const release = this.auth.fenceKey(userId, keyId); return { release, drain: async () => { await this.transfers?.revokeKey(userId, keyId); } };
   }
   enterMaintenance(): void {
     this.ready = false; this.admission.drain(); this.auth.enterMaintenance();

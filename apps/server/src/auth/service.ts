@@ -317,6 +317,30 @@ export class AuthService {
     } catch (error) { await draining.catch(() => undefined); throw this.storageFailure(error); }
   }
 
+  /** Trusted maintenance admission: install synchronously, release only after its durable receipt. */
+  fenceUser(userId: string): () => void {
+    if (!identifierPattern.test(userId)) throw new AuthError('INVALID_INPUT');
+    this.ensureAvailable(); this.barriers.set(userId, (this.barriers.get(userId) ?? 0) + 1);
+    for (const connection of this.connections.values()) {
+      if (connection.principal?.userId === userId || connection.attemptUserId === userId || connection.challenge?.value.userId === userId) this.invalidate(connection, 'AUTH_FAILED', true);
+    }
+    let released = false;
+    return () => { if (released) return; released = true; const remaining = this.barriers.get(userId)! - 1;
+      if (remaining === 0) this.barriers.delete(userId); else this.barriers.set(userId, remaining); };
+  }
+  fenceKey(userId: string, keyId: string): () => void {
+    if (!identifierPattern.test(userId) || !identifierPattern.test(keyId)) throw new AuthError('INVALID_INPUT');
+    this.ensureAvailable(); const key = `${userId}:${keyId}`; this.keyBarriers.set(key, (this.keyBarriers.get(key) ?? 0) + 1);
+    for (const connection of this.connections.values()) {
+      if (connection.principal?.authMethod === 'ed25519' && connection.principal.userId === userId && connection.principal.keyId === keyId
+        || connection.attemptUserId === userId && connection.attemptKeyId === keyId
+        || connection.challenge?.value.userId === userId && connection.challenge.value.keyId === keyId) this.invalidate(connection, 'CREDENTIAL_REVOKED', true);
+    }
+    let released = false;
+    return () => { if (released) return; released = true; const remaining = this.keyBarriers.get(key)! - 1;
+      if (remaining === 0) this.keyBarriers.delete(key); else this.keyBarriers.set(key, remaining); };
+  }
+
   async setEnabled(userId: string, enabled: boolean): Promise<PublicUser> {
     if (!identifierPattern.test(userId) || typeof enabled !== 'boolean') throw new AuthError('INVALID_INPUT');
     return this.mutateUser(userId, () => this.options.database.call('users.setEnabled', { userId, enabled }));
@@ -343,17 +367,10 @@ export class AuthService {
   }
 
   private async mutateUser(userId: string, action: () => Promise<PublicUser>): Promise<PublicUser> {
-    this.ensureAvailable();
-    this.barriers.set(userId, (this.barriers.get(userId) ?? 0) + 1);
-    for (const connection of this.connections.values()) {
-      if (connection.principal?.userId === userId || connection.attemptUserId === userId || connection.challenge?.value.userId === userId) {
-        this.invalidate(connection, 'AUTH_FAILED', true);
-      }
-    }
+    const release = this.fenceUser(userId);
     try {
       const user = await this.gate.run(action);
-      const pending = this.barriers.get(userId)! - 1;
-      if (pending === 0) this.barriers.delete(userId); else this.barriers.set(userId, pending);
+      release();
       return user;
     } catch (error) { throw this.storageFailure(error); }
   }

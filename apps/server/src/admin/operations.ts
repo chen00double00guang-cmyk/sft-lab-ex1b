@@ -2,24 +2,54 @@ import type { DatabaseClient } from '../db/client.js';
 import { DatabaseError } from '../db/types.js';
 import type { SftServer } from '../server.js';
 import { PasswordError } from '../../../../packages/security/src/password.js';
+import { readEd25519PublicKey } from '../../../../packages/security/src/key-auth.js';
 import type { JsonObject } from '../../../../packages/protocol/src/types.js';
 import { MaintenanceCoordinator, MaintenanceRefusal } from './coordinator.js';
 import { AdminError, type AdminRequest } from './protocol.js';
 import { fields, id, name, number, page, username } from './input.js';
+import type { SecurityReceipts, SecurityChange } from './receipts.js';
+import type { WriteFence } from './coordinator.js';
 
-const ordinaryRefusals = new Set(['DB_NOT_FOUND', 'DB_CONFLICT', 'QUOTA_IN_USE', 'CATALOG_LIMIT', 'DIRECTORY_DEPTH_LIMIT']);
+const ordinaryRefusals = new Set(['DB_NOT_FOUND', 'DB_CONFLICT', 'QUOTA_IN_USE', 'CATALOG_LIMIT', 'DIRECTORY_DEPTH_LIMIT', 'KEY_LIMIT']);
 /** Explicit business allowlist, never a generic database-command proxy. */
 export class MaintenanceOperations {
   readonly writes: MaintenanceCoordinator;
   constructor(private readonly database: DatabaseClient, private readonly server: SftServer,
-    private readonly health: () => Promise<JsonObject>) {
+    private readonly health: () => Promise<JsonObject>, private readonly receipts?: SecurityReceipts) {
     this.writes = new MaintenanceCoordinator({ onMaintenance: () => server.enterMaintenance() });
+    if (receipts?.stats().maintenanceRequired) this.writes.failClosed();
   }
   async dispatch(request: AdminRequest, signal: AbortSignal): Promise<JsonObject> {
     const input = request.input;
+    if (!this.receipts && ['users.setEnabled', 'users.resetPassword', 'keys.register', 'keys.revoke', 'security.status'].includes(request.command)) throw new AdminError('ADMIN_UNKNOWN_COMMAND');
     switch (request.command) {
       case 'health': case 'status': fields(input, []); return this.health();
       case 'maintenance.status': fields(input, []); return { ...this.writes.stats() };
+      case 'security.status': fields(input, []); return { ...this.receipts!.stats() };
+      case 'users.setEnabled': {
+        const data = fields(input, ['userId', 'enabled']), userId = id(data.userId);
+        if (typeof data.enabled !== 'boolean') throw new AdminError('ADMIN_BAD_INPUT'); const enabled = data.enabled;
+        return this.secure({ kind: enabled ? 'USER_ENABLED' : 'USER_DISABLED', userId }, () => this.server.fenceUser(userId),
+          async () => ({ user: { ...(await this.server.auth.setEnabled(userId, enabled)) } }), signal);
+      }
+      case 'users.resetPassword': {
+        const data = fields(input, ['userId', 'password']), userId = id(data.userId);
+        if (typeof data.password !== 'string' || Buffer.byteLength(data.password) < 1 || Buffer.byteLength(data.password) > 1024) throw new AdminError('ADMIN_BAD_INPUT');
+        const password = Buffer.from(data.password, 'utf8'); input.password = '';
+        try { return await this.secure({ kind: 'PASSWORD_RESET', userId }, () => this.server.fenceUser(userId),
+          async () => ({ user: { ...(await this.server.resetPassword(userId, password)) } }), signal); }
+        finally { password.fill(0); }
+      }
+      case 'keys.register': {
+        const data = fields(input, ['userId', 'publicKey']), userId = id(data.userId); let key: ReturnType<typeof readEd25519PublicKey>;
+        try { key = readEd25519PublicKey(data.publicKey); } catch { throw new AdminError('ADMIN_BAD_INPUT'); }
+        return this.write(async () => ({ key: { ...(await this.database.call('keys.register', { userId, publicKey: key.pem })) } }), signal);
+      }
+      case 'keys.revoke': {
+        const data = fields(input, ['userId', 'keyId']), userId = id(data.userId), keyId = id(data.keyId);
+        return this.secure({ kind: 'KEY_REVOKED', userId, keyId }, () => this.server.fenceKey(userId, keyId),
+          async () => ({ key: { ...(await this.server.auth.revokeKey(userId, keyId)) } }), signal);
+      }
       case 'users.get': {
         const data = fields(input, ['userId']), user = await this.database.call('users.get', { userId: id(data.userId) });
         if (!user) throw new AdminError('DB_NOT_FOUND'); return { user: { ...user } };
@@ -92,6 +122,12 @@ export class MaintenanceOperations {
         throw error;
       }
     } }, { signal });
+  }
+  private secure(change: SecurityChange, fence: () => WriteFence, action: () => Promise<JsonObject>, signal: AbortSignal): Promise<JsonObject> {
+    if (!this.receipts) return Promise.reject(new AdminError('ADMIN_UNKNOWN_COMMAND'));
+    let operationId: string | undefined;
+    return this.writes.submit({ fence, execute: async () => { operationId = await this.receipts!.begin(change); return action(); },
+      record: async () => { if (!operationId) throw new AdminError('RECEIPT_BAD_STATE'); await this.receipts!.complete(operationId); } }, { signal });
   }
   close(): Promise<void> { return this.writes.close(); }
 }

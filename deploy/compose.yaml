@@ -26,6 +26,7 @@ services:
     ports: ["127.0.0.1:7443:7443"]
     volumes:
       - data:/data
+      - security:/security
       - secrets:/run/secrets/sft:ro
     restart: "on-failure:5"
     stop_grace_period: 30s
@@ -42,9 +43,11 @@ services:
     network_mode: none
     volumes:
       - data:/data
+      - security:/security
       - secrets:/run/secrets/sft
     command: [node, tools/container-initialize.mjs]
     restart: "no"
 volumes:
   data:
+  security:
   secrets:

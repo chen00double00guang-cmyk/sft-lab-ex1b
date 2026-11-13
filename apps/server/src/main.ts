@@ -1,7 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import { writeSync } from 'node:fs';
 import { mkdir, lstat } from 'node:fs/promises';
-import { resolve, join } from 'node:path';
+import { resolve, join, dirname, basename } from 'node:path';
 import { DatabaseClient } from './db/client.js';
 import { SftServer } from './server.js';
 import { loadServerConfig } from '../../../packages/config/src/config.js';
@@ -11,6 +11,7 @@ import { AdminError } from './admin/protocol.js';
 import { adminSocketPath } from './admin/location.js';
 import { RuntimeHealth } from './admin/health.js';
 import { MaintenanceOperations } from './admin/operations.js';
+import { SecurityReceipts } from './admin/receipts.js';
 import { ShutdownDeadline } from './lifecycle.js';
 
 async function runService(configFile: string): Promise<void> {
@@ -18,6 +19,11 @@ async function runService(configFile: string): Promise<void> {
   const identity = await loadServerIdentity(config);
   const database = new DatabaseClient(join(config.dataDir, 'metadata', 'metadata.db'),
     config.resources ? { resources: config.resources } : {});
+  let receipts: SecurityReceipts;
+  try {
+    await database.call('health', {});
+    receipts = await SecurityReceipts.forData(config.dataDir, config.securityStateDir ?? join(dirname(config.dataDir), `${basename(config.dataDir)}-security`));
+  } catch (error) { await database.close(); identity.key.fill(0); throw error; }
   let admin: AdminSocket | undefined;
   const service = new SftServer({ ...config, identity, database, enableResume: true, enableKeyAuth: true, enableBandwidth: true,
     beforeListen: async () => {
@@ -30,7 +36,7 @@ async function runService(configFile: string): Promise<void> {
     },
     log: entry => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`) });
   const health = new RuntimeHealth(database, config.dataDir, service);
-  const operations = new MaintenanceOperations(database, service, () => health.sample());
+  const operations = new MaintenanceOperations(database, service, () => health.sample(), receipts);
   let stopping = false;
   const shutdown = new ShutdownDeadline(() => {
     writeSync(2, `${JSON.stringify({ event: 'SHUTDOWN_DEADLINE', code: 'RECOVERY_REQUIRED', timeoutMs: 20000 })}\n`); process.exit(1);
@@ -40,7 +46,7 @@ async function runService(configFile: string): Promise<void> {
       const results = await Promise.allSettled([admin?.close(), operations.close()]);
       try { await service.stop(); } catch { throw new AdminError('SHUTDOWN_FAILED'); }
       if (results.some(value => value.status === 'rejected')) throw new AdminError('SHUTDOWN_FAILED');
-    } finally { try { await database.close(); } finally { identity.key.fill(0); health.close(); } }
+    } finally { try { await receipts.close(); } finally { try { await database.close(); } finally { identity.key.fill(0); health.close(); } } }
   }).catch(() => {
     // A failed drain may leave listeners or Workers alive. Exit explicitly after
     // best-effort cleanup rather than merely setting exitCode and waiting forever.
@@ -50,7 +56,7 @@ async function runService(configFile: string): Promise<void> {
   process.on('SIGINT', signal); process.on('SIGTERM', signal);
   try {
     const address = await service.start();
-    process.stdout.write(`${JSON.stringify({ event: 'SERVER_LISTENING', stage: 'G5-admin', ...address })}\n`);
+    process.stdout.write(`${JSON.stringify({ event: service.stats().ready ? 'SERVER_LISTENING' : 'SERVER_MAINTENANCE', stage: 'G5-admin', ...address })}\n`);
   } catch (error) {
     const wasStopping = stopping;
     await stop();

@@ -28,7 +28,7 @@ async function healthy(): Promise<string> {
     const status = JSON.parse(await docker(['inspect', '--format', '{{json .State}}', id]));
     assert(status.Running, 'Server exited before health check');
     if (status.Health?.Status === 'healthy') return id;
-    assert(performance.now() < deadline, 'TLS/HELLO health check timed out');
+    assert(performance.now() < deadline, 'Private runtime health check timed out');
     await delay(500);
   }
 }
@@ -64,14 +64,15 @@ async function main(): Promise<void> {
     assert.equal(inspect.HostConfig.LogConfig.Config['max-size'], '10m'); assert.equal(inspect.HostConfig.LogConfig.Config['max-file'], '5');
     const mounts = inspect.Mounts.map((value: { Type: string; Destination: string; RW: boolean }) => ({ type: value.Type, destination: value.Destination, writable: value.RW }));
     assert.deepEqual(mounts.sort((a: { destination: string }, b: { destination: string }) => a.destination.localeCompare(b.destination)),
-      [{ type: 'volume', destination: '/data', writable: true }, { type: 'volume', destination: '/run/secrets/sft', writable: false }]);
+      [{ type: 'volume', destination: '/data', writable: true }, { type: 'volume', destination: '/run/secrets/sft', writable: false },
+        { type: 'volume', destination: '/security', writable: true }]);
     phases.deployment = { imageId: inspect.Image, image: inspect.Config.Image, uid: inspect.Config.User,
       sourceCapture: capturedSources?.imageId === inspect.Image ? capturedSources : null,
       readOnlyRoot: true, capabilitiesDropped: inspect.HostConfig.CapDrop, securityOpt: inspect.HostConfig.SecurityOpt,
       memoryBytes: inspect.HostConfig.Memory, nanoCpus: inspect.HostConfig.NanoCpus, pids: inspect.HostConfig.PidsLimit,
       restartPolicy: inspect.HostConfig.RestartPolicy, stopTimeoutSeconds: inspect.Config.StopTimeout,
       portBindings: inspect.HostConfig.PortBindings, mounts, logging: inspect.HostConfig.LogConfig,
-      healthScope: 'verified TLS plus protocol HELLO only; admin, database, and storage liveness not covered' };
+      healthScope: 'Private maintenance socket with actual database/storage/event-loop and resource samples' };
     stage = 'isolation-probe';
     phases.isolation = JSON.parse(await docker([...composeArgs, 'exec', '-T', 'server', 'node', 'tools/container-isolation.mjs']));
     stage = 'upload';

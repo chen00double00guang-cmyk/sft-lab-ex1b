@@ -195,7 +195,11 @@ export class ResumeCoordinator {
     }
   }
   async revokeKey(userId: string, keyId: string): Promise<void> {
-    const jobs = [...this.jobs.values()].filter(job => job.actor.userId === userId && job.actor.authKeyId === keyId);
+    await this.revoke(job => job.actor.userId === userId && job.actor.authKeyId === keyId);
+  }
+  async revokeUser(userId: string): Promise<void> { await this.revoke(job => job.actor.userId === userId); }
+  private async revoke(matches: (value: Preparation) => boolean): Promise<void> {
+    const jobs = [...this.jobs.values()].filter(matches);
     for (const job of jobs) {
       job.controller.abort(); const at = this.queue.indexOf(job);
       if (at >= 0) { this.queue.splice(at, 1); job.discard(); }
