@@ -103,5 +103,9 @@ export async function createBandwidthFixture(options: { bytes?: number; rates?: 
     finally { TransferCoordinator.prototype.request = request; TransferCoordinator.prototype.event = incoming; WireConnection.prototype.event = outgoing;
       await tls.cleanup(); if (!options.retain) await fs.rm(directory, { recursive: true, force: true }); }
   }
-  return { directory, dataDir, db, server, users, root, seed, size, digest, sourcePath, hashes, connect, upload, download, openSource, snapshot, close };
+  const serverConfig = { schemaVersion: 1, host: '127.0.0.1', port: address.port, dataDir,
+    certFile: join(tls.directory, 'server.pem'), keyFile: join(tls.directory, 'server.key') };
+  const stopLocalService = async () => { await server.stop(); await db.close(); };
+  return { directory, dataDir, db, server, users, root, seed, size, digest, sourcePath, hashes, connect, upload, download,
+    openSource, snapshot, close, serverConfig, stopLocalService };
 }

@@ -57,10 +57,12 @@ const before = await snapshot();
 await fs.writeFile(join(root, `${prefix}-source.json`), `${JSON.stringify(before, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
 const guiPath = stage === 'e02' ? 'docs/验收证据/G4-E02-原生图形并行.json' : 'docs/验收证据/G4-E01D4-原生图形续传.json';
 const keyGuiPath = 'docs/验收证据/G4-E03D-原生公钥业务.json';
-let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', keyAgentOutput = '', keyEntrypointOutput = '', guiContent = null, keyGuiContent = null;
+const bandwidthPath = 'docs/验收证据/G4-E04-用户聚合带宽.json';
+let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', keyAgentOutput = '', keyEntrypointOutput = '', guiContent = null, keyGuiContent = null, bandwidthContent = null, bandwidthRaw = null, bandwidthEntrypointOutput = '';
 try {
   if (['e01d4', 'e02'].includes(stage)) guiContent = await fs.readFile(join(root, guiPath));
-  if (stage === 'e03d') keyGuiContent = await fs.readFile(join(root, keyGuiPath));
+  if (['e03d', 'e04'].includes(stage)) keyGuiContent = await fs.readFile(join(root, keyGuiPath));
+  if (stage === 'e04') { bandwidthContent = await fs.readFile(join(root, bandwidthPath)); bandwidthRaw = await fs.readFile(join(root, JSON.parse(bandwidthContent).input.path)); }
   for (const name of ['typecheck', 'lint', 'build']) {
     if (!(await run(name, 'npm', ['run', name])).ok) { passed = false; break; }
   }
@@ -71,24 +73,28 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
+  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
   }
-  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
+  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
     passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
     if (passed) {
       const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
       passed = entrypoint.ok; entrypointOutput = entrypoint.output;
     }
   }
-  if (passed && ['e03c2b', 'e03d'].includes(stage)) {
+  if (passed && ['e03c2b', 'e03d', 'e04'].includes(stage)) {
     const keyAgent = await run('key-utility-agent', process.execPath, ['--import', 'tsx', 'tools/verify-key-agent.ts']);
     passed = keyAgent.ok; keyAgentOutput = keyAgent.output;
   }
-  if (passed && stage === 'e03d') {
+  if (passed && ['e03d', 'e04'].includes(stage)) {
     const entrypoint = await run('key-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-key-agent.ts', '--production-server']);
     passed = entrypoint.ok; keyEntrypointOutput = entrypoint.output;
+  }
+  if (passed && stage === 'e04') {
+    const entrypoint = await run('bandwidth-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-bandwidth-entrypoint.ts']);
+    passed = entrypoint.ok; bandwidthEntrypointOutput = entrypoint.output;
   }
 } catch (error) {
   passed = false; process.stderr.write(`${error.code ?? 'VERIFICATION_FAILED'}\n`);
@@ -167,7 +173,7 @@ if (stage === 'e01d3') {
     || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
 }
-if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
+if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
   const scenarios = ['key-login-upload', 'cross-connection-refused', 'key-revocation-isolation', 'active-revocation-password',
     'active-revocation-other-key', 'publication-before-commit', 'publication-after-commit', 'publication-audit-failure',
     'resume-preparation-revoked', 'real-auth-deadline-expiry'];
@@ -199,7 +205,7 @@ if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
     || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed') passed = false;
 }
-if (['e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
+if (['e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
   const scenarios = ['real-worker-signature', 'real-unlock-event-loop', 'late-unlock-generation', 'real-worker-tls-bidirectional'];
   const find = scenario => keySignerEvidence.find(value => value.scenario === scenario);
   const signature = find('real-worker-signature'), timers = find('real-unlock-event-loop'), late = find('late-unlock-generation'), tls = find('real-worker-tls-bidirectional');
@@ -212,7 +218,7 @@ if (['e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
     || tls.upload.independentSha256 !== tls.download.independentSha256 || tls.download.receiptAcknowledged !== true
     || tls.staleCallbackRefused !== true || tls.sameKeyFreshUnlockLoggedIn !== true || tls.workersFinally !== 0) passed = false;
 }
-if (['e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
+if (['e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
   const scenarios = ['controller-tls-login-logout', 'late-controller-unlock', 'late-controller-other-user', 'logout-during-signature', 'controller-reconnect'];
   const find = scenario => desktopKeyEvidence.find(value => value.scenario === scenario);
   const login = find('controller-tls-login-logout'), late = find('late-controller-unlock'), other = find('late-controller-other-user'),
@@ -226,7 +232,7 @@ if (['e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
     || reconnect?.oldConnectionId === reconnect?.newConnectionId || reconnect?.oldGrantRefused !== true
     || reconnect?.requiredExplicitFreshUnlockAndLogin !== true || reconnect?.autoAuthenticated !== false || reconnect?.freshLoginAuthenticated !== true) passed = false;
 }
-if (['e03c2b', 'e03d'].includes(stage)) {
+if (['e03c2b', 'e03d', 'e04'].includes(stage)) {
   const value = keyAgentEvidence[0];
   if (keyAgentEvidence.length !== 1 || value?.status !== 'passed' || value?.sameConnectionAuthenticated !== true
     || value?.callerBytesClearedBeforeReply !== true || value?.publicStatusesExcludeSecretsAndPaths !== true
@@ -237,7 +243,7 @@ if (['e03c2b', 'e03d'].includes(stage)) {
     || value?.statusMessagesChecked < 20 || !value?.agentNodeVersion || value?.agentNodeVersion !== value?.nodeVersion
     || new Set([value?.normalAgentPid, value?.crashedAgentPid, value?.restartedAgentPid]).size !== 3) passed = false;
 }
-if (stage === 'e03d') {
+if (['e03d', 'e04'].includes(stage)) {
   try {
     const gui = JSON.parse(keyGuiContent), afterGui = await fs.readFile(join(root, keyGuiPath));
     desktopKeyGuiEvidence = { path: keyGuiPath, sha256: sha(keyGuiContent), digestUnchangedDuringRun: sha(keyGuiContent) === sha(afterGui),
@@ -269,13 +275,51 @@ if (stage === 'e03d') {
       || value?.serverExit?.code !== 0 || value?.serverExit?.signal !== null || value?.desktopExit?.code !== 0 || value?.desktopExit?.signal !== null) passed = false;
   } catch { passed = false; }
 }
-const evidence = { schemaVersion: 13, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+const bandwidthEvidence = [...testOutput.matchAll(/^# BANDWIDTH_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const bandwidthEntrypointEvidence = [...bandwidthEntrypointOutput.matchAll(/^BANDWIDTH_ENTRYPOINT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+let bandwidthMeasurementEvidence = null;
+if (stage === 'e04') {
+  try {
+    const value = JSON.parse(bandwidthContent), raw = JSON.parse(bandwidthRaw);
+    const unchanged = sha(bandwidthContent) === sha(await fs.readFile(join(root, bandwidthPath)))
+      && sha(bandwidthRaw) === sha(await fs.readFile(join(root, value.input.path)));
+    bandwidthMeasurementEvidence = { path: bandwidthPath, sha256: sha(bandwidthContent), rawSha256: sha(bandwidthRaw), digestUnchangedDuringRun: unchanged, ...value };
+    const scenarios = ['minimum-rate-resume', 'bidirectional-two-connections', 'online-adjustment-cancel', 'audit-failure-fence'];
+    if (!unchanged || sha(bandwidthRaw) !== value.input.sha256 || value.status !== 'passed'
+      || value.stableWindow.durationSeconds < 30 || value.stableWindow.samples < 30 || value.stableWindow.allEightActive !== true
+      || raw.samples.length !== value.stableWindow.samples || raw.samples.some(sample => sample.active !== 8 || sample.scheduler.timers > 1)
+      || value.measurements.length !== 4 || JSON.stringify(raw.measurements) !== JSON.stringify(value.measurements)
+      || new Set(value.measurements.map(item => item.userId)).size !== 2
+      || value.measurements.some(item => !['upload','download'].includes(item.direction) || ![1048576,4194304].includes(item.rate)
+        || item.measuredBytes <= 0 || item.measuredBytes > item.upperBound || item.upperBound !== item.rate * item.durationSeconds + item.capacity + item.initialAllowance
+        || item.withinBound !== true || item.taskShareRatio >= 2
+        || item.tasks.length !== 2 || new Set(item.tasks.map(task => task.connectionId)).size !== 2 || item.tasks.some(task => task.measuredBytes <= 0))
+      || value.completed.length !== 8 || new Set(value.completed.map(item => item.connectionId)).size !== 4
+      || value.completed.some(item => item.state !== 'COMPLETED' || item.dataBytes !== item.totalBytes || item.independentSha256 !== value.source.independentSha256
+        || item.direction === 'download' && item.receiptAcknowledged !== true)
+      || value.finally.activeTasks !== 0 || value.finally.authenticated !== 0 || value.finally.serverStopped !== true || value.finally.workersClosed !== true
+      || bandwidthEvidence.length !== scenarios.length || scenarios.some(scenario => bandwidthEvidence.filter(item => item.scenario === scenario).length !== 1)
+      || bandwidthEvidence.find(item => item.scenario === 'minimum-rate-resume')?.reconfigurationBurst !== false
+      || bandwidthEvidence.find(item => item.scenario === 'bidirectional-two-connections')?.receiptsAcknowledged !== true
+      || bandwidthEvidence.find(item => item.scenario === 'online-adjustment-cancel')?.activeFinally !== 0
+      || bandwidthEvidence.find(item => item.scenario === 'audit-failure-fence')?.newCreditAfterSettling !== 0) passed = false;
+    const entrypoint = bandwidthEntrypointEvidence[0];
+    if (bandwidthEntrypointEvidence.length !== 1 || entrypoint?.status !== 'passed' || entrypoint?.serverExitConfirmed !== true
+      || entrypoint?.serverExit.code !== 0 || entrypoint?.serverExit.signal !== null || entrypoint?.persistedRatesChecked !== true
+      || entrypoint?.measurements.length !== 2 || entrypoint?.measurements.some(item => item.rate !== 65536 || item.bytes > item.upperBound || item.withinBound !== true)
+      || entrypoint?.completed.length !== 4 || entrypoint?.completed.some(item => item.bytes !== item.totalBytes || item.state !== 'COMPLETED'
+        || item.independentSha256 !== entrypoint.independentSha256 || item.direction === 'download' && item.receiptAcknowledged !== true)) passed = false;
+  } catch { passed = false; }
+}
+const evidence = { schemaVersion: 14, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
   desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence, keyAuthEvidence, keySignerEvidence, desktopKeyEvidence, keyAgentEvidence,
-  desktopKeyGuiEvidence, keyEntrypointEvidence,
-  scope: stage === 'e03d'
+  desktopKeyGuiEvidence, keyEntrypointEvidence, bandwidthEvidence, bandwidthMeasurementEvidence, bandwidthEntrypointEvidence,
+  scope: stage === 'e04'
+    ? 'Frozen E04 regression with default production user bandwidth enabled. Separately hashed 32-second four-connection/eight-task TLS DATA measurement, per-task progress/fairness and eight independent disk/receipt completions are checked against the retained raw samples. New actual built --config service at 64 KiB/s confirms aggregate upload/download limits across two connections and all exits. Existing password/resume/parallel, E03 TLS/Worker/controller/native evidence, utility-Agent, production key entrypoint, platform/SQLite/Electron checks are retained. G5 maintenance, two-hour mixed runtime and final MP4/report/ZIP delivery remain unfinished.'
+    : stage === 'e03d'
     ? 'Frozen E03 regression retaining the ten TLS security/revocation scenarios, four real-Worker scenarios and five controller lifecycle scenarios. Separately hashed native dialog/GUI evidence covers public-key bidirectional transfer, reload/logout, real Agent SIGKILL, fresh explicit authorization and revoked-key refusal; that native run used the staged switch. New actual built server --config and default utility-Agent runs use no capability switch and confirm fd3-only passphrase supply, normal logout, crash/recreation refusal and all process exits. Existing password/resume/parallel/platform/SQLite/Electron checks are retained. Native rejection wording is fixed and build-checked. E04 and G5 remain unfinished; no final video or delivery is claimed.'
     : stage === 'e03c2b'
     ? 'Frozen regression of native key-selection capability rules, renderer/preload/main key form wiring and opt-in utility-Agent key authentication. Actual Electron utilityProcess and encrypted-key Workers authenticate over real TLS; a private fd3 pipe supplies the passphrase, sender bytes are cleared immediately, logout locks ownership, and SIGKILL/recreation never restores credentials. The Agent harness uses trusted fixture paths with the same file/grant validation, so it does not claim native dialog/renderer business acceptance. Existing password/resume/parallel, platform, SQLite and Electron lifecycle checks are retained. Native GUI key business and default production key capability remain D; full E03, E04 and G5 remain open.'
