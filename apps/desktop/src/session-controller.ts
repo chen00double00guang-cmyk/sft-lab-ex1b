@@ -1,20 +1,23 @@
-import { SessionClient, type SessionSnapshot, type TransferSession } from "../../../packages/client/src/session.js";
+import { SessionClient, type KeyLoginCredential, type SessionSnapshot, type TransferSession } from "../../../packages/client/src/session.js";
 import { TransferClient } from "../../../packages/client/src/transfers.js";
 import { DesktopUploadController } from "./upload-controller.js";
 import { DesktopDownloadController } from "./download-controller.js";
 import { saveCheckpoints, type CheckpointResult } from "./checkpoint-shutdown.js";
 import { HashPool } from "../../../packages/storage/src/hash-pool.js";
+import { DesktopKeyController, type KeySignerPort } from "./key-controller.js";
 import type { DownloadIdentity, DownloadIndexPort, UploadIndexPort } from "./download-index.js";
 import type { ClientProfile } from "../../../packages/config/src/config.js";
 import { loadClientTrust, type ClientTrust, type VerifiedTlsConnectionOptions } from "../../../packages/security/src/tls.js";
 import type { ListRequestMetadata, ListResponseMetadata } from "../../../packages/protocol/src/index.js";
 import { emptyDirectory, emptySession, safeCode, validCredentials, validDirectoryCommand, validDirectoryRequest,
-  type AuthorizedUpload, type AuthorizedDownload, type DownloadCommand, type DesktopSession, type DirectoryCommand, type SelectionScope, type TaskCommand } from "./shared.js";
+  type AuthorizedUpload, type AuthorizedDownload, type AuthorizedKey, type KeySelectionScope, type DownloadCommand, type DesktopSession, type DirectoryCommand, type SelectionScope, type TaskCommand } from "./shared.js";
 
 export interface SessionPort extends Partial<TransferSession> {
   snapshot(): SessionSnapshot;
   connect(options: Omit<VerifiedTlsConnectionOptions, "signal">): Promise<SessionSnapshot>;
   loginPassword(username: string, password: string): Promise<SessionSnapshot>;
+  loginKey?(input: KeyLoginCredential): Promise<SessionSnapshot>;
+  keyAuthenticationAvailable?(): boolean;
   logout(): Promise<void>;
   disconnect(code?: string): void;
   listDirectory?(input: ListRequestMetadata): Promise<ListResponseMetadata>;
@@ -28,6 +31,8 @@ export interface ControllerOptions {
   downloadIndex?: DownloadIndexPort;
   uploadIndex?: UploadIndexPort;
   enableResume?: boolean;
+  enableKeyAuth?: boolean;
+  keySigner?: KeySignerPort;
   downloadIndexCode?: string;
 }
 const retryable = new Set(["ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EHOSTUNREACH",
@@ -67,12 +72,16 @@ export class AgentSessionController {
   private transferPublishTimer: ReturnType<typeof setTimeout> | null = null;
   private stoppingTransfers = false;
   private savePromise: Promise<CheckpointResult> | null = null;
+  private readonly keys: DesktopKeyController | null;
+  private closed = false;
+  private closePromise: Promise<void> | null = null;
 
   constructor(private readonly onState: (snapshot: DesktopSession) => void, private readonly options: ControllerOptions = {}) {
     this.now = options.now ?? Date.now; this.random = options.random ?? Math.random;
     this.setTimer = options.setTimer ?? setTimeout; this.clearTimer = options.clearTimer ?? clearTimeout;
     this.trust = options.loadTrust ?? loadClientTrust;
-    this.session = (options.createSession ?? (listener => new SessionClient(listener, { enableResume: options.enableResume === true })))(snapshot => this.changed(snapshot));
+    this.session = (options.createSession ?? (listener => new SessionClient(listener, { enableResume: options.enableResume === true, enableKeyAuth: options.enableKeyAuth === true })))(snapshot => this.changed(snapshot));
+    this.keys = options.enableKeyAuth === true ? new DesktopKeyController(() => this.keyScope(), () => this.publish(), options.keySigner) : null;
     if (this.session.acquireTransferChannel && this.session.attachTransferHandler) {
       const transferSession: TransferSession = { acquireTransferChannel: this.session.acquireTransferChannel.bind(this.session),
         attachTransferHandler: this.session.attachTransferHandler.bind(this.session) };
@@ -101,7 +110,8 @@ export class AgentSessionController {
       directory: structuredClone(this.directory), uploads: this.uploads?.snapshot() ?? [], uploadAvailable: this.uploads?.available() ?? false,
       downloads: this.downloads?.snapshot() ?? [], downloadAvailable: this.downloads?.available() ?? false,
       downloadRecoveryCode: this.options.downloadIndexCode ?? this.downloads?.code() ?? null,
-      uploadRecoveryCode: this.options.downloadIndexCode ?? this.uploads?.code() ?? null, resumeEnabled: this.resumeEnabled() };
+      uploadRecoveryCode: this.options.downloadIndexCode ?? this.uploads?.code() ?? null, resumeEnabled: this.resumeEnabled(),
+      keyAuthentication: this.keys?.snapshot(this.session.keyAuthenticationAvailable?.() === true) ?? emptySession().keyAuthentication };
   }
   private publish(): void { this.onState(this.snapshot()); }
   private publishTransfers(): void {
@@ -110,6 +120,7 @@ export class AgentSessionController {
     this.transferPublishTimer = setTimeout(() => { this.transferPublishTimer = null; this.publish(); }, 200);
   }
   private changed(value: SessionSnapshot): void {
+    this.keys?.scopeChanged();
     const key = value.state === "authenticated" && value.user && value.connectionId ? `${value.connectionId}:${value.user.userId}` : null;
     if (key !== this.directorySessionKey) {
       this.resetDirectory(); this.uploads?.reset(this.options.enableResume === true); this.downloads?.reset(this.options.enableResume === true); this.directorySessionKey = key;
@@ -126,6 +137,12 @@ export class AgentSessionController {
     const session = this.session.snapshot();
     return this.profile && session.state === "authenticated" && session.user && session.connectionId
       ? { profileId: this.profile.id, connectionId: session.connectionId, userId: session.user.userId, agentPid: process.pid } : null;
+  }
+  private keyScope(): KeySelectionScope | null {
+    const value = this.session.snapshot();
+    return !this.closed && !this.stoppingTransfers && this.profile && value.connectionId
+      && ["awaiting-auth", "authenticating", "authenticated"].includes(value.state)
+      ? { profileId: this.profile.id, connectionId: value.connectionId, agentPid: process.pid } : null;
   }
   private resumeEnabled(): boolean {
     try { return this.options.enableResume === true && this.session.acquireTransferChannel?.().resume === true; }
@@ -173,18 +190,28 @@ export class AgentSessionController {
     if (!this.uploads) throw failure("UPLOAD_UNAVAILABLE");
     this.uploads.command(command);
   }
-  async close(): Promise<void> {
-    try {
-      if (this.options.enableResume) {
-        this.session.disconnect("CONNECTION_CLOSED");
-        await Promise.all([this.uploads?.close(true), this.downloads?.close(true)]); await this.transfer?.close();
-      } else { await this.transfer?.close(); await Promise.all([this.uploads?.close(), this.downloads?.close()]); }
-    }
-    finally {
-      if (this.transferPublishTimer) clearTimeout(this.transferPublishTimer); this.transferPublishTimer = null;
-      await this.hashPool?.close(); await this.options.downloadIndex?.close();
-      if (!Object.is(this.options.uploadIndex, this.options.downloadIndex)) await this.options.uploadIndex?.close();
-    }
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closed = true; this.stoppingTransfers = true; this.cancelTimer(); this.cancelRecovery(); this.generation += 1;
+    const keysClosed = this.keys?.close();
+    if (this.connecting || this.loginPending) this.session.disconnect("APP_QUIT");
+    this.closePromise = (async () => {
+      try {
+        if (this.options.enableResume) {
+          this.session.disconnect("CONNECTION_CLOSED");
+          await Promise.all([this.uploads?.close(true), this.downloads?.close(true)]); await this.transfer?.close();
+        } else { await this.transfer?.close(); await Promise.all([this.uploads?.close(), this.downloads?.close()]); }
+      } finally {
+        if (this.transferPublishTimer) clearTimeout(this.transferPublishTimer); this.transferPublishTimer = null;
+        this.session.disconnect("APP_QUIT");
+        try { await keysClosed; }
+        finally {
+          await this.hashPool?.close(); await this.options.downloadIndex?.close();
+          if (!Object.is(this.options.uploadIndex, this.options.downloadIndex)) await this.options.uploadIndex?.close();
+        }
+      }
+    })();
+    return this.closePromise;
   }
   private resetDirectory(): void {
     this.directorySequence += 1; this.directoryPending = null; this.directorySessionKey = null;
@@ -271,10 +298,12 @@ export class AgentSessionController {
     this.recoveryTimer = null;
   }
   async connect(profile: ClientProfile): Promise<void> {
+    if (this.closed) throw failure("APP_EXITING");
     if (this.connecting || this.loginPending || this.session.snapshot().state !== "disconnected") throw failure("BAD_STATE");
     this.cancelTimer(); this.cancelRecovery(); this.resetDirectory(); this.generation += 1; this.profile = profile;
     this.retry = emptySession().retry; this.loggedInBefore = false; this.requiresLoginAgain = false;
     this.stoppingTransfers = false; this.savePromise = null;
+    void this.keys?.lock().catch(() => undefined);
     await this.open(this.generation, false);
   }
   private async open(generation: number, automatic: boolean): Promise<void> {
@@ -325,20 +354,48 @@ export class AgentSessionController {
     }, nextRetryAt - now);
   }
   private exhaust(): void {
+    void this.keys?.lock().catch(() => undefined);
     this.profile = null; this.generation += 1; this.cancelTimer(); this.cancelRecovery(); this.connecting = false; this.loginPending = false;
     this.retry = { ...this.retry, state: "exhausted", nextRetryAt: null };
     this.code = "RECONNECT_EXHAUSTED"; this.session.disconnect("RECONNECT_EXHAUSTED"); this.publish();
   }
   async login(username: string, password: string): Promise<void> {
     if (!validCredentials(username, password)) throw failure("INVALID_INPUT");
-    if (this.loginPending || this.connecting || this.session.snapshot().state !== "awaiting-auth") throw failure("BAD_STATE");
+    if (this.closed || this.stoppingTransfers || this.loginPending || this.connecting || this.session.snapshot().state !== "awaiting-auth") throw failure("BAD_STATE");
     this.loginPending = true; this.code = null;
     const generation = this.generation;
-    try { await this.session.loginPassword(username, password); }
+    const connectionId = this.session.snapshot().connectionId;
+    try {
+      await this.keys?.lock();
+      if (generation !== this.generation || connectionId !== this.session.snapshot().connectionId || this.closed || this.stoppingTransfers) throw failure("USER_DISCONNECT");
+      await this.session.loginPassword(username, password);
+    }
     catch (error) { if (generation === this.generation) this.code = safeCode(error); throw error; }
     finally { if (generation === this.generation) { this.loginPending = false; this.publish(); } }
   }
+  async unlockKey(input: AuthorizedKey, passphrase: Uint8Array): Promise<void> {
+    try {
+      if (!this.keys || this.session.keyAuthenticationAvailable?.() !== true) throw failure("KEY_AUTH_DISABLED");
+      if (this.closed || this.stoppingTransfers || this.loginPending || this.connecting || this.session.snapshot().state !== "awaiting-auth") throw failure("BAD_STATE");
+      await this.keys.unlock(input, passphrase);
+    } finally { if (passphrase instanceof Uint8Array && passphrase.byteLength) passphrase.fill(0); }
+  }
+  async loginKey(): Promise<void> {
+    if (!this.keys || !this.session.loginKey || this.session.keyAuthenticationAvailable?.() !== true) throw failure("KEY_AUTH_DISABLED");
+    if (this.closed || this.stoppingTransfers || this.loginPending || this.connecting || this.session.snapshot().state !== "awaiting-auth") throw failure("BAD_STATE");
+    const credential = this.keys.credential(), generation = this.generation, connectionId = this.session.snapshot().connectionId;
+    this.loginPending = true; this.code = null;
+    try {
+      await this.session.loginKey(credential);
+      if (generation !== this.generation || connectionId !== this.session.snapshot().connectionId || this.closed || this.stoppingTransfers) throw failure("CONNECTION_CLOSED");
+    }
+    catch (error) {
+      if (generation === this.generation) { this.code = safeCode(error); await this.keys.lock(); }
+      throw error;
+    } finally { if (generation === this.generation) { this.loginPending = false; this.publish(); } }
+  }
   disconnect(code = "USER_DISCONNECT"): void {
+    void this.keys?.lock().catch(() => undefined);
     this.stoppingTransfers = true;
     this.resetDirectory(); this.uploads?.reset(this.options.enableResume === true); this.downloads?.reset(this.options.enableResume === true);
     this.profile = null; this.generation += 1; this.cancelTimer(); this.cancelRecovery(); this.connecting = false; this.loginPending = false;
@@ -346,22 +403,31 @@ export class AgentSessionController {
     this.session.disconnect(this.options.enableResume === true ? "CONNECTION_CLOSED" : code); this.publish();
   }
   async logout(): Promise<void> {
-    if (this.options.enableResume) await this.saveForExit();
-    this.resetDirectory(); this.uploads?.reset(this.options.enableResume === true); this.downloads?.reset(this.options.enableResume === true); this.publish();
-    this.profile = null; this.cancelTimer(); this.cancelRecovery(); this.retry = emptySession().retry;
-    if (this.connecting || this.loginPending || this.session.snapshot().state === "disconnected") { this.disconnect("LOGOUT"); return; }
-    const generation = this.generation;
-    try { await this.session.logout(); }
-    finally { if (generation === this.generation) this.disconnect("LOGOUT"); }
+    const keyDrain = this.keys?.lock();
+    if (this.connecting || this.loginPending || this.session.snapshot().state !== "authenticated") {
+      this.disconnect("LOGOUT"); await keyDrain; return;
+    }
+    try {
+      if (this.options.enableResume) await this.saveForExit();
+      this.resetDirectory(); this.uploads?.reset(this.options.enableResume === true); this.downloads?.reset(this.options.enableResume === true); this.publish();
+      this.profile = null; this.cancelTimer(); this.cancelRecovery(); this.retry = emptySession().retry;
+      if (this.connecting || this.loginPending || this.session.snapshot().state === "disconnected") { this.disconnect("LOGOUT"); return; }
+      const generation = this.generation;
+      try { await this.session.logout(); }
+      finally { if (generation === this.generation) this.disconnect("LOGOUT"); }
+    } finally { await keyDrain; }
   }
   saveForExit(): Promise<CheckpointResult> {
     if (this.savePromise) return this.savePromise;
     this.stoppingTransfers = true; this.cancelTimer(); this.cancelRecovery();
-    this.savePromise = this.options.enableResume === true ? saveCheckpoints(async () => {
+    const keyDrain = this.keys?.lock();
+    if (this.connecting || this.loginPending || this.session.snapshot().state !== "authenticated") this.disconnect("APP_QUIT");
+    const saving = this.options.enableResume === true ? saveCheckpoints(async () => {
       const outcomes = await Promise.allSettled([this.uploads?.quiesce(), this.downloads?.quiesce()]);
       const failed = outcomes.find(result => result.status === "rejected");
       if (failed?.status === "rejected") throw failed.reason;
     }, () => this.session.disconnect("CONNECTION_CLOSED"), { timeoutMs: 8_500 }) : Promise.resolve({ saved: true, code: null });
+    this.savePromise = saving.then(async result => { await keyDrain; return result; });
     return this.savePromise;
   }
 }

@@ -3,6 +3,7 @@ import type { ClientProfile } from "../../../packages/config/src/config.js";
 import type { DirectoryEntry, ListRequestMetadata, TransferAction, TransferFile } from "../../../packages/protocol/src/index.js";
 import type { DownloadPhase } from "../../../packages/client/src/transfers.js";
 import type { DownloadSelection } from "../../../packages/storage/src/client-files.js";
+import type { KeyEnrollment, KeyFileSelection } from "../../../packages/security/src/key-material.js";
 
 export const IPC = {
   snapshot: "sft:snapshot", statusChanged: "sft:status-changed", rendererReady: "sft:renderer-ready",
@@ -51,12 +52,14 @@ export interface DesktopSession extends SessionSnapshot {
   downloadRecoveryCode: string | null;
   uploadRecoveryCode: string | null;
   resumeEnabled: boolean;
+  keyAuthentication: DesktopKeyAuthentication;
   retry: { state: "idle" | "scheduled" | "connecting" | "exhausted"; attempt: number; nextRetryAt: number | null; deadline: number | null };
 }
 export function emptySession(code: string | null = null): DesktopSession {
   return { state: "disconnected", connectionId: null, user: null, roots: [], code, heartbeat: null,
     requiresLoginAgain: false, directory: emptyDirectory(), uploads: [], uploadAvailable: false,
     downloads: [], downloadAvailable: false, downloadRecoveryCode: null, uploadRecoveryCode: null, resumeEnabled: false,
+    keyAuthentication: { available: false, state: "disabled", enrollment: null, code: null },
     retry: { state: "idle", attempt: 0, nextRetryAt: null, deadline: null } };
 }
 export interface RuntimeSnapshot {
@@ -68,6 +71,13 @@ export interface RuntimeSnapshot {
   capabilities: { nativeFileSelection: true; authentication: true; directoryBrowsing: true; upload: boolean; download: boolean; fileTransfer: boolean; tlsConnection: true };
 }
 export interface SelectionScope { profileId: string; connectionId: string; userId: string; agentPid: number }
+export interface KeySelectionScope { profileId: string; connectionId: string; agentPid: number }
+/** Main-process native authorization, never a renderer-supplied path or receipt. */
+export interface AuthorizedKey { selection: KeyFileSelection; enrollment: KeyEnrollment; scope: KeySelectionScope }
+export interface DesktopKeyAuthentication {
+  available: boolean; state: "disabled" | "locked" | "unlocking" | "unlocked" | "locking" | "closed";
+  enrollment: Readonly<KeyEnrollment> | null; code: string | null;
+}
 export interface UploadInput { selectionId: string; dirId: string; name: string }
 export interface UploadResumeInput { operationId: string; selectionId: string }
 export interface TaskCommand { operationId: string; action: "cancel" | "refresh" | "pause" }
@@ -224,6 +234,18 @@ export function validCredentials(username: unknown, password: unknown): username
     });
 }
 const descriptions: Record<string, string> = {
+  KEY_AUTH_DISABLED: "当前连接未提供公钥登录，请核对服务器能力。",
+  KEY_LOCKED: "请先选择登记回执与加密私钥并解锁。", KEY_BUSY: "密钥操作正在处理，请等待结束。",
+  KEY_BAD_INPUT: "请输入非空、至多 1024 字节的私钥口令。", KEY_CLOSED: "密钥已释放，请重新启动应用后解锁。",
+  KEY_ABORTED: "密钥操作已取消，请在当前连接重新选择并解锁。", KEY_TIMEOUT: "密钥处理超时，请核对文件后重新解锁。",
+  KEY_WORKER_FAILED: "密钥处理未完成，已释放签名能力。请重新解锁。",
+  KEY_FILE_UNREADABLE: "无法读取密钥材料，请检查访问权限后重新选择。",
+  KEY_FILE_UNSAFE: "密钥文件的类型、权限或身份不符合要求；私钥须仅允许当前用户读写（0600）。",
+  KEY_TOO_LARGE: "密钥材料过大，请选择正确的登记回执或加密私钥。",
+  KEY_FORMAT_INVALID: "请选择单个加密 PKCS#8 PEM 私钥文件。", KEY_PARAMETERS_INVALID: "私钥加密参数与登记要求不符，请使用规定的离线生成工具。",
+  KEY_ENROLLMENT_INVALID: "登记回执格式无效，请向维护者核对。", KEY_UNLOCK_FAILED: "无法解锁私钥，请核对口令与文件。",
+  KEY_TYPE_INVALID: "只支持登记的 Ed25519 私钥。", KEY_FINGERPRINT_MISMATCH: "私钥与登记回执的指纹不一致，请核对所选材料。",
+  KEY_BINDING_INVALID: "登录挑战与当前身份或连接不一致，请重新连接并解锁。",
   SOURCE_CHANGED: "重新选择的文件与原任务内容不同。请选回原文件，或取消原任务后从头上传。",
   LOCAL_CHANGED: "本地文件或目录已变化，恢复已停止。请保留现有文件并核对原始内容。",
   LOCAL_NOT_FOUND: "原下载残片或保存目录不存在，无法安全续传。请取消原任务后重新下载。",

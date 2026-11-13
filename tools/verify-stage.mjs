@@ -69,11 +69,11 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1'].includes(stage)) {
+  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
   }
-  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1'].includes(stage)) {
+  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a'].includes(stage)) {
     passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
     if (passed) {
       const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
@@ -99,6 +99,7 @@ const productionEntrypointEvidence = [...entrypointOutput.matchAll(/^RESUME_ENTR
 const desktopParallelEvidence = [...testOutput.matchAll(/^# DESKTOP_PARALLEL_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const keyAuthEvidence = [...testOutput.matchAll(/^# KEY_AUTH_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const keySignerEvidence = [...testOutput.matchAll(/^# KEY_SIGNER_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const desktopKeyEvidence = [...testOutput.matchAll(/^# DESKTOP_KEY_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 let desktopGuiEvidence = null, desktopParallelGuiEvidence = null;
 if (stage === 'e01d4') {
   try {
@@ -154,7 +155,7 @@ if (stage === 'e01d3') {
     || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
 }
-if (['e03b', 'e03c1'].includes(stage)) {
+if (['e03b', 'e03c1', 'e03c2a'].includes(stage)) {
   const scenarios = ['key-login-upload', 'cross-connection-refused', 'key-revocation-isolation', 'active-revocation-password',
     'active-revocation-other-key', 'publication-before-commit', 'publication-after-commit', 'publication-audit-failure',
     'resume-preparation-revoked', 'real-auth-deadline-expiry'];
@@ -186,7 +187,7 @@ if (['e03b', 'e03c1'].includes(stage)) {
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
     || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed') passed = false;
 }
-if (stage === 'e03c1') {
+if (['e03c1', 'e03c2a'].includes(stage)) {
   const scenarios = ['real-worker-signature', 'real-unlock-event-loop', 'late-unlock-generation', 'real-worker-tls-bidirectional'];
   const find = scenario => keySignerEvidence.find(value => value.scenario === scenario);
   const signature = find('real-worker-signature'), timers = find('real-unlock-event-loop'), late = find('late-unlock-generation'), tls = find('real-worker-tls-bidirectional');
@@ -199,12 +200,28 @@ if (stage === 'e03c1') {
     || tls.upload.independentSha256 !== tls.download.independentSha256 || tls.download.receiptAcknowledged !== true
     || tls.staleCallbackRefused !== true || tls.sameKeyFreshUnlockLoggedIn !== true || tls.workersFinally !== 0) passed = false;
 }
-const evidence = { schemaVersion: 10, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+if (stage === 'e03c2a') {
+  const scenarios = ['controller-tls-login-logout', 'late-controller-unlock', 'late-controller-other-user', 'logout-during-signature', 'controller-reconnect'];
+  const find = scenario => desktopKeyEvidence.find(value => value.scenario === scenario);
+  const login = find('controller-tls-login-logout'), late = find('late-controller-unlock'), other = find('late-controller-other-user'),
+    logout = find('logout-during-signature'), reconnect = find('controller-reconnect');
+  if (desktopKeyEvidence.length !== scenarios.length || scenarios.some(scenario => desktopKeyEvidence.filter(value => value.scenario === scenario).length !== 1)
+    || desktopKeyEvidence.some(value => value.workersFinally !== 0)
+    || login?.sameConnectionAuthenticated !== true || login?.callerPasswordCleared !== true || login?.snapshotsExcludeSecretsAndPaths !== true || login?.logoutDisconnected !== true
+    || late?.oldGrantRefusedAfterReconnect !== true || late?.lateUnlockRefused !== true || late?.freshSameKeyIdentityPreserved !== true || late?.freshLoginAuthenticated !== true
+    || other?.oldUserId === other?.newUserId || other?.lateOldIdentityRefused !== true || other?.newIdentityPreserved !== true || other?.newIdentityAuthenticated !== true
+    || logout?.tlsClosedBeforeLateResult !== true || logout?.lateSignatureCleared !== true || logout?.proofRequests !== 0 || logout?.authenticatedFinally !== 0
+    || reconnect?.oldConnectionId === reconnect?.newConnectionId || reconnect?.oldGrantRefused !== true
+    || reconnect?.requiredExplicitFreshUnlockAndLogin !== true || reconnect?.autoAuthenticated !== false || reconnect?.freshLoginAuthenticated !== true) passed = false;
+}
+const evidence = { schemaVersion: 11, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
-  desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence, keyAuthEvidence, keySignerEvidence,
-  scope: stage === 'e03c1'
+  desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence, keyAuthEvidence, keySignerEvidence, desktopKeyEvidence,
+  scope: stage === 'e03c2a'
+    ? 'Frozen regression of opt-in AgentSessionController key authentication in Node test processes using real TLS and encrypted-key Workers. Signing capabilities bind profile/connection/process; logout, disconnect, explicit password login, save and close invalidate key ownership. Controlled public-result/signature Promise gates test late completion after real cryptographic work, same-key reload and Alice-to-Bob isolation. Actual TLS close triggers the normal reconnect without credential replay. Existing native Electron lifecycle and production password/resume entrypoints are regressed, but native key grants/GUI, default utility-Agent key capability and full E03 remain unfinished; E04/G5 remain open.'
+    : stage === 'e03c1'
     ? 'Frozen regression of strict encrypted PKCS#8/enrollment parsing, native-selection snapshots, bounded no-link private file reads and one private-key Worker with no waiting queue. Real OpenSSL fixed-cost unlock, public-only replies, context-restricted Ed25519 signatures, main-loop timers, actual Worker exits and stale callback invalidation are exercised. A controlled delayed-termination Worker tests late reply isolation. A real encrypted-key Worker performs TLS login and bidirectional hash-verified transfer. Native key selection/GUI, Agent identity lifecycle, production key capability and full E03 remain unfinished; E04 and G5 remain open.'
     : stage === 'e03b'
     ? 'Frozen regression of opt-in real TLS Ed25519 authentication, single-use exporter-bound challenges, shared password limits, credential-bound task persistence and schema 7 backup migration. Real TLS evidence covers both active directions, isolation from password/other-key tasks, publication ordering, audit failure and an actual 30-second authentication deadline. Password, resume, parallel, SQLite, platform, Electron lifecycle and current production entrypoints are regressed. Encrypted private-key Worker, native key login, production key capability and complete operations acceptance remain unfinished; E03 remains open.'
