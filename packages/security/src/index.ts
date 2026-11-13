@@ -7,3 +7,7 @@ export { TlsConfigurationError, connectVerifiedTls, createClientTrust, createSer
 export type { ClientTrust, ServerIdentity, VerifiedTlsConnectionOptions } from './tls.js';
 export { KeyAuthError, KEY_AUTH_EXPORTER_LABEL, KEY_AUTH_CHALLENGE_MS, keyAuthBytes, readEd25519PublicKey, verifyKeyProof } from './key-auth.js';
 export type { KeyChallenge } from './key-auth.js';
+export { KeyMaterialError, parseKeyEnrollment, readKeyEnrollment, readEncryptedPrivateKey, validateEncryptedPkcs8 } from './key-material.js';
+export type { KeyMaterialCode, KeyEnrollment, KeyFileSelection } from './key-material.js';
+export { KeySigner } from './key-signer.js';
+export type { KeySignerOptions, SigningCredential } from './key-signer.js';

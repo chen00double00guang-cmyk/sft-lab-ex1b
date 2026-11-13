@@ -13,20 +13,22 @@ import { SftServer } from '../apps/server/src/server.js';
 import { TransferCoordinator } from '../apps/server/src/transfers/coordinator.js';
 import { SessionClient, type KeyLoginCredential } from '../packages/client/src/session.js';
 import { TransferClient, type TransferClientOptions, type UploadProgress } from '../packages/client/src/transfers.js';
-import { KEY_AUTH_EXPORTER_LABEL, PasswordService, connectVerifiedTls, createClientTrust, keyAuthBytes } from '../packages/security/src/index.js';
+import { KEY_AUTH_EXPORTER_LABEL, KeySigner, PasswordService, connectVerifiedTls, createClientTrust, keyAuthBytes, type KeyEnrollment } from '../packages/security/src/index.js';
 import { MessageType, createSuccessMetadata, validateG1Response } from '../packages/protocol/src/index.js';
 import { SourceFile } from '../packages/storage/src/client-files.js';
 import { HashPool } from '../packages/storage/src/hash-pool.js';
 import { WireConnection } from '../packages/transport/src/connection.js';
 import { createTlsFixture, type TlsFixture } from './helpers/tls-fixture.js';
+import { encryptedKeyFixture } from './helpers/encrypted-key-fixture.js';
 
-let tls: TlsFixture, workerUrl: URL, hashWorkerUrl: URL, credential: Awaited<ReturnType<PasswordService['hash']>>;
+let tls: TlsFixture, workerUrl: URL, hashWorkerUrl: URL, keyWorkerUrl: URL, credential: Awaited<ReturnType<PasswordService['hash']>>;
 const password = 'key-integration-fixture-password';
 before(async () => {
   tls = await createTlsFixture();
-  await build({ entryPoints: { db: 'apps/server/src/db/worker.ts', hash: 'packages/storage/src/hash-worker.ts' }, outdir: tls.directory,
+  await build({ entryPoints: { db: 'apps/server/src/db/worker.ts', hash: 'packages/storage/src/hash-worker.ts', key: 'packages/security/src/key-worker.ts' }, outdir: tls.directory,
     outExtension: { '.js': '.mjs' }, bundle: true, platform: 'node', format: 'esm', target: 'node24', packages: 'external' });
   workerUrl = pathToFileURL(join(tls.directory, 'db.mjs')); hashWorkerUrl = pathToFileURL(join(tls.directory, 'hash.mjs'));
+  keyWorkerUrl = pathToFileURL(join(tls.directory, 'key.mjs'));
   const passwords = new PasswordService(); credential = await passwords.hash(Buffer.from(password)); passwords.close();
 });
 after(async () => { await tls?.cleanup(); });
@@ -91,6 +93,39 @@ test('real TLS key authentication binds the enrolled user and uploads verified c
   t.diagnostic(`KEY_AUTH_EVIDENCE ${JSON.stringify({ scenario: 'key-login-upload', userId: f.user.userId, keyId: f.key.keyId,
     connectionId: authenticated.connectionId, transferId: task.transferId, totalBytes: content.length, independentSha256, state: task.state })}`);
   await client.logout(); assert.equal(client.snapshot().state, 'disconnected');
+});
+
+test('a real encrypted-private-key Worker authenticates TLS, transfers both directions and refuses its stale callback', { timeout: 20000 }, async t => {
+  const f = await fixture(t), passphrase = 'key-tls-worker-fixture-only', encrypted = await encryptedKeyFixture(Buffer.from(passphrase));
+  const key = await f.db.call('keys.register', { userId: f.user.userId, publicKey: encrypted.publicKey.export({ type: 'spki', format: 'pem' }).toString() });
+  const enrollment: KeyEnrollment = { schemaVersion: 1, algorithm: 'ed25519', username: 'alice', userId: f.user.userId,
+    keyId: key.keyId, fingerprint: key.fingerprint };
+  const path = join(f.directory, 'encrypted-key.pem'); await fs.writeFile(path, encrypted.pem, { mode: 0o600 });
+  const info = await fs.lstat(path, { bigint: true }), selection = { path, identity: { dev: String(info.dev), ino: String(info.ino) } };
+  const signer = new KeySigner({ workerUrl: keyWorkerUrl }); t.after(() => signer.close());
+  const secret = Buffer.from(passphrase), unlocked = await signer.unlock(selection, enrollment, secret); assert.equal(unlocked.fingerprint, key.fingerprint);
+  assert(secret.every(byte => byte === 0)); const signing = signer.credential(), client = f.client();
+  await client.connect(f.options); const loggedIn = await client.loginKey(signing); assert.equal(loggedIn.user?.userId, f.user.userId);
+  const engine = f.engine(client), content = Buffer.alloc(262267, 0x63), sourcePath = join(f.directory, 'worker-source.bin');
+  await fs.writeFile(sourcePath, content, { mode: 0o600 }); const stat = await fs.stat(sourcePath, { bigint: true });
+  const upload = await engine.upload(await SourceFile.open(sourcePath, { dev: String(stat.dev), ino: String(stat.ino) }),
+    f.root.dirId, 'worker-upload.bin', { hashPool: f.hashes }).done; assert(upload.file);
+  const parent = await fs.stat(f.directory, { bigint: true }), destinationPath = join(f.directory, 'worker-downloaded.bin');
+  const download = await engine.download(upload.file, { destinationPath, parentIdentity: { dev: String(parent.dev), ino: String(parent.ino) } },
+    { hashPool: f.hashes, profileId: randomUUID(), serverIdentity: client.acquireTransferChannel().serverIdentity! }).done;
+  const expected = createHash('sha256').update(content).digest('hex');
+  const uploadSha256 = createHash('sha256').update(await fs.readFile(join(f.dataDir, 'objects', upload.file.objectId.slice(0, 2), upload.file.objectId))).digest('hex');
+  const downloadSha256 = createHash('sha256').update(await fs.readFile(destinationPath)).digest('hex');
+  assert.equal(uploadSha256, expected); assert.equal(downloadSha256, expected); assert(download.receiptAcknowledged);
+  await client.logout(); await signer.lock(); assert.equal(signer.stats().workers, 0);
+  await client.connect(f.options); await assert.rejects(client.loginKey(signing), { code: 'KEY_LOCKED' }); assert.equal(client.snapshot().state, 'disconnected');
+  await signer.unlock(selection, enrollment, Buffer.from(passphrase)); await client.connect(f.options); await client.loginKey(signer.credential());
+  assert.equal(client.snapshot().user?.userId, f.user.userId); await client.logout(); await signer.close();
+  assert(!JSON.stringify(f.logs).includes(passphrase)); assert(!JSON.stringify(f.logs).includes(encrypted.pem.toString()));
+  t.diagnostic(`KEY_SIGNER_EVIDENCE ${JSON.stringify({ scenario: 'real-worker-tls-bidirectional', userId: f.user.userId, keyId: key.keyId,
+    upload: { transferId: upload.transferId, state: upload.state, bytes: content.length, independentSha256: uploadSha256 },
+    download: { transferId: download.task.transferId, state: download.task.state, bytes: content.length, independentSha256: downloadSha256, receiptAcknowledged: download.receiptAcknowledged },
+    staleCallbackRefused: true, sameKeyFreshUnlockLoggedIn: true, workersFinally: signer.stats().workers })}`);
 });
 
 test('invalid proof, wrong exporter and replay fail over real TLS and consume each attempted challenge', { timeout: 12000 }, async t => {

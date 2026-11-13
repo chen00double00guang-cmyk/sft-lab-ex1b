@@ -69,11 +69,11 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b'].includes(stage)) {
+  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
   }
-  if (passed && ['e01d4', 'e02', 'e03a', 'e03b'].includes(stage)) {
+  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1'].includes(stage)) {
     passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
     if (passed) {
       const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
@@ -98,6 +98,7 @@ const desktopInstanceEvidence = [...instanceOutput.matchAll(/^DESKTOP_INSTANCE_E
 const productionEntrypointEvidence = [...entrypointOutput.matchAll(/^RESUME_ENTRYPOINT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const desktopParallelEvidence = [...testOutput.matchAll(/^# DESKTOP_PARALLEL_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const keyAuthEvidence = [...testOutput.matchAll(/^# KEY_AUTH_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const keySignerEvidence = [...testOutput.matchAll(/^# KEY_SIGNER_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 let desktopGuiEvidence = null, desktopParallelGuiEvidence = null;
 if (stage === 'e01d4') {
   try {
@@ -153,7 +154,7 @@ if (stage === 'e01d3') {
     || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
 }
-if (stage === 'e03b') {
+if (['e03b', 'e03c1'].includes(stage)) {
   const scenarios = ['key-login-upload', 'cross-connection-refused', 'key-revocation-isolation', 'active-revocation-password',
     'active-revocation-other-key', 'publication-before-commit', 'publication-after-commit', 'publication-audit-failure',
     'resume-preparation-revoked', 'real-auth-deadline-expiry'];
@@ -185,12 +186,27 @@ if (stage === 'e03b') {
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
     || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed') passed = false;
 }
-const evidence = { schemaVersion: 9, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+if (stage === 'e03c1') {
+  const scenarios = ['real-worker-signature', 'real-unlock-event-loop', 'late-unlock-generation', 'real-worker-tls-bidirectional'];
+  const find = scenario => keySignerEvidence.find(value => value.scenario === scenario);
+  const signature = find('real-worker-signature'), timers = find('real-unlock-event-loop'), late = find('late-unlock-generation'), tls = find('real-worker-tls-bidirectional');
+  if (keySignerEvidence.length !== scenarios.length || scenarios.some(scenario => keySignerEvidence.filter(value => value.scenario === scenario).length !== 1)
+    || signature?.publicOnlyReplies !== true || signature?.signatureBytes !== 64 || signature?.signatureVerified !== true
+    || signature?.callerPasswordCleared !== true || signature?.staleCallbackRefusedAfterSameKeyReload !== true || signature?.workersFinally !== 0
+    || timers?.timerTicks < 2 || timers?.maximumTimerDelayMs >= timers?.elapsedMs || timers?.intervalMs !== 5
+    || late?.lateRepliesObserved !== 1 || late?.lateResultActivated !== false || late?.slotHeldUntilExit !== true || late?.rejectionAfterExit !== true || late?.workersFinally !== 0
+    || !tls || [tls.upload, tls.download].some(task => task.state !== 'COMPLETED' || task.bytes !== 262267 || !/^[a-f0-9]{64}$/.test(task.independentSha256))
+    || tls.upload.independentSha256 !== tls.download.independentSha256 || tls.download.receiptAcknowledged !== true
+    || tls.staleCallbackRefused !== true || tls.sameKeyFreshUnlockLoggedIn !== true || tls.workersFinally !== 0) passed = false;
+}
+const evidence = { schemaVersion: 10, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
-  desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence, keyAuthEvidence,
-  scope: stage === 'e03b'
+  desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence, keyAuthEvidence, keySignerEvidence,
+  scope: stage === 'e03c1'
+    ? 'Frozen regression of strict encrypted PKCS#8/enrollment parsing, native-selection snapshots, bounded no-link private file reads and one private-key Worker with no waiting queue. Real OpenSSL fixed-cost unlock, public-only replies, context-restricted Ed25519 signatures, main-loop timers, actual Worker exits and stale callback invalidation are exercised. A controlled delayed-termination Worker tests late reply isolation. A real encrypted-key Worker performs TLS login and bidirectional hash-verified transfer. Native key selection/GUI, Agent identity lifecycle, production key capability and full E03 remain unfinished; E04 and G5 remain open.'
+    : stage === 'e03b'
     ? 'Frozen regression of opt-in real TLS Ed25519 authentication, single-use exporter-bound challenges, shared password limits, credential-bound task persistence and schema 7 backup migration. Real TLS evidence covers both active directions, isolation from password/other-key tasks, publication ordering, audit failure and an actual 30-second authentication deadline. Password, resume, parallel, SQLite, platform, Electron lifecycle and current production entrypoints are regressed. Encrypted private-key Worker, native key login, production key capability and complete operations acceptance remain unfinished; E03 remains open.'
     : stage === 'e03a'
     ? 'Frozen regression of E03 foundation: exact challenge signature encoding, strict key message schemas, bounded public-key registry/tombstones and schema 6 migration with private backup. Existing password, transfer, resume, parallel, platform and Electron lifecycle regressions are retained. Key authentication handlers/client/GUI and revocation of live key sessions are not yet implemented or advertised. E03 remains open.'
