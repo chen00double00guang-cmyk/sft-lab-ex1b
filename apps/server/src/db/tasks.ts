@@ -81,7 +81,7 @@ export class TaskStore {
   private readonly inspectionCursors = new InspectionCursor();
   constructor(private readonly db: Database.Database, private readonly catalog: CatalogStore,
     private readonly audit: (event: string, userId: string | null, code: string) => void,
-    private readonly resources: Readonly<ResourceLimits> = DEFAULT_RESOURCES) {}
+    private readonly resources: Readonly<ResourceLimits> = DEFAULT_RESOURCES, private readonly admitUpload: () => void = () => {}) {}
 
   private actor(data: Record<string, unknown>): Actor {
     const userId = identifier(data.userId), expectedAuthVersion = integer(data.expectedAuthVersion, 1, Number.MAX_SAFE_INTEGER);
@@ -295,6 +295,7 @@ export class TaskStore {
       } else {
         this.catalog.authorize({ userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion,
           resourceKind: 'directory', resourceId: requested.dirId, action: 'WRITE' });
+        this.admitUpload();
         // Lowering the new-upload budget does not invalidate prior idempotent
         // operations, commit evidence, or already published downloadable files.
         if (requested.size > this.resources.maxFileBytes) throw new DatabaseError('FILE_TOO_LARGE');
@@ -486,6 +487,7 @@ export class TaskStore {
       if (request.direction !== row.direction || request.clientOperationId !== row.client_operation_id) throw new DatabaseError('RESUME_MISMATCH');
       if (size !== row.expected_size || request.size !== String(row.expected_size) || fullHash !== row.sha256 || request.sha256 !== row.sha256) throw new DatabaseError('SOURCE_CHANGED');
       if (row.direction === 'upload') {
+        this.admitUpload();
         this.reservation(row);
         if (offset !== row.durable_offset) throw new DatabaseError('OFFSET_MISMATCH');
       } else {

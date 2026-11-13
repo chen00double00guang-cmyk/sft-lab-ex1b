@@ -351,6 +351,7 @@ const descriptions: Record<string, string> = {
   HASH_TIMEOUT: "文件检查超时，请检查磁盘后重试。", HASH_QUEUE_FULL: "文件检查队列已满，请稍后重试。",
   NAME_CONFLICT: "目标目录已有同名文件或任务，请修改远端名称后重试。", QUOTA_EXCEEDED: "账号存储配额不足，请联系维护者。",
   DISK_FULL: "可用磁盘空间不足，上传已停止，请联系维护者。",
+  WAL_LIMIT: "服务器暂时停止接收新上传，请联系维护者处理后重试。",
 };
 export function safeCode(error: unknown, fallback = "UNAVAILABLE"): string {
   const code = typeof error === "string" ? error : (error as { code?: unknown } | null)?.code;

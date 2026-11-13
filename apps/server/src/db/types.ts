@@ -112,10 +112,18 @@ export interface MaintenanceInspection {
   storage: { committedBytes: number; reservedBytes: number; cleanupBytes: number; remainingBytes: number };
   files: { available: number; unavailable: number; retired: number; retirementPending: number; retirementBytes: number };
 }
+export interface WalStatus { bytes: number; warningBytes: number; stopNewWritesBytes: number; warning: boolean; blocked: boolean }
+export interface WalCheckpoint extends WalStatus {
+  checkpoint: { mode: 'PASSIVE' | 'TRUNCATE'; busy: number; logFrames: number; checkpointedFrames: number };
+  durationMs: number;
+}
 
 export interface DbCommands {
   health: { input: Record<string, never>; output: { schemaVersion: number; journalMode: string; synchronous: number; integrity: string; users: number; auditEvents: number } };
   'maintenance.inspect': { input: Record<string, never>; output: MaintenanceInspection };
+  'maintenance.walStatus': { input: Record<string, never>; output: WalStatus };
+  'maintenance.walCheckpoint': { input: Record<string, never>; output: WalCheckpoint };
+  'maintenance.walRecover': { input: Record<string, never>; output: WalCheckpoint };
   'users.create': { input: { username: string; credential: PasswordCredential; quotaBytes?: number; uploadBps?: number; downloadBps?: number }; output: PublicUser };
   'users.get': { input: { userId: string }; output: PublicUser | null };
   'users.list': { input: { afterId?: string; limit?: number }; output: { users: PublicUser[]; nextId: string | null } };

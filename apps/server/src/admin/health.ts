@@ -25,10 +25,6 @@ async function storageProbe(dataDir: string, reserveBytes: number) {
   if (free < BigInt(reserveBytes)) throw new AdminError('DISK_FULL');
   return { status: 'ok', freeBytes: String(free), reserveBytes, probe: 'create-write-sync-read-unlink', sampledAt: new Date().toISOString() };
 }
-async function fileBytes(path: string): Promise<number> {
-  try { const value = await fs.lstat(path); if (!value.isFile() || value.isSymbolicLink()) throw new AdminError('STORAGE_UNSAFE_PATH'); return value.size; }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw error; }
-}
 /** One shared sample at a time; a burst of local probes cannot fan out DB/disk work. */
 export class RuntimeHealth {
   private readonly delay = monitorEventLoopDelay({ resolution: 20 });
@@ -45,19 +41,20 @@ export class RuntimeHealth {
     return this.pending;
   }
   private async capture(): Promise<JsonObject> {
-    const began = performance.now(), dbPath = join(this.dataDir, 'metadata/metadata.db');
+    const began = performance.now();
     const results = await Promise.allSettled([this.database.call('health', {}), this.database.call('maintenance.inspect', {}),
-      storageProbe(this.dataDir, this.database.resources.diskReserveBytes), fileBytes(`${dbPath}-wal`), descriptorCount()]);
+      storageProbe(this.dataDir, this.database.resources.diskReserveBytes), this.database.call('maintenance.walStatus', {}), descriptorCount()]);
     const [db, inspection, storage, wal, descriptors] = results, warnings: string[] = [];
     const state = this.server.stats(), operational = this.server.operationalStats(), memory = process.memoryUsage();
     const p95Ms = this.delay.count ? Math.round(this.delay.percentile(95) / 10000) / 100 : 0;
     if (p95Ms >= 100) warnings.push('EVENT_LOOP_DELAY');
-    if (wal.status === 'fulfilled' && wal.value >= 64 * 1024 ** 2) warnings.push('WAL_WARNING');
+    if (wal.status === 'fulfilled' && wal.value.warning) warnings.push('WAL_WARNING');
+    if (wal.status === 'fulfilled' && wal.value.blocked) warnings.push('WAL_LIMIT');
     if (descriptors.status === 'rejected') warnings.push('FD_UNAVAILABLE');
     if (memory.rss >= 900 * 1024 ** 2) warnings.push('MEMORY_PRESSURE');
     if (descriptors.status === 'fulfilled' && descriptors.value >= 900) warnings.push('FD_PRESSURE');
     const databaseOk = db.status === 'fulfilled' && db.value.integrity === 'ok' && inspection.status === 'fulfilled';
-    const healthy = state.ready && databaseOk && storage.status === 'fulfilled' && wal.status === 'fulfilled' && wal.value < 256 * 1024 ** 2
+    const healthy = state.ready && databaseOk && storage.status === 'fulfilled' && wal.status === 'fulfilled' && !wal.value.blocked
       && !state.authentication.maintenance && operational.transfers?.recovery?.status === 'completed'
       && !state.transfers?.bandwidth?.maintenance && !warnings.includes('MEMORY_PRESSURE') && !warnings.includes('FD_PRESSURE');
     return {
@@ -68,7 +65,7 @@ export class RuntimeHealth {
       database: db.status === 'fulfilled' ? { ...db.value } : { status: 'failed' },
       persisted: inspection.status === 'fulfilled' ? { tasks: { ...inspection.value.tasks }, storage: { ...inspection.value.storage }, files: { ...inspection.value.files } } : { status: 'failed' },
       storage: storage.status === 'fulfilled' ? storage.value : { status: 'failed' },
-      wal: { bytes: wal.status === 'fulfilled' ? wal.value : null, warningBytes: 64 * 1024 ** 2, stopNewWritesBytes: 256 * 1024 ** 2 },
+      wal: wal.status === 'fulfilled' ? { ...wal.value } : { bytes: null, warningBytes: 64 * 1024 ** 2, stopNewWritesBytes: 256 * 1024 ** 2, blocked: true },
       resources: { memory: { ...memory }, descriptors: descriptors.status === 'fulfilled' ? descriptors.value : null, active: process.getActiveResourcesInfo().slice(0, 128) },
       connections: { ...state.admission, authenticated: state.authentication.authenticated, hello: state.peers.filter(value => value.hello).length },
       tasks: state.transfers ? { ...state.transfers, bandwidth: state.transfers.bandwidth ? { ...state.transfers.bandwidth, scheduler: { ...state.transfers.bandwidth.scheduler } } : null } : {},

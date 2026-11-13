@@ -24,6 +24,7 @@ export function codeOf(error: unknown): string {
 const messages: Record<string, string> = {
   NAME_CONFLICT: '目标目录已有同名条目，请更换文件名。', QUOTA_EXCEEDED: '账号可用空间不足。',
   STORAGE_BUDGET_EXCEEDED: '服务器存储预算不足。', DISK_FULL: '服务器磁盘可用空间不足。',
+  WAL_LIMIT: '服务器暂时停止接收新上传，请联系维护者处理后重试。',
   TASK_LIMIT: '进行中的任务过多，请等待任务完成。', RESOURCE_NOT_FOUND: '目标不存在或无权访问。',
   AUTH_REQUIRED: '身份已失效，请重新登录。', HASH_MISMATCH: '文件完整性检查未通过。',
   SIZE_MISMATCH: '文件长度与声明不一致。', CANCELLED: '任务已取消。',

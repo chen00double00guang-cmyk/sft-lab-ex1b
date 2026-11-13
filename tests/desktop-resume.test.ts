@@ -518,23 +518,27 @@ for (const boundary of ['upload-stage', 'upload-bound', 'upload-data', 'download
     t.after(async () => { for (const item of children) {
       if (!item.exit) item.child.kill('SIGKILL'); await item.exited;
     } });
-    const f = await fixture(t), content = Buffer.alloc(2097275, 0x68), selected = await f.input(content);
+    const f = await fixture(t), identity = f.identity(), content = Buffer.alloc(2097275, 0x68), selected = await f.input(content);
     let downloadInput: AuthorizedDownload | undefined;
     if (boundary.startsWith('download')) {
       const seed = f.downloadController(), file = await f.seedFile(seed.engine, content);
-      await seed.controller.close(); await seed.engine.close(); downloadInput = await f.downloadInput(file);
+      downloadInput = await f.downloadInput(file);
+      f.session.disconnect(); await seed.controller.close(); await seed.engine.close();
     }
+    // The two child processes own the crash/recovery sessions. Keep the verified
+    // immutable index identity; a detached seed owner cannot own late events.
+    f.session.disconnect();
     const operationId = downloadInput?.operationId ?? selected.operationId;
     const config: DesktopCrashConfig = { host: f.connection.host, port: f.connection.port, servername: 'localhost',
       ca: Buffer.from(tls.ca).toString('base64'), crl: Buffer.from(tls.validCrl).toString('base64'), username: 'alice', password,
-      profileId: f.identity().profileId, userId: f.user.userId, dirId: f.root.dirId, operationId,
+      profileId: identity.profileId, userId: f.user.userId, dirId: f.root.dirId, operationId,
       name: selected.name, sourcePath: selected.path, indexRoot: join(f.directory, 'index'), hashWorkerUrl: hashWorkerUrl.href,
       ...(downloadInput ? { file: downloadInput.file, selection: downloadInput.selection } : {}) };
     const configPath = join(f.directory, 'client-fixture.json'); await fs.writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
     await f.index.close(); const crashing = startClient(configPath, boundary); children.push(crashing);
     const point = await crashing.message('boundary'); assert.equal(point.name, boundary);
     await f.reopen();
-    const entry = downloadInput ? (await f.index.list(f.identity()))[0]! : (await f.index.listUploads(f.identity()))[0]!;
+    const entry = downloadInput ? (await f.index.list(identity))[0]! : (await f.index.listUploads(identity))[0]!;
     const transferId = 'binding' in entry ? entry.binding?.transferId : entry.serverTask?.transferId;
     if (boundary === 'upload-data') await until(async () => Number((await f.task(transferId!)).durableOffset) > 0);
     crashing.child.kill('SIGKILL'); await crashing.exited; assert.deepEqual(crashing.exit, { code: null, signal: 'SIGKILL' });
@@ -553,7 +557,7 @@ for (const boundary of ['upload-stage', 'upload-bound', 'upload-data', 'download
     if (downloadInput) independent = digest(await fs.readFile(downloadInput.selection.destinationPath));
     else { assert(task.direction === 'upload' && task.file); independent = digest(await fs.readFile(join(f.dataDir, 'objects', task.file.objectId.slice(0, 2), task.file.objectId))); }
     assert.equal(independent, digest(content)); await f.reopen();
-    assert.equal((await f.index.listUploads(f.identity())).length + (await f.index.list(f.identity())).length, 0);
+    assert.equal((await f.index.listUploads(identity)).length + (await f.index.list(identity)).length, 0);
     t.diagnostic(`DESKTOP_PROCESS_RESUME_EVIDENCE ${JSON.stringify({ boundary, originalPid: crashing.child.pid, recoveredPid: recovered.child.pid,
       originalExitConfirmed: true, signal: 'SIGKILL', transferId: result.transferId, originalEpoch, resumedEpoch: result.epoch,
       totalBytes: content.length, durableOffset: offset, resumedDataBytes: result.dataBytes, independentSha256: independent, state: result.state })}`);

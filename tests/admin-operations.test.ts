@@ -56,10 +56,13 @@ test('strict business fields reject unknown paths, credentials and unsafe values
     ['users.setBandwidth', { userId: f.users[0]!.userId, uploadBps: 65535, downloadBps: 65536 }],
     ['tasks.inspect', { limit: 11 }], ['tasks.inspect', { cursor: 2 }], ['files.inspect', { limit: 11 }],
     ['files.inspect', { cursor: 2 }], ['files.inspect', { path: '/objects' }], ['storage.inspect', { dataDir: '/' }],
-    ['files.retire', {}], ['files.retire', { fileId: '../escape' }], ['files.retire', { fileId: f.seed.file!.fileId, durability: 'database' }]
+    ['files.retire', {}], ['files.retire', { fileId: '../escape' }], ['files.retire', { fileId: f.seed.file!.fileId, durability: 'database' }],
+    ...['wal.status', 'wal.checkpoint', 'wal.recover'].flatMap(command => [
+      [command, { mode: 'TRUNCATE' }], [command, { path: '/metadata/other.db' }], [command, { warningBytes: 1 }]
+    ] as [string, JsonObject][])
   ];
   for (const [command, input] of bad) await assert.rejects(f.call(command, input), { code: 'ADMIN_BAD_INPUT' });
-  for (const command of ['close', 'auth.lookupPassword', 'tasks.commitUpload', 'users.setEnabled', 'files.get', 'files.retirementComplete', 'files.retirementDebts', 'files.retirementBatch', 'tasks.pruneHistory', 'tasks.maintenanceBatch']) await assert.rejects(f.call(command), { code: 'ADMIN_UNKNOWN_COMMAND' });
+  for (const command of ['close', 'auth.lookupPassword', 'tasks.commitUpload', 'users.setEnabled', 'files.get', 'files.retirementComplete', 'files.retirementDebts', 'files.retirementBatch', 'tasks.pruneHistory', 'tasks.maintenanceBatch', 'maintenance.walStatus', 'maintenance.walCheckpoint', 'maintenance.walRecover']) await assert.rejects(f.call(command), { code: 'ADMIN_UNKNOWN_COMMAND' });
   await assert.rejects(f.call('files.retire', { fileId: randomUUID() }), { code: 'DB_NOT_FOUND' });
   assert.equal((await f.db.call('health', {})).users, 1); assert.equal(f.operations.writes.stats().maintenance, false);
 });

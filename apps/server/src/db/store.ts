@@ -10,6 +10,7 @@ import { FileStore } from './files.js';
 import { identifier, integer, object } from './validation.js';
 import { resolveResources, type ResourceOverrides } from '../../../../packages/domain/src/resources.js';
 import { readEd25519PublicKey } from '../../../../packages/security/src/key-auth.js';
+import { WalBudget } from './wal-budget.js';
 
 type UserRow = {
   id: string; username: string; enabled: number; auth_version: number; acl_version: number;
@@ -47,6 +48,7 @@ export class MetadataStore {
   private catalog!: CatalogStore;
   private tasks!: TaskStore;
   private files!: FileStore;
+  private wal!: WalBudget;
   private closed = false;
 
   static async open(databasePath: string, inputResources: ResourceOverrides = {}): Promise<MetadataStore> {
@@ -60,13 +62,14 @@ export class MetadataStore {
       await migrateUserKeys(store.db, databasePath, store.originalVersion === 5);
       await migrateTaskCredentials(store.db, databasePath, store.originalVersion === 6);
       await migrateFileRetirements(store.db, databasePath, store.originalVersion === 7);
+      store.wal = new WalBudget(store.db, databasePath);
       store.catalog = new CatalogStore(store.db, (event, userId, code) => store.audit(event, userId, code),
         userId => store.tasks.invalidateUser(userId, 'ACCESS_DENIED', true));
-      store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code), resources);
+      store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code), resources, () => store.wal.admitUpload());
       store.files = new FileStore(store.db, (event, ownerId, fileId) => store.audit(event, ownerId, 'OK', null, null, null, fileId),
         fileId => store.tasks.invalidateFile(fileId));
       return store;
-    } catch (error) { store.db.close(); throw error; }
+    } catch (error) { try { store.wal?.close(); } finally { store.db.close(); } throw error; }
   }
 
   private constructor(databasePath: string) {
@@ -131,6 +134,9 @@ export class MetadataStore {
     if (this.closed) throw new DatabaseError('DB_CLOSED');
     const input: unknown = request.input;
     switch (request.command) {
+      case 'maintenance.walStatus': object(input, []); return this.wal.status();
+      case 'maintenance.walCheckpoint': object(input, []); return this.wal.passive();
+      case 'maintenance.walRecover': object(input, []); return this.wal.recover(() => this.audit('WAL_RECOVERY_CHECKED', null, 'OK'));
       case 'health': {
         object(input, []);
         const counts = this.db.prepare('SELECT (SELECT COUNT(*) FROM users) AS users,(SELECT COUNT(*) FROM audit_events) AS auditEvents').get() as { users: number; auditEvents: number };
@@ -353,7 +359,7 @@ export class MetadataStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    try { this.db.pragma('wal_checkpoint(TRUNCATE)'); } finally { this.db.close(); }
+    try { this.db.pragma('wal_checkpoint(TRUNCATE)'); } finally { try { this.wal?.close(); } finally { this.db.close(); } }
   }
 }
 

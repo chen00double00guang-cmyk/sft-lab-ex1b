@@ -11,19 +11,34 @@ import type { SecurityReceipts, SecurityChange } from './receipts.js';
 import type { WriteFence } from './coordinator.js';
 import { validateRule, type AccessRule } from '../../../../packages/domain/src/access.js';
 import { CleanupSchedule } from './cleanup-schedule.js';
+import { WalSchedule } from './wal-schedule.js';
+import type { WalCheckpoint } from '../db/types.js';
 
-const ordinaryRefusals = new Set(['DB_NOT_FOUND', 'DB_CONFLICT', 'QUOTA_IN_USE', 'CATALOG_LIMIT', 'DIRECTORY_DEPTH_LIMIT', 'KEY_LIMIT']);
+const ordinaryRefusals = new Set(['DB_NOT_FOUND', 'DB_CONFLICT', 'QUOTA_IN_USE', 'CATALOG_LIMIT', 'DIRECTORY_DEPTH_LIMIT', 'KEY_LIMIT', 'WAL_RECOVERY_BUSY']);
 /** Explicit business allowlist, never a generic database-command proxy. */
 export class MaintenanceOperations {
   readonly writes: MaintenanceCoordinator;
   private readonly cleanupSchedule: CleanupSchedule;
+  private readonly walSchedule: WalSchedule;
+  private lastWalCheckpoint: WalCheckpoint | null = null;
   constructor(private readonly database: DatabaseClient, private readonly server: SftServer,
-    private readonly health: () => Promise<JsonObject>, private readonly receipts?: SecurityReceipts, logCleanup?: (code: string) => void) {
+    private readonly health: () => Promise<JsonObject>, private readonly receipts?: SecurityReceipts, logCleanup?: (code: string) => void, logWal?: (code: string) => void) {
     this.writes = new MaintenanceCoordinator({ onMaintenance: () => server.enterMaintenance() });
     if (receipts?.stats().maintenanceRequired) this.writes.failClosed();
     this.cleanupSchedule = new CleanupSchedule(() => this.collect(), logCleanup);
+    this.walSchedule = new WalSchedule(async () => {
+      const result = await this.checkpoint();
+      if (result.blocked || result.warning) logWal?.(result.blocked ? 'WAL_LIMIT' : 'WAL_WARNING');
+    }, logWal);
   }
   startCleanup(): void { this.cleanupSchedule.start(); }
+  startWal(): void { this.walSchedule.start(); }
+  private checkpoint(signal?: AbortSignal): Promise<JsonObject> {
+    return this.write(async () => {
+      const result = await this.database.call('maintenance.walCheckpoint', {}); this.lastWalCheckpoint = result;
+      return { ...result, checkpoint: { ...result.checkpoint } };
+    }, signal);
+  }
   private collect(signal?: AbortSignal): Promise<JsonObject> { return this.write(async () => ({ ...(await this.server.collectGarbage()) }), signal); }
   async dispatch(request: AdminRequest, signal: AbortSignal): Promise<JsonObject> {
     const input = request.input;
@@ -31,6 +46,16 @@ export class MaintenanceOperations {
     switch (request.command) {
       case 'health': case 'status': fields(input, []); return this.health();
       case 'maintenance.status': fields(input, []); return { ...this.writes.stats() };
+      case 'wal.status': {
+        fields(input, []); const status = await this.database.call('maintenance.walStatus', {});
+        return { ...status, schedule: { ...this.walSchedule.stats() }, lastCheckpoint: this.lastWalCheckpoint
+          ? { ...this.lastWalCheckpoint, checkpoint: { ...this.lastWalCheckpoint.checkpoint } } : null };
+      }
+      case 'wal.checkpoint': fields(input, []); return this.checkpoint(signal);
+      case 'wal.recover': fields(input, []); return this.write(async () => {
+        const result = await this.database.call('maintenance.walRecover', {}); this.lastWalCheckpoint = result;
+        return { ...result, checkpoint: { ...result.checkpoint } };
+      }, signal);
       case 'cleanup.run': fields(input, []); return this.collect(signal);
       case 'cleanup.status': {
         fields(input, []); const collector = this.server.cleanupStatus();
@@ -166,5 +191,8 @@ export class MaintenanceOperations {
     return this.writes.submit({ fence, execute: async () => { operationId = await this.receipts!.begin(change); return action(); },
       record: async () => { if (!operationId) throw new AdminError('RECEIPT_BAD_STATE'); await this.receipts!.complete(operationId); } }, { signal });
   }
-  close(): Promise<void> { this.cleanupSchedule.stop(); return Promise.all([this.writes.close(), this.cleanupSchedule.close()]).then(() => undefined); }
+  close(): Promise<void> {
+    this.cleanupSchedule.stop(); this.walSchedule.stop();
+    return Promise.all([this.writes.close(), this.cleanupSchedule.close(), this.walSchedule.close()]).then(() => undefined);
+  }
 }
