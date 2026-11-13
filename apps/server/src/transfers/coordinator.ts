@@ -15,6 +15,7 @@ import { ResumeCoordinator } from './resume.js';
 import { TransferBandwidth } from './bandwidth.js';
 import type { UserRates } from '../../../../packages/domain/src/bandwidth.js';
 import { LatencySamples } from '../metrics.js';
+import { AccessBarriers } from '../access-barriers.js';
 import { bytes, codeOf, disconnectCode, interruption, uncertain, idOf, leaseKey, terminal, transferError, type TransferPeer } from './common.js';
 export type { TransferPeer } from './common.js';
 export { transferError } from './common.js';
@@ -28,6 +29,7 @@ interface Upload {
   terminalDecision: Promise<TaskSnapshot> | null;
   announced: boolean;
   drainingOffset: number | null;
+  accessFenced: boolean;
   intent: UploadCommitIntent | null; disconnect(): void;
 }
 interface RetiredUpload { connectionId: string; userId: string; expectedAuthVersion: number; leaseEpoch: string; offset: number; limit: number; expiresAt: number }
@@ -54,7 +56,8 @@ export class TransferCoordinator {
   private recoveryResult: { finishedAt: string; durationMs: number; examined: number; status: string } | null = null;
   private constructor(private readonly db: DatabaseClient, private readonly files: ServerFiles,
     private readonly dataDir: string, private readonly hashes: HashPool,
-    private readonly log: (event: string, code: string) => void, private readonly enableResume: boolean, enableBandwidth: boolean) {
+    private readonly log: (event: string, code: string) => void, private readonly enableResume: boolean, enableBandwidth: boolean,
+    private readonly access: AccessBarriers) {
     this.credit = new CreditLedger({ activeTasks: db.resources.maxActiveTasks,
       userTasks: Math.min(db.resources.maxActiveTasks, db.resources.maxUserActiveTasks) });
     this.bandwidth = enableBandwidth ? new TransferBandwidth(db, () => this.kickAll(), (error, id) => {
@@ -63,10 +66,11 @@ export class TransferCoordinator {
       if (upload) void this.fail(upload, codeOf(error)).catch(() => {});
       else this.downloads.scheduleFailed(id, error);
     }) : null;
-    this.downloads = new DownloadCoordinator({ database: db, files, hashes, credit: this.credit, log, enableResume,
+    this.downloads = new DownloadCoordinator({ database: db, files, hashes, credit: this.credit, log, enableResume, access,
       checkpointObserved: ms => this.checkpointLatency.observe(ms),
       ...(this.bandwidth ? { bandwidth: this.bandwidth } : {}) });
     this.resumes = new ResumeCoordinator(db, files, hashes, {
+      check: (actor, task) => this.access.assertTask(actor.userId, task),
       handoff: (actor, task) => this.handoff(actor, task),
       reserve: actor => { const id = randomUUID(); this.credit.admit(id, actor.connectionId, actor.userId); return id; },
       release: id => this.credit.remove(id),
@@ -78,10 +82,11 @@ export class TransferCoordinator {
     }, log);
   }
 
-  static async open(options: { database: DatabaseClient; dataDir: string; hashWorkerUrl?: URL; enableResume?: boolean; enableBandwidth?: boolean; log?(event: string, code: string): void }): Promise<TransferCoordinator> {
+  static async open(options: { database: DatabaseClient; dataDir: string; hashWorkerUrl?: URL; enableResume?: boolean; enableBandwidth?: boolean; access?: AccessBarriers; log?(event: string, code: string): void }): Promise<TransferCoordinator> {
+    const access = options.access ?? await AccessBarriers.open(options.database);
     const files = await ServerFiles.open(options.dataDir);
     const hashes = new HashPool(options.hashWorkerUrl ? { workerUrl: options.hashWorkerUrl } : {});
-    const value = new TransferCoordinator(options.database, files, options.dataDir, hashes, options.log ?? (() => {}), options.enableResume === true, options.enableBandwidth === true);
+    const value = new TransferCoordinator(options.database, files, options.dataDir, hashes, options.log ?? (() => {}), options.enableResume === true, options.enableBandwidth === true, access);
     try { await value.recover(); }
     catch (error) { await hashes.close(); throw error; }
     value.timer = setInterval(() => {
@@ -152,6 +157,19 @@ export class TransferCoordinator {
     const stopping = stop(); await this.resumes.revokeUser(userId);
     await Promise.allSettled([...(this.userRequests.get(userId) ?? [])]); await stopping; await stop();
   }
+  /** Install only local scheduling barriers here. Persistence and terminal
+   * decisions belong to the maintenance lane, followed by this drain closure.
+   */
+  fenceAccess(userId: string, denied: (task: TaskSnapshot) => boolean): () => Promise<void> {
+    const uploads = [...this.uploads.values()].filter(value => value.actor.userId === userId && !terminal(value.task) && denied(value.task));
+    for (const upload of uploads) { upload.accessFenced = true; this.bandwidth?.park(upload.creditId); }
+    const downloads = this.downloads.fenceAccess(userId, denied), preparations = this.resumes.fenceAccess(userId, denied);
+    const requests = [...(this.userRequests.get(userId) ?? [])];
+    return async () => {
+      const stop = Promise.all(uploads.map(async value => { await this.fail(value, 'ACCESS_DENIED'); await this.retire(value); }));
+      await preparations(); await Promise.allSettled(requests); await stop; await downloads();
+    };
+  }
   private async handleRequest(peer: TransferPeer, frame: Frame): Promise<void> {
     if (frame.header.type === MessageType.PAUSE || frame.header.type === MessageType.RESUME) {
       const message = validateResumeRequest(frame, 'client');
@@ -211,6 +229,7 @@ export class TransferCoordinator {
           await peer.wire.respond(frame, { ...createSuccessMetadata(), leaseEpoch: task.leaseEpoch, task }); return;
         }
         this.owned(upload, peer, message.metadata.leaseEpoch);
+        if (upload.accessFenced) throw new DatabaseError('ACCESS_DENIED');
         if (upload.pausing) throw new DatabaseError('BAD_STATE');
         if (message.metadata.size !== upload.task.size || message.metadata.sha256 !== upload.task.sha256) throw new DatabaseError('HASH_MISMATCH');
         if (upload.writer.snapshot().acceptedOffset !== Number(upload.task.size)) throw new DatabaseError('SIZE_MISMATCH');
@@ -247,7 +266,7 @@ export class TransferCoordinator {
     }
     this.owned(upload, peer, message.metadata.leaseEpoch);
     if (upload.pausing && !upload.stopping) throw new ProtocolError('BAD_FRAME', 'Upload DATA arrived after pause fence');
-    if (upload.stopping) {
+    if (upload.stopping || upload.accessFenced) {
       const tail = { offset: upload.drainingOffset ?? upload.writer.snapshot().acceptedOffset, limit: upload.limit };
       this.drainData(tail, frame); upload.drainingOffset = tail.offset; return Promise.resolve();
     }
@@ -275,9 +294,11 @@ export class TransferCoordinator {
   }
 
   private async begin(peer: TransferPeer, actor: ReturnType<TransferCoordinator['actor']>, frame: Frame, metadata: UploadBeginRequestMetadata): Promise<void> {
+    this.access.assertDirectory(actor.userId, metadata.dirId, 'WRITE');
     const resumable = this.enableResume && peer.resume === true;
     const result = await this.db.call('tasks.beginUpload', { ...actor, ...metadata, resumable });
     if (!result.created) {
+      if (!terminal(result.task)) this.access.assertTask(actor.userId, result.task);
       // PREPARING replay may race file creation. The client can retry the same operation later.
       await peer.wire.respond(frame, { ...createSuccessMetadata(), task: result.task, lease: result.lease }, { transferId: bytes(result.task.transferId) });
       return;
@@ -293,14 +314,16 @@ export class TransferCoordinator {
       if (disk.bavail * disk.bsize < BigInt(this.db.resources.diskReserveBytes) + BigInt(usage.serviceRemainingBytes)) throw new DatabaseError('DISK_FULL');
       this.credit.admit(creditId, peer.connectionId, actor.userId);
       file = await this.files.createStaging(task.transferId);
-      this.actor(peer);
+      this.actor(peer); this.access.assertTask(actor.userId, task);
       const ready = await this.db.call('tasks.ready', { ...actor, transferId: task.transferId }); task = ready.task;
+      this.access.assertTask(actor.userId, task);
       const leaseActor = { ...actor, transferId: task.transferId, leaseEpoch: ready.lease.leaseEpoch };
       const current = this.createUpload(peer, leaseActor, task, file, creditId, resumable);
       file = null; upload = current; this.uploads.set(task.transferId, current);
       peer.wire.signal.addEventListener('abort', current.disconnect, { once: true });
       this.actor(peer);
       current.task = await this.db.call('tasks.start', leaseActor);
+      this.access.assertTask(actor.userId, current.task);
       const response = peer.wire.respond(frame, { ...createSuccessMetadata(), task: current.task, lease: ready.lease }, { transferId: bytes(task.transferId) });
       current.announced = true;
       await response;
@@ -344,8 +367,8 @@ export class TransferCoordinator {
     const current: Upload = { peer, actor, task, writer: null!, creditId, admitted: true, resumable,
       interrupted: false, pausing: false, pausePromise: null, controller: new AbortController(),
       durable: offset, limit: offset, lastProgressAt: performance.now(), stopping: false, publishing: null, retiring: null,
-      released: null, terminalDecision: null, announced: false, drainingOffset: null, intent: null,
-      disconnect: () => { void this.fail(current, disconnectCode(peer)).catch(error => this.log('TRANSFER_FAILED', codeOf(error))); } };
+      released: null, terminalDecision: null, announced: false, drainingOffset: null, accessFenced: false, intent: null,
+      disconnect: () => { void this.fail(current, current.accessFenced ? 'ACCESS_DENIED' : disconnectCode(peer)).catch(error => this.log('TRANSFER_FAILED', codeOf(error))); } };
     current.writer = new UploadWriter(file, Number(task.size), {
       checkpointObserved: ms => this.checkpointLatency.observe(ms),
       ...(initial ? { initial: { durableOffset: offset, durablePrefixSha256: initial.sha256, hash: initial.hash } } : {}),
@@ -353,7 +376,7 @@ export class TransferCoordinator {
         this.remember(current, await this.db.call('tasks.checkpoint', { ...current.actor, durableOffset: String(point.durableOffset), durablePrefixSha256: point.durablePrefixSha256 }));
       },
       committed: async point => {
-        if (current.stopping || this.uploads.get(task.transferId) !== current) return;
+        if (current.stopping || current.accessFenced || this.uploads.get(task.transferId) !== current) return;
         if (current.admitted) this.credit.release(current.creditId, point.durableOffset - current.durable);
         current.durable = point.durableOffset; current.lastProgressAt = performance.now();
         if (current.pausing || peer.wire.signal.aborted) return;
@@ -395,14 +418,14 @@ export class TransferCoordinator {
   }
   private async installResume(peer: TransferPeer, actor: TaskActor, result: TaskResetCommitResult, state: StagingResetResult, creditId: string): Promise<void> {
     if (result.task.direction === 'download') { await this.downloads.installResume(peer, actor, result, state, creditId); return; }
-    this.actor(peer);
+    this.actor(peer); this.access.assertTask(actor.userId, result.task);
     if (!result.lease || this.uploads.has(result.task.transferId)) throw new DatabaseError('STALE_LEASE');
     let upload: Upload | undefined;
     try {
       upload = this.createUpload(peer, { ...actor, transferId: result.task.transferId, leaseEpoch: result.lease.leaseEpoch },
         result.task, state.file, creditId, true, state);
       this.uploads.set(result.task.transferId, upload); peer.wire.signal.addEventListener('abort', upload.disconnect, { once: true });
-      this.remember(upload, await this.db.call('tasks.start', upload.actor)); this.actor(peer);
+      this.remember(upload, await this.db.call('tasks.start', upload.actor)); this.actor(peer); this.access.assertTask(actor.userId, upload.task);
     } catch (error) {
       if (upload) await this.fail(upload, peer.wire.signal.aborted ? disconnectCode(peer) : this.closing ? 'SERVER_SHUTDOWN' : codeOf(error));
       else { this.credit.remove(creditId); this.bandwidth?.detach(creditId); }
@@ -418,7 +441,7 @@ export class TransferCoordinator {
   }
 
   private async grant(upload: Upload): Promise<void> {
-    if (this.closing || upload.stopping || upload.pausing || !upload.admitted || !upload.announced
+    if (this.closing || upload.stopping || upload.accessFenced || upload.pausing || !upload.admitted || !upload.announced
       || this.uploads.get(upload.task.transferId) !== upload || upload.writer.snapshot().sealed) return;
     if (this.bandwidth) {
       this.bandwidth.schedule(upload.actor.userId, upload.creditId, async () => this.grantQuantum(upload)); return;
@@ -430,7 +453,7 @@ export class TransferCoordinator {
     await upload.peer.wire.event(MessageType.WINDOW, { leaseEpoch: upload.actor.leaseEpoch, sendLimit: String(upload.limit) }, { transferId: bytes(upload.task.transferId) });
   }
   private async grantQuantum(upload: Upload): Promise<number | null> {
-    if (this.closing || upload.stopping || upload.pausing || !upload.admitted || !upload.announced || this.uploads.get(upload.task.transferId) !== upload
+    if (this.closing || upload.stopping || upload.accessFenced || upload.pausing || !upload.admitted || !upload.announced || this.uploads.get(upload.task.transferId) !== upload
       || upload.writer.snapshot().sealed || !this.bandwidth!.allowed(upload.actor.userId)) { this.bandwidth!.park(upload.creditId); return null; }
     const count = Math.min(this.db.resources.maxPayloadBytes, 64 * 1024, Number(upload.task.size) - upload.limit);
     if (count === 0 || this.credit.available(upload.creditId) < count) { this.bandwidth!.park(upload.creditId); return null; }
@@ -503,21 +526,24 @@ export class TransferCoordinator {
   private async publish(upload: Upload, written: Promise<unknown>, verifying: Promise<TaskSnapshot>): Promise<void> {
     try {
       await verifying; await written;
-      if (upload.stopping) return;
+      if (upload.stopping || upload.accessFenced) return;
       const checked = await this.hashes.hash(await this.files.openStaging(upload.task.transferId, { readOnly: true }),
         { mode: 'full', expectedSize: Number(upload.task.size) }, { signal: upload.controller.signal });
       if (checked.sha256 !== upload.task.sha256) throw new DatabaseError('HASH_MISMATCH');
-      if (upload.stopping) return;
+      if (upload.stopping || upload.accessFenced) return;
       const result = await this.db.call('tasks.committing', { ...upload.actor, verifiedSize: String(checked.fileSize), verifiedSha256: checked.sha256 });
       upload.task = result.task; upload.intent = result.intent;
-      if (upload.stopping) return;
+      if (upload.stopping || upload.accessFenced) return;
       await this.files.publish(upload.task.transferId, result.intent.objectId);
-      if (upload.stopping) return;
+      if (upload.stopping || upload.accessFenced) return;
       upload.task = await this.db.call('tasks.commitUpload', { ...upload.actor, objectId: result.intent.objectId,
-        verifiedSize: String(checked.fileSize), verifiedSha256: checked.sha256 });
+        verifiedSize: String(checked.fileSize), verifiedSha256: checked.sha256 }, { beforeDispatch: () => {
+        if (upload.accessFenced) throw new DatabaseError('ACCESS_DENIED');
+        if (upload.stopping) throw new DatabaseError('AUTH_REQUIRED');
+      } });
       await this.notify(upload);
     } catch (error) { await this.fail(upload, codeOf(error), false); }
-    finally { await this.release(upload); }
+    finally { if (!upload.accessFenced) await this.release(upload); }
   }
   private async notify(upload: Upload): Promise<void> {
     if (this.uploads.get(upload.task.transferId) === upload && upload.announced

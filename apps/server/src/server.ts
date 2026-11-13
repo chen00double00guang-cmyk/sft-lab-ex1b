@@ -13,6 +13,9 @@ import { MessageType, ProtocolError, G1_DEFAULT_LIMITS, G1_HEARTBEAT, createSucc
 import type { UserRates } from '../../../packages/domain/src/bandwidth.js';
 import type { PublicUser } from './db/types.js';
 import type { WriteFence } from './admin/coordinator.js';
+import { AccessBarriers } from './access-barriers.js';
+import type { AccessRule } from '../../../packages/domain/src/access.js';
+import type { CatalogDirectory } from './db/types.js';
 
 interface Peer {
   id: string; raw: Socket; wire: WireConnection | null; hello: boolean;
@@ -67,6 +70,7 @@ export class SftServer {
   private stopping = false;
   private ready = false;
   private transfers: TransferCoordinator | null = null;
+  private access: AccessBarriers | null = null;
 
   constructor(private readonly options: ServerOptions) {
     validateServerListener(options.host ?? '127.0.0.1', options.listenScope);
@@ -90,10 +94,12 @@ export class SftServer {
   private async startListening(): Promise<{ host: string; port: number }> {
     // Startup health check precedes public admission.
     await this.options.database.call('health', {});
+    if (!this.auth.stats().maintenance) this.access = await AccessBarriers.open(this.options.database);
     if (this.options.dataDir && !this.auth.stats().maintenance) this.transfers = await TransferCoordinator.open({ database: this.options.database,
       dataDir: this.options.dataDir, ...(this.options.hashWorkerUrl ? { hashWorkerUrl: this.options.hashWorkerUrl } : {}),
       enableResume: this.options.enableResume === true,
       enableBandwidth: this.options.enableBandwidth === true,
+      access: this.access!,
       log: (event, code) => this.log(event, code) });
     if (this.stopping) throw new Error('Server startup cancelled');
     await this.options.beforeListen?.();
@@ -201,8 +207,10 @@ export class SftServer {
           frame.metadata.password = '';
           try {
             const principal = await this.auth.loginPassword(peer.id, { username: message.metadata.username, password });
+            const revision = this.access!.capture();
             const { roots } = await this.options.database.call('catalog.roots', { userId: principal.userId, expectedAuthVersion: principal.authVersion });
             if (!this.auth.principal(peer.id) || wire.stats().closed) throw new AuthError('CONNECTION_CLOSED');
+            if (!this.access!.unchanged(principal.userId, revision)) throw new AuthError('SERVICE_MAINTENANCE');
             this.admission.promote(peer.id);
             await wire.respond(frame, { ...successMetadata('登录成功。'), user: { userId: principal.userId, username: principal.username }, roots,
               session: { authMethod: 'password', maxConnections: this.options.database.resources.maxUserConnections } });
@@ -218,8 +226,10 @@ export class SftServer {
             try {
               const principal = await this.auth.proveKey(peer.id, input);
               if (principal.authMethod !== 'ed25519') throw new AuthError('AUTH_FAILED');
+              const revision = this.access!.capture();
               const { roots } = await this.options.database.call('catalog.roots', { userId: principal.userId, expectedAuthVersion: principal.authVersion });
               if (!this.auth.principal(peer.id) || wire.stats().closed) throw new AuthError('CONNECTION_CLOSED');
+              if (!this.access!.unchanged(principal.userId, revision)) throw new AuthError('SERVICE_MAINTENANCE');
               this.admission.promote(peer.id);
               await wire.respond(frame, { ...successMetadata('公钥登录成功。'), user: { userId: principal.userId, username: principal.username }, roots,
                 session: { authMethod: 'ed25519', keyId: principal.keyId, fingerprint: principal.fingerprint, maxConnections: this.options.database.resources.maxUserConnections } });
@@ -250,10 +260,13 @@ export class SftServer {
     const request = validateG2Request(frame, 'client');
     if (request.type !== MessageType.LIST) throw new ProtocolError('BAD_FRAME', 'Expected LIST');
     try {
+      const revision = this.access!.capture();
+      if (!this.access!.unchanged(principal.userId, revision)) throw new DatabaseError('CURSOR_EXPIRED');
       const result = await this.options.database.call('catalog.list', { userId: principal.userId,
         expectedAuthVersion: principal.authVersion, ...request.metadata });
       // A logout/revocation while the Worker is replying cannot publish a protected result.
       if (!this.auth.principal(peer.id) || wire.stats().closed) return;
+      if (!this.access!.unchanged(principal.userId, revision)) throw new DatabaseError('CURSOR_EXPIRED');
       await wire.respond(frame, { ...successMetadata(), dirId: result.dirId, actions: result.actions,
         entries: result.entries, nextCursor: result.nextCursor });
     } catch (error) {
@@ -302,6 +315,15 @@ export class SftServer {
   }
   fenceKey(userId: string, keyId: string): WriteFence {
     const release = this.auth.fenceKey(userId, keyId); return { release, drain: async () => { await this.transfers?.revokeKey(userId, keyId); } };
+  }
+  fenceAcl(userId: string, rules: readonly AccessRule[]): WriteFence {
+    if (!this.access || this.stopping) throw new DatabaseError('SERVICE_MAINTENANCE');
+    const policy = this.access.fence(userId, rules), drain = this.transfers?.fenceAccess(userId, policy.denied);
+    return { release: () => policy.release(), drain: async () => { await drain?.(); } };
+  }
+  async createDirectory(input: { parentId: string | null; name: string }): Promise<CatalogDirectory> {
+    if (!this.access || this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');
+    const value = await this.options.database.call('directories.create', input); this.access.register(value); return value;
   }
   enterMaintenance(): void {
     this.ready = false; this.admission.drain(); this.auth.enterMaintenance();

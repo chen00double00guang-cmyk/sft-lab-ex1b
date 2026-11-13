@@ -7,6 +7,12 @@ interface Pending {
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
+export interface DbCallOptions {
+  /** Trusted synchronous fence checked after readiness, immediately before IPC.
+   * Never cloned into the Worker or supplied by an external request.
+   */
+  beforeDispatch?(): void;
+}
 const criticalCommands = new Set<DbCommand>(['users.setEnabled', 'users.setPassword', 'keys.revoke', 'acl.replace', 'tasks.cancel', 'tasks.terminate',
   'tasks.recoveryFail', 'tasks.pauseBegin', 'tasks.suspend', 'tasks.resetCommit', 'tasks.expireUnfinished', 'tasks.cleanupComplete', 'close']);
 
@@ -47,7 +53,7 @@ export class DatabaseClient {
     return { ordinary: this.ordinaryCount, critical: this.criticalCount, pending: this.pending.size, failed: this.fault !== null };
   }
 
-  async call<K extends Exclude<DbCommand, 'close'>>(command: K, input: DbCommands[K]['input']): Promise<DbCommands[K]['output']> {
+  async call<K extends Exclude<DbCommand, 'close'>>(command: K, input: DbCommands[K]['input'], options: DbCallOptions = {}): Promise<DbCommands[K]['output']> {
     if (this.fault) throw this.fault;
     if (this.closing) throw new DatabaseError('DB_CLOSED');
     const critical = criticalCommands.has(command);
@@ -56,6 +62,7 @@ export class DatabaseClient {
     try {
       await this.ready;
       if (this.fault) throw this.fault;
+      options.beforeDispatch?.();
       return await this.dispatch(command, input) as DbCommands[K]['output'];
     } finally {
       if (critical) this.criticalCount--; else this.ordinaryCount--;

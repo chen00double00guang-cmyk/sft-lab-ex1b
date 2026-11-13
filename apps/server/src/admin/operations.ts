@@ -9,6 +9,7 @@ import { AdminError, type AdminRequest } from './protocol.js';
 import { fields, id, name, number, page, username } from './input.js';
 import type { SecurityReceipts, SecurityChange } from './receipts.js';
 import type { WriteFence } from './coordinator.js';
+import { validateRule, type AccessRule } from '../../../../packages/domain/src/access.js';
 
 const ordinaryRefusals = new Set(['DB_NOT_FOUND', 'DB_CONFLICT', 'QUOTA_IN_USE', 'CATALOG_LIMIT', 'DIRECTORY_DEPTH_LIMIT', 'KEY_LIMIT']);
 /** Explicit business allowlist, never a generic database-command proxy. */
@@ -21,11 +22,25 @@ export class MaintenanceOperations {
   }
   async dispatch(request: AdminRequest, signal: AbortSignal): Promise<JsonObject> {
     const input = request.input;
-    if (!this.receipts && ['users.setEnabled', 'users.resetPassword', 'keys.register', 'keys.revoke', 'security.status'].includes(request.command)) throw new AdminError('ADMIN_UNKNOWN_COMMAND');
+    if (!this.receipts && ['users.setEnabled', 'users.resetPassword', 'keys.register', 'keys.revoke', 'security.status', 'acl.replace'].includes(request.command)) throw new AdminError('ADMIN_UNKNOWN_COMMAND');
     switch (request.command) {
       case 'health': case 'status': fields(input, []); return this.health();
       case 'maintenance.status': fields(input, []); return { ...this.writes.stats() };
       case 'security.status': fields(input, []); return { ...this.receipts!.stats() };
+      case 'acl.replace': {
+        const data = fields(input, ['userId', 'rules'], ['expectedAclVersion']), userId = id(data.userId);
+        if (!Array.isArray(data.rules) || data.rules.length > 256 || Buffer.byteLength(JSON.stringify(data.rules)) > 12 * 1024) throw new AdminError('ADMIN_BAD_INPUT');
+        const rules: AccessRule[] = data.rules.map(value => {
+          const item = fields(value, ['userId', 'resourceKind', 'resourceId', 'actions', 'effect', 'inherit']);
+          const rule = { ...item } as unknown as AccessRule;
+          try { validateRule(rule); if (rule.userId !== userId) throw new Error('Foreign rule'); }
+          catch { throw new AdminError('ADMIN_BAD_INPUT'); }
+          return { ...rule, actions: [...rule.actions] };
+        });
+        const expected = data.expectedAclVersion === undefined ? {} : { expectedAclVersion: number(data.expectedAclVersion, 1, Number.MAX_SAFE_INTEGER) };
+        return this.secure({ kind: 'ACL_REPLACED', userId, rules }, () => this.server.fenceAcl(userId, rules),
+          async () => ({ user: { ...(await this.database.call('acl.replace', { userId, rules, ...expected })) } }), signal);
+      }
       case 'users.setEnabled': {
         const data = fields(input, ['userId', 'enabled']), userId = id(data.userId);
         if (typeof data.enabled !== 'boolean') throw new AdminError('ADMIN_BAD_INPUT'); const enabled = data.enabled;
@@ -94,7 +109,7 @@ export class MaintenanceOperations {
       }
       case 'directories.create': {
         const data = fields(input, ['parentId', 'name']), value = { parentId: data.parentId === null ? null : id(data.parentId), name: name(data.name) };
-        return this.write(async () => ({ directory: { ...(await this.database.call('directories.create', value)) } }), signal);
+        return this.write(async () => ({ directory: { ...(await this.server.createDirectory(value)) } }), signal);
       }
       case 'users.setQuota': {
         const data = fields(input, ['userId', 'quotaBytes']), value = { userId: id(data.userId), quotaBytes: number(data.quotaBytes, 0, 32 * 1024 ** 3) };

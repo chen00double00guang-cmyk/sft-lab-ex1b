@@ -9,6 +9,7 @@ import { codeOf, idOf, type TransferPeer } from './common.js';
 import { StartupRecovery } from './recovery.js';
 
 export interface ResumeHooks {
+  check(actor: TaskActor, task: TaskSnapshot): void;
   handoff(actor: TaskActor, task: TaskSnapshot): Promise<void>;
   reserve(actor: TaskActor): string;
   release(creditId: string): void;
@@ -18,6 +19,7 @@ export interface ResumeHooks {
 }
 interface Preparation {
   peer: TransferPeer; actor: TaskActor; transferId: string; request: ResumeRequestMetadata;
+  task: TaskSnapshot;
   controller: AbortController; signal: AbortSignal; done: Promise<void>; start(): void; discard(): void;
 }
 interface Failure { userId: string; connectionId: string; request: ResumeRequestMetadata; code: string; expiresAt: number }
@@ -42,6 +44,7 @@ export class ResumeCoordinator {
       ...(principal.authMethod === 'ed25519' ? { authKeyId: principal.keyId } : {}) };
   }
   private live(job: Preparation): void {
+    this.hooks.check(job.actor, job.task);
     if (job.signal.aborted) throw new DatabaseError('CONNECTION_CLOSED');
     const actor = this.actor(job.peer);
     if (!isDeepStrictEqual(actor, job.actor)) throw new DatabaseError('AUTH_REQUIRED');
@@ -53,6 +56,7 @@ export class ResumeCoordinator {
     const actor = this.actor(peer), transferId = idOf(frame), request = parseResumeRequestMetadata(metadata);
     const lookup = await this.db.call('tasks.resumeLookup', { ...actor, transferId, request });
     if (!isDeepStrictEqual(this.actor(peer), actor)) throw new DatabaseError('AUTH_REQUIRED');
+    if (lookup.kind !== 'terminal') this.hooks.check(actor, lookup.kind === 'completed' ? lookup.result.task : lookup.task);
     let result: TaskResetCommitResult;
     if (lookup.kind === 'terminal') result = { task: lookup.task, lease: null };
     else {
@@ -76,7 +80,7 @@ export class ResumeCoordinator {
           result = { task: lookup.task, lease: null };
         } else {
           if (lookup.kind === 'absent' && lookup.task.state === 'PREPARING') throw new DatabaseError('RESUME_IN_PROGRESS');
-          this.admit(peer, actor, transferId, request);
+          this.admit(peer, actor, transferId, request, lookup.task);
           result = { task: lookup.task, lease: null };
         }
       }
@@ -84,14 +88,14 @@ export class ResumeCoordinator {
     const response = peer.wire.respond(frame, { ...createSuccessMetadata(), resumeOperationId: request.resumeOperationId, ...result });
     if (result.lease) await this.hooks.announce(peer, result, response); else await response;
   }
-  private admit(peer: TransferPeer, actor: TaskActor, transferId: string, request: ResumeRequestMetadata): void {
+  private admit(peer: TransferPeer, actor: TaskActor, transferId: string, request: ResumeRequestMetadata, task: TaskSnapshot): void {
     const capacity = Math.min(10, this.db.resources.maxActiveTasks);
     if (this.jobs.size >= capacity || [...this.jobs.values()].filter(value => value.actor.userId === actor.userId).length
       >= this.db.resources.maxUserActiveTasks) throw new DatabaseError('SERVER_BUSY');
     const controller = new AbortController(), signal = AbortSignal.any([controller.signal, peer.wire.signal, AbortSignal.timeout(300_000)]);
     let finish!: () => void;
     const done = new Promise<void>(resolve => { finish = resolve; });
-    const job: Preparation = { peer, actor, transferId, request, controller, signal, done,
+    const job: Preparation = { peer, actor, transferId, request, task, controller, signal, done,
       discard: () => { if (this.jobs.get(transferId) === job) this.jobs.delete(transferId); finish(); }, start: () => {
       this.running++;
       void this.prepare(job).catch(error => {
@@ -198,6 +202,14 @@ export class ResumeCoordinator {
     await this.revoke(job => job.actor.userId === userId && job.actor.authKeyId === keyId);
   }
   async revokeUser(userId: string): Promise<void> { await this.revoke(job => job.actor.userId === userId); }
+  fenceAccess(userId: string, denied: (task: TaskSnapshot) => boolean): () => Promise<void> {
+    const jobs = [...this.jobs.values()].filter(job => job.actor.userId === userId && denied(job.task));
+    for (const job of jobs) {
+      job.controller.abort(); const at = this.queue.indexOf(job);
+      if (at >= 0) { this.queue.splice(at, 1); job.discard(); }
+    }
+    return async () => { await Promise.all(jobs.map(job => job.done)); };
+  }
   private async revoke(matches: (value: Preparation) => boolean): Promise<void> {
     const jobs = [...this.jobs.values()].filter(matches);
     for (const job of jobs) {
