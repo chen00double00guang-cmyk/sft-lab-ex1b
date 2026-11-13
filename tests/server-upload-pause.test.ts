@@ -212,12 +212,12 @@ test('an uncertain final descriptor close prevents PAUSED but returns the runtim
   await f.coordinator.event(f.peer, frame(MessageType.DATA, { leaseEpoch: f.epoch }, f.task.transferId, part));
   await f.coordinator.request(f.peer, frame(MessageType.PAUSE, { phase: 'request', leaseEpoch: f.epoch }, f.task.transferId));
   const response = validateResumeResponse(f.responses.pop()!, 'server'); assert.equal(response.type, MessageType.ERROR);
-  if (response.type === MessageType.ERROR) assert.equal(response.metadata.code, 'EIO');
+  if (response.type === MessageType.ERROR) assert.equal(response.metadata.code, 'STORAGE_CLOSE_UNCERTAIN');
   assert.equal(closes, 1); await assert.rejects(file.stat(), { code: 'EBADF' });
   const task = await f.readTask(); assert.equal(task.state, 'PAUSING'); assert.equal(task.durableOffset, String(part.length));
   assert.deepEqual(await readFile(join(f.dataDir, 'staging', `${task.transferId}.part`)), part);
   assert.equal(f.coordinator.stats().activeTasks, 0); assert.equal(f.coordinator.stats().reservedBytes, 0);
-  assert.deepEqual(f.logs, [['TRANSFER_PAUSE_FAILED', 'EIO'], ['TRANSFER_CLEANUP_FAILED', 'EIO']]);
+  assert.deepEqual(f.logs, [['TRANSFER_PAUSE_FAILED', 'STORAGE_CLOSE_UNCERTAIN'], ['TRANSFER_CLEANUP_FAILED', 'STORAGE_CLOSE_UNCERTAIN']]);
 });
 
 test('cancellation wins over a committed checkpoint whose callback returns during pause', { timeout: 10_000 }, async t => {

@@ -10,6 +10,18 @@ import { callAdmin } from '../apps/server/src/admin/client.js';
 import { createBandwidthFixture } from './helpers/bandwidth-fixture.js';
 
 function gate() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
+test('explicit database durability still requires persistence and strict drain before releasing its fence', async () => {
+  const queue = new MaintenanceCoordinator(), drain = gate(), order: string[] = [];
+  const job = queue.submit({ durability: 'database', fence: () => ({ drain: async () => { order.push('drain'); await drain.promise; },
+    release: () => { order.push('release'); } }), execute: async () => { order.push('database'); return 3; } });
+  await delay(5); assert.deepEqual(order, ['database', 'drain']); drain.resolve(); assert.equal(await job, 3);
+  assert.deepEqual(order, ['database', 'drain', 'release']); await queue.close();
+  for (const operation of [{ durability: 'anything', execute: async () => {} }, { durability: 'database', execute: async () => {} },
+    { durability: 'database', fence: () => ({ drain: async () => {}, release: () => {} }), execute: async () => {}, record: async () => {} }]) {
+    const refused = new MaintenanceCoordinator(); await assert.rejects(refused.submit(operation as never), { code: 'ADMIN_BAD_OPTIONS' });
+    assert.equal(refused.stats().maintenance, false); await refused.close();
+  }
+});
 async function until(probe: () => boolean) { const end = performance.now() + 5000; while (!probe()) { assert(performance.now() < end); await delay(5); } }
 test('write lane bounds accepted work, fences queued changes synchronously and preserves receipt ordering', async () => {
   const first = gate(), drained = gate(), order: string[] = []; let fenced = false, released = false;

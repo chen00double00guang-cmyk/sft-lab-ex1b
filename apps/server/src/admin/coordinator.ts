@@ -9,12 +9,14 @@ export class MaintenanceRefusal extends AdminError {
 export interface WriteFence {
   /** Join bounded local work, including work admitted before the fence. */
   drain(): Promise<void>;
-  /** Called only after persistence, drain and the independent receipt succeed. */
+  /** Called only after persistence, drain and any required receipt succeed. */
   release(): void;
 }
 export type MaintenanceWrite<T> = { execute(): Promise<T> } & (
   // Fenced mutations must explicitly supply their independent receipt writer.
   { fence(): WriteFence; record(result: T): Promise<void> }
+  // Storage lifecycle mutations carry their durable intent/audit in SQLite.
+  | { durability: 'database'; fence(): WriteFence; record?: never }
   | { fence?: never; record?(result: T): Promise<void> }
 );
 interface Job {
@@ -43,7 +45,9 @@ export class MaintenanceCoordinator {
     if (this.maintenance) return Promise.reject(new AdminError('ADMIN_MAINTENANCE_REQUIRED'));
     if (options.signal?.aborted) return Promise.reject(new AdminError('ADMIN_ABORTED'));
     if (this.accepting || this.stats().pending >= (this.options.limit ?? 16)) return Promise.reject(new AdminError('ADMIN_BUSY'));
-    if (operation.fence && typeof operation.record !== 'function') return Promise.reject(new AdminError('ADMIN_BAD_OPTIONS'));
+    const databaseDurable = 'durability' in operation && operation.durability === 'database';
+    if ('durability' in operation && (!databaseDurable || !operation.fence || operation.record !== undefined)
+      || operation.fence && !databaseDurable && typeof operation.record !== 'function') return Promise.reject(new AdminError('ADMIN_BAD_OPTIONS'));
     let fence: WriteFence | undefined, fenceFailed = false;
     // Reserve before trusted synchronous hooks, which may reenter admission/stop.
     this.accepting++;

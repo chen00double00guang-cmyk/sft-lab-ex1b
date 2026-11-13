@@ -88,6 +88,49 @@ test('invalid request and pre-aborted or closed admission consume and close the 
   await assert.rejects(pool.hash(closed.path, { mode: 'full' }), { code: 'HASH_BAD_INPUT' });
 });
 
+test('a worker close failure waits for worker exit and cannot be hidden by cancellation', async t => {
+  const input = await source(), descriptor = input.file.fd, marker = join(root, `close-entered-${++sequence}`);
+  const fixture = await fixtureWorker(`import {parentPort} from 'node:worker_threads';
+import {writeFile} from 'node:fs/promises';
+parentPort.on('message', job => {
+ job.file.close = async () => {
+  await writeFile(${JSON.stringify(marker)}, 'entered');
+  while (!Atomics.load(new Int32Array(job.cancel), 0)) await new Promise(done => setTimeout(done, 5));
+  throw new Error('injected close failure');
+ };
+});
+await import(${JSON.stringify(workerUrl.href)});`);
+  const pool = poolFor({ workerUrl: fixture.url }), controller = new AbortController();
+  t.after(() => pool.close());
+  const hashing = assert.rejects(pool.hash(input.file, { mode: 'full' }, { signal: controller.signal }), { code: 'HASH_CLOSE_FAILED' });
+  for (let attempt = 0; ; attempt++) {
+    if (await stat(marker).then(() => true, () => false)) break;
+    assert(attempt < 300); await new Promise(done => setTimeout(done, 10));
+  }
+  assert((await rawStat(descriptor)).isFile()); controller.abort();
+  await hashing;
+  assert.equal(pool.stats().workers, 0);
+  await assert.rejects(rawStat(descriptor), { code: 'EBADF' });
+  pool.assertCloseSafe();
+});
+
+test('main-thread close failure remains latched after the job and cancellation have gone', async t => {
+  const input = await source(), originalClose = input.file.close.bind(input.file), pool = poolFor({ workers: 1, maxQueued: 1 });
+  t.after(() => originalClose());
+  input.file.close = async () => { throw new Error('native close at a private path'); };
+  let release!: () => void;
+  const blocked = pool.runBounded(() => new Promise<void>(done => { release = done; }));
+  const controller = new AbortController();
+  const queued = assert.rejects(pool.hash(input.file, { mode: 'full' }, { signal: controller.signal }),
+    { code: 'HASH_CLOSE_UNCERTAIN', message: 'HASH_CLOSE_UNCERTAIN' });
+  controller.abort(); await queued;
+  assert.throws(() => pool.assertCloseSafe(), { code: 'HASH_CLOSE_UNCERTAIN' });
+  input.file.close = originalClose; await originalClose(); release(); await blocked;
+  assert.equal(pool.stats().pending, 0);
+  assert.throws(() => pool.assertCloseSafe(), { code: 'HASH_CLOSE_UNCERTAIN' });
+  await pool.close();
+});
+
 test('rolling scans share worker admission and retain permits until cancelled I/O drains', async () => {
   const pool = poolFor({ workers: 1, maxQueued: 1 });
   let release!: () => void, entered = false;

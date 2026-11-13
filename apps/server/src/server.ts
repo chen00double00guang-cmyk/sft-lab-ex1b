@@ -268,7 +268,7 @@ export class SftServer {
       if (!this.auth.principal(peer.id) || wire.stats().closed) return;
       if (!this.access!.unchanged(principal.userId, revision)) throw new DatabaseError('CURSOR_EXPIRED');
       await wire.respond(frame, { ...successMetadata(), dirId: result.dirId, actions: result.actions,
-        entries: result.entries, nextCursor: result.nextCursor });
+        entries: result.entries.filter(entry => entry.kind !== 'file' || this.access!.fileVisible(entry.file.fileId)), nextCursor: result.nextCursor });
     } catch (error) {
       if (!(error instanceof DatabaseError)) throw error;
       const code = ['AUTH_REQUIRED', 'RESOURCE_NOT_FOUND', 'CURSOR_INVALID', 'CURSOR_EXPIRED'].includes(error.code)
@@ -320,6 +320,15 @@ export class SftServer {
     if (!this.access || this.stopping) throw new DatabaseError('SERVICE_MAINTENANCE');
     const policy = this.access.fence(userId, rules), drain = this.transfers?.fenceAccess(userId, policy.denied);
     return { release: () => policy.release(), drain: async () => { await drain?.(); } };
+  }
+  fenceFile(fileId: string): WriteFence {
+    if (!this.access || !this.transfers || this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');
+    const barrier = this.access.fenceFile(fileId), drain = this.transfers.fenceFile(fileId);
+    return { release: () => barrier.release(), drain };
+  }
+  async retireFile(fileId: string) {
+    if (!this.transfers || this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');
+    return this.transfers.retireFile(fileId);
   }
   async createDirectory(input: { parentId: string | null; name: string }): Promise<CatalogDirectory> {
     if (!this.access || this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');

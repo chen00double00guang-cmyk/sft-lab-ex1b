@@ -118,7 +118,7 @@ export class ResumeCoordinator {
       ? Number(task.durableOffset) : Math.min(Number(task.durableOffset), Number(request.durableOffset));
     if (task.direction === 'upload') {
       if (task.leaseEpoch === '0' && target === 0 && await this.files.stagingPresence(task.transferId) === 'absent') {
-        const empty = await this.files.createStaging(task.transferId); await empty.close();
+        const empty = await this.files.createStaging(task.transferId); await this.files.closeOwned(empty);
       }
       const prefix = await this.hashes.hash(await this.files.openStaging(task.transferId, { readOnly: true }),
         { mode: 'prefix', prefixBytes: target }, { signal });
@@ -155,7 +155,8 @@ export class ResumeCoordinator {
       creditId = this.hooks.reserve(job.actor);
       const checked = await this.evidence(job, lookup.task, lookup.kind === 'prepared' ? lookup.evidence : undefined);
       this.live(job);
-      const prepared = lookup.kind === 'prepared' ? { intent: lookup.intent } : await this.db.call('tasks.resumePrepare', { ...input, ...checked.evidence });
+      const prepared = lookup.kind === 'prepared' ? { intent: lookup.intent } : await this.db.call('tasks.resumePrepare', { ...input, ...checked.evidence },
+        { beforeDispatch: () => this.live(job) });
       const intent = prepared.intent;
       if (!intent) throw new DatabaseError('STALE_LEASE');
       const objectId = lookup.task.file?.objectId;
@@ -168,12 +169,12 @@ export class ResumeCoordinator {
       this.live(job);
       committed = await this.db.call('tasks.resetCommit', { ...job.actor, transferId: job.transferId,
         expectedLeaseEpoch: intent.oldLeaseEpoch, resumeOperationId: intent.resumeOperationId, taskRevision: intent.taskRevision,
-        verifiedOffset: String(state.offset), verifiedPrefixSha256: state.sha256, mode: 'online' });
+        verifiedOffset: String(state.offset), verifiedPrefixSha256: state.sha256, mode: 'online' }, { beforeDispatch: () => this.live(job) });
       this.live(job);
       await this.hooks.install(job.peer, job.actor, committed, state, creditId); state = undefined; creditId = undefined;
     } catch (error) {
       let closed = true;
-      if (state) await state.file.close().catch(failure => { closed = false; this.log('TRANSFER_RESUME_CLOSE_FAILED', codeOf(failure)); });
+      if (state) await this.files.closeOwned(state.file).catch(failure => { closed = false; this.log('TRANSFER_RESUME_CLOSE_FAILED', codeOf(failure)); });
       // A committed lease without an installed owner must never be replayed as
       // usable. Preserve its checkpoint and require a fresh operation/connection.
       if (committed?.lease) await this.db.call('tasks.suspend', { ...job.actor, transferId: job.transferId,
@@ -185,7 +186,7 @@ export class ResumeCoordinator {
         // authenticated connection can use a new operation without a restart.
         try {
           const lookup = await this.db.call('tasks.resumeLookup', { ...job.actor, transferId: job.transferId, request: job.request });
-          if (lookup.kind === 'prepared') await new StartupRecovery(this.db, this.files, this.hashes).retain({ task: lookup.task,
+          if (lookup.kind === 'prepared') await new StartupRecovery(this.db, this.files, this.hashes, () => this.hooks.check(job.actor, job.task)).retain({ task: lookup.task,
             userId: job.actor.userId, expectedAuthVersion: job.actor.expectedAuthVersion, connectionId: lookup.intent.connectionId,
             resumable: true, commitIntent: null, resetIntent: lookup.intent });
           else if (lookup.kind === 'completed' && lookup.result.lease && !this.hooks.installed(job.peer, lookup.result)) {
@@ -203,7 +204,14 @@ export class ResumeCoordinator {
   }
   async revokeUser(userId: string): Promise<void> { await this.revoke(job => job.actor.userId === userId); }
   fenceAccess(userId: string, denied: (task: TaskSnapshot) => boolean): () => Promise<void> {
-    const jobs = [...this.jobs.values()].filter(job => job.actor.userId === userId && denied(job.task));
+    return this.fence(job => job.actor.userId === userId && denied(job.task));
+  }
+  fenceFile(fileId: string): () => Promise<void> {
+    const drain = this.fence(job => job.task.direction === 'download' && job.task.file.fileId === fileId);
+    return async () => { await drain(); this.files.assertCloseSafe(); this.hashes.assertCloseSafe(); };
+  }
+  private fence(matches: (job: Preparation) => boolean): () => Promise<void> {
+    const jobs = [...this.jobs.values()].filter(matches);
     for (const job of jobs) {
       job.controller.abort(); const at = this.queue.indexOf(job);
       if (at >= 0) { this.queue.splice(at, 1); job.discard(); }

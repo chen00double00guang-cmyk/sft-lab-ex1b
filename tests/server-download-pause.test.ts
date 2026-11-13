@@ -131,6 +131,27 @@ test('pending FINISH response does not hold the download data pump or its closed
   assert(f.view.pending.size > 0, 'The independent FINISH exchange must remain globally tracked'); assert.deepEqual(f.logs, []);
 });
 
+test('strict file drain remembers a descriptor close fault after runtime removal and rejects later empty drains', { timeout: 10_000 }, async t => {
+  const f = await fixture(t), file = f.value.file!, close = file.close.bind(file);
+  file.close = async () => { throw Object.assign(new Error('close fault'), { code: 'EIO' }); };
+  try {
+    await assert.rejects(f.coordinator.fenceFile(f.value.task.file.fileId)(), { code: 'STORAGE_CLOSE_UNCERTAIN' });
+    assert.equal(f.view.downloads.size, 0); assert.equal(f.credit.stats().activeTasks, 0);
+    assert.throws(() => f.files.assertCloseSafe(), { code: 'STORAGE_CLOSE_UNCERTAIN' });
+    await assert.rejects(f.coordinator.fenceFile(f.value.task.file.fileId)(), { code: 'STORAGE_CLOSE_UNCERTAIN' });
+    assert.equal((await file.stat()).size, f.content.length);
+  } finally { file.close = close; await close(); }
+});
+
+test('file retirement drains an awaiting-receipt download without joining its remote FINISH and rejects its late receipt', { timeout: 10_000 }, async t => {
+  const f = await fixture(t); f.setFinishReceipt(f.proof); await f.start(); await f.finishEntered.promise; await setImmediate();
+  const exchange = f.value.finishExchange; assert(exchange);
+  await f.coordinator.fenceFile(f.value.task.file.fileId)();
+  assert.equal((await f.read()).state, 'FAILED'); assert.equal((await f.read()).error!.code, 'FILE_RETIRED');
+  assert.equal(f.finishResponses(), 0); assert.equal(f.view.downloads.size, 0); assert.equal(f.credit.stats().activeTasks, 0);
+  f.finishRelease.resolve(); await exchange; assert.equal(f.finishResponses(), 1); assert.equal((await f.read()).state, 'FAILED');
+});
+
 test('independent receipt detaches a completed download while its FINISH response remains blocked', { timeout: 10_000 }, async t => {
   const f = await fixture(t); await f.start(); await f.finishEntered.promise; await setImmediate();
   const exchange = f.value.finishExchange; assert(exchange); assert.equal(f.value.pumping, null);
@@ -269,13 +290,14 @@ test('download final checkpoint, suspend and descriptor failures cannot claim PA
       if (command === failure) throw Object.assign(new Error('busy'), { code: 'DB_BUSY' }); return call(command, input);
     };
     try {
-      if (failure === 'close') await assert.rejects(pause(f, { phase: 'request', leaseEpoch: epoch }), { code: 'EIO' });
+      if (failure === 'close') await assert.rejects(pause(f, { phase: 'request', leaseEpoch: epoch }), { code: 'STORAGE_CLOSE_UNCERTAIN' });
       else {
         await pause(f, { phase: 'request', leaseEpoch: epoch });
         await assert.rejects(pause(f, { phase: 'confirm', leaseEpoch: epoch, durableOffset: '0', durablePrefixSha256: hash(Buffer.alloc(0)) }), { code: 'DB_BUSY' });
       }
       assert.equal((await f.read()).state, 'PAUSING');
       assert.equal(f.credit.stats().activeTasks, 0); assert.equal(f.view.downloads.size, 0);
+      if (failure === 'close') assert.throws(() => f.files.assertCloseSafe(), { code: 'STORAGE_CLOSE_UNCERTAIN' });
     } finally { f.db.call = call; }
   }
 });

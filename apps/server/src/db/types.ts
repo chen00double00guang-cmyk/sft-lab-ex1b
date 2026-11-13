@@ -132,6 +132,7 @@ export interface DbCommands {
   'catalog.list': { input: CatalogActor & { dirId: string; cursor?: string; limit?: number }; output: CatalogPage };
   'catalog.authorize': { input: CatalogActor & { resourceKind: 'directory' | 'file'; resourceId: string; action: Action }; output: CatalogAuthorization };
   'files.inspect': { input: InspectionInput; output: FileInspectionPage };
+  'files.get': { input: { fileId: string }; output: FileInspection };
   /** Internal only, after the online coordinator has fenced and drained this file's readers. */
   'files.retire': { input: { fileId: string }; output: { file: FileInspection; invalidatedDownloads: number } };
   /** Internal only: successful object unlink and directory sync must precede this evidence. */

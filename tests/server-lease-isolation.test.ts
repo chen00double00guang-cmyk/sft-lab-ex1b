@@ -269,7 +269,7 @@ test('upload fail drains runtime ownership when the descriptor closes but report
       transferId: value.task.transferId })).state, 'FAILED');
     assert.equal((await stat(join(f.dir, 'staging', `${value.task.transferId}.part`))).isFile(), true,
       'A failed drain must leave shared cleanup to durable recovery');
-    assert(f.logs.some(([event, code]) => event === 'TRANSFER_CLEANUP_FAILED' && code === 'EIO'));
+    assert(f.logs.some(([event, code]) => event === 'TRANSFER_CLEANUP_FAILED' && code === 'STORAGE_CLOSE_UNCERTAIN'));
   } finally {
     file.close = originalClose; await originalClose();
     f.peer.wire.signal.removeEventListener('abort', value.disconnect); f.view.uploads.delete(value.task.transferId); f.view.credit.remove(value.creditId);

@@ -12,6 +12,22 @@ const rule = (resourceId: string, actions: Action[], effect: AccessRule['effect'
 function task(direction: 'upload' | 'download', dirId = leaf): TaskSnapshot {
   return (direction === 'upload' ? { direction, dirId } : { direction, file: { fileId: file, dirId } }) as TaskSnapshot;
 }
+test('file fences deny every reader, hide new catalog results and release only their own bounded admission', () => {
+  const barrier = new AccessBarriers(directories), captured = barrier.capture(), first = barrier.fenceFile(file), second = barrier.fenceFile(file);
+  for (const userId of [user, other]) assert.throws(() => barrier.assertTask(userId, task('download')), { code: 'FILE_RETIRED' });
+  barrier.assertTask(user, task('upload')); barrier.assertFile(randomUUID()); assert.equal(barrier.fileVisible(file), false);
+  assert.equal(barrier.unchanged(user, captured), false); assert.equal(barrier.unchanged(user, barrier.capture()), true);
+  first.release(); first.release(); assert.equal(barrier.stats().pending, 1); assert.equal(barrier.fileVisible(file), false);
+  second.release(); barrier.assertFile(file); assert.equal(barrier.stats().pending, 0);
+  assert.equal(barrier.unchanged(other, captured), false);
+});
+test('file and ACL barriers share the sixteen accepted-write bound', () => {
+  const barrier = new AccessBarriers(directories), fences = Array.from({ length: 8 }, () => barrier.fenceFile(file));
+  fences.push(...Array.from({ length: 8 }, () => barrier.fence(user, [])));
+  assert.throws(() => barrier.fenceFile(randomUUID()), { code: 'SERVICE_MAINTENANCE' });
+  assert.throws(() => barrier.fence(other, []), { code: 'SERVICE_MAINTENANCE' });
+  for (const fence of fences) fence.release(); assert.equal(barrier.stats().pending, 0);
+});
 test('compiled synchronous directory policies match the domain evaluator for each action and inheritance combination', () => {
   const barrier = new AccessBarriers(directories), path = directoryPath(leaf, id => directories.find(value => value.dirId === id)?.parentId);
   for (const actions of [['LIST'], ['READ', 'WRITE'], ['LIST', 'READ', 'WRITE']] as Action[][]) {

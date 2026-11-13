@@ -42,6 +42,10 @@ export class FileStore {
     inspection(row); return row;
   }
 
+  lookup(input: unknown): FileInspection {
+    const data = object(input, ['fileId']); return inspection(this.get(identifier(data.fileId)));
+  }
+
   retire(input: unknown): { file: FileInspection; invalidatedDownloads: number } {
     const data = object(input, ['fileId']), fileId = identifier(data.fileId);
     return this.db.transaction(() => {

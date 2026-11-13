@@ -77,7 +77,7 @@ port.on('message', (value: unknown) => {
       result = await scan(job.file, job);
     } catch (error) { code = codeOf(error); }
     finally {
-      try { await job.file.close(); } catch { code = 'HASH_IO'; }
+      try { await job.file.close(); } catch { code = 'HASH_CLOSE_FAILED'; }
       if (admitted) busy = false;
     }
     if (code || !result) port.postMessage({ version: 1, type: 'result', id: job.id, ok: false, code: code ?? 'HASH_IO' });

@@ -14,6 +14,7 @@ const bits: Record<Action, number> = { LIST: 1, READ: 2, WRITE: 4 };
 export class AccessBarriers {
   private readonly parents = new Map<string, string | null>();
   private readonly policies = new Map<string, Set<Policy>>();
+  private readonly files = new Map<string, number>();
   private pending = 0;
   private revision = 0;
   constructor(directories: readonly CatalogDirectory[]) {
@@ -77,6 +78,7 @@ export class AccessBarriers {
     if ([...policies].some(policy => !this.permits(policy, path, action))) throw new DatabaseError('ACCESS_DENIED');
   }
   assertTask(userId: string, task: TaskSnapshot): void {
+    if (task.direction === 'download') this.assertFile(task.file.fileId);
     const policies = this.policies.get(userId); if (!policies) return;
     const { path, action } = this.taskPath(task);
     if ([...policies].some(policy => !this.permits(policy, path, action))) throw new DatabaseError('ACCESS_DENIED');
@@ -84,6 +86,19 @@ export class AccessBarriers {
   /** Catalog replies crossing any policy admission/release must be retried. */
   capture(): number { return this.revision; }
   unchanged(userId: string, revision: number): boolean { return revision === this.revision && !this.policies.has(userId); }
+  fileVisible(fileId: string): boolean { return !this.files.has(fileId); }
+  assertFile(fileId: string): void { if (!this.fileVisible(fileId)) throw new DatabaseError('FILE_RETIRED'); }
+  fenceFile(fileId: string): { release(): void } {
+    if (this.pending >= 16 || this.revision >= Number.MAX_SAFE_INTEGER - 32) throw new DatabaseError('SERVICE_MAINTENANCE');
+    this.files.set(fileId, (this.files.get(fileId) ?? 0) + 1); this.pending++; this.revision++;
+    let released = false;
+    return { release: () => {
+      if (released) return; released = true;
+      const remaining = this.files.get(fileId)! - 1;
+      if (remaining) this.files.set(fileId, remaining); else this.files.delete(fileId);
+      this.pending--; this.revision++;
+    } };
+  }
   fence(userId: string, rules: readonly AccessRule[]): { denied(task: TaskSnapshot): boolean; release(): void } {
     if (this.pending >= 16 || this.revision >= Number.MAX_SAFE_INTEGER - 32) throw new DatabaseError('SERVICE_MAINTENANCE');
     const policy = this.compile(userId, rules), policies = this.policies.get(userId) ?? new Set<Policy>();

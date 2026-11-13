@@ -313,7 +313,8 @@ test('a send descriptor close error cannot strand download admission or cleanup 
   await waitFor(async () => (await f.read(task.transferId)).state === 'FAILED');
   await waitFor(() => f.coordinator.stats().downloads === 0);
   assert.equal(f.credit.stats().activeTasks, 0); assert.equal(f.credit.stats().reservedBytes, 0); assert.equal(f.finishes.length, 0);
-  assert(f.logs.some(([event, code]) => event === 'DOWNLOAD_CLEANUP_FAILED' && code === 'EIO'));
+  assert(f.logs.some(([event, code]) => event === 'DOWNLOAD_CLEANUP_FAILED' && code === 'STORAGE_CLOSE_UNCERTAIN'));
+  assert.throws(() => f.files.assertCloseSafe(), { code: 'STORAGE_CLOSE_UNCERTAIN' });
 });
 
 test('receipt arriving before the FINISH response resolves does not deadlock and releases ownership after both settle', async () => {

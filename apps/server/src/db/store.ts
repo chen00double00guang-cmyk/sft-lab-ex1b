@@ -312,6 +312,7 @@ export class MetadataStore {
       case 'catalog.list': return this.catalog.list(input);
       case 'catalog.authorize': return this.catalog.authorize(input);
       case 'files.inspect': return this.files.inspect(input);
+      case 'files.get': return this.files.lookup(input);
       case 'files.retire': return this.files.retire(input);
       case 'files.retirementComplete': return this.files.complete(input);
       case 'files.retirementDebts': return this.files.inspect(input, true);

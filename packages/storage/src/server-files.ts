@@ -6,11 +6,23 @@ import { LIMITS } from '../../domain/src/limits.js';
 
 export type StorageErrorCode = 'STORAGE_BAD_INPUT' | 'STORAGE_UNSAFE_PATH' | 'STORAGE_CHANGED'
   | 'STORAGE_NOT_FOUND' | 'STORAGE_CONFLICT' | 'STORAGE_IO' | 'DISK_FULL'
-  | 'STORAGE_ABORTED' | 'STORAGE_SHORT_WRITE' | 'STORAGE_SIZE_MISMATCH' | 'STORAGE_HASH_MISMATCH';
+  | 'STORAGE_ABORTED' | 'STORAGE_SHORT_WRITE' | 'STORAGE_SIZE_MISMATCH' | 'STORAGE_HASH_MISMATCH' | 'STORAGE_CLOSE_UNCERTAIN';
 
 /** Public errors deliberately omit filesystem paths and native error messages. */
 export class StorageError extends Error {
   constructor(readonly code: StorageErrorCode) { super(code); this.name = 'StorageError'; }
+}
+
+/** One monotonic bit, including failures whose runtime owner has been removed.
+ * Only process restart can establish that an unconfirmed descriptor is gone.
+ */
+class HandleClosures {
+  private uncertain = false;
+  assertSafe(): void { if (this.uncertain) throw new StorageError('STORAGE_CLOSE_UNCERTAIN'); }
+  async close(file: FileHandle | null | undefined): Promise<void> {
+    try { await file?.close(); }
+    catch { this.uncertain = true; throw new StorageError('STORAGE_CLOSE_UNCERTAIN'); }
+  }
 }
 
 export interface FileIdentity {
@@ -87,7 +99,7 @@ function identity(stat: BigIntStats): FileIdentity {
     mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) });
 }
 
-async function openDirectory(path: string, expected?: DirectoryIdentity, device?: bigint): Promise<Directory> {
+async function openDirectory(path: string, closures: HandleClosures, expected?: DirectoryIdentity, device?: bigint): Promise<Directory> {
   const handle = await fs.open(path, directoryFlags);
   try {
     const stat = await handle.stat({ bigint: true });
@@ -97,7 +109,7 @@ async function openDirectory(path: string, expected?: DirectoryIdentity, device?
     const directory = { path, handle, identity: { dev: stat.dev, ino: stat.ino } };
     await checkDirectory(directory);
     return directory;
-  } catch (error) { await handle.close(); throw error; }
+  } catch (error) { await closures.close(handle); throw error; }
 }
 
 async function checkDirectory(directory: Directory): Promise<void> {
@@ -107,16 +119,16 @@ async function checkDirectory(directory: Directory): Promise<void> {
   if (!sameInode(stat, directory.identity)) throw new StorageError('STORAGE_CHANGED');
 }
 
-async function ensureDirectory(path: string, parent: FileHandle, device?: bigint): Promise<Directory> {
+async function ensureDirectory(path: string, parent: FileHandle, closures: HandleClosures, device?: bigint): Promise<Directory> {
   try { await fs.mkdir(path, { mode: 0o700 }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
-  const directory = await openDirectory(path, undefined, device);
+  const directory = await openDirectory(path, closures, undefined, device);
   try {
     // Existing entries may be remnants of an earlier failed parent sync. A retry
     // must establish durability again before it can report initialization done.
     await directory.handle.sync(); await parent.sync();
     return directory;
-  } catch (error) { await directory.handle.close(); throw error; }
+  } catch (error) { await closures.close(directory.handle); throw error; }
 }
 
 async function checkFilePath(path: string, handle: FileHandle, device: bigint, writable = false, cleanup = false): Promise<BigIntStats> {
@@ -146,9 +158,13 @@ async function checkFilePath(path: string, handle: FileHandle, device: bigint, w
 export class ServerFiles {
   private readonly shards = new Map<string, DirectoryIdentity>();
   private constructor(private readonly root: string, private readonly rootIdentity: DirectoryIdentity,
-    private readonly directories: ReadonlyMap<DirectoryName, DirectoryIdentity>) {}
+    private readonly directories: ReadonlyMap<DirectoryName, DirectoryIdentity>, private readonly closures: HandleClosures) {}
+
+  closeOwned(file: FileHandle | null | undefined): Promise<void> { return this.closures.close(file); }
+  assertCloseSafe(): void { this.closures.assertSafe(); }
 
   static async open(root: string): Promise<ServerFiles> {
+    const closures = new HandleClosures();
     try {
       if (typeof root !== 'string' || !isAbsolute(root) || root.includes('\0') || !process.geteuid) {
         throw new StorageError('STORAGE_BAD_INPUT');
@@ -159,38 +175,38 @@ export class ServerFiles {
       try {
         const parentStat = await parent.stat({ bigint: true });
         if (!parentStat.isDirectory() || (parentStat.mode & 0o022n) !== 0n) throw new StorageError('STORAGE_UNSAFE_PATH');
-        const directory = await ensureDirectory(path, parent);
+        const directory = await ensureDirectory(path, parent, closures);
         try {
           const identities = new Map<DirectoryName, DirectoryIdentity>();
           for (const name of directoryNames) {
             await checkDirectory(directory);
-            const child = await ensureDirectory(join(path, name), directory.handle, directory.identity.dev);
-            try { identities.set(name, child.identity); } finally { await child.handle.close(); }
+            const child = await ensureDirectory(join(path, name), directory.handle, closures, directory.identity.dev);
+            try { identities.set(name, child.identity); } finally { await closures.close(child.handle); }
           }
           await checkDirectory(directory);
-          return new ServerFiles(path, directory.identity, identities);
-        } finally { await directory.handle.close(); }
-      } finally { await parent.close(); }
+          return new ServerFiles(path, directory.identity, identities, closures);
+        } finally { await closures.close(directory.handle); }
+      } finally { await closures.close(parent); }
     } catch (error) { throw translate(error); }
   }
 
   private async inDirectory<T>(name: DirectoryName, action: (directory: Directory, root: Directory) => Promise<T>): Promise<T> {
-    const root = await openDirectory(this.root, this.rootIdentity);
+    const root = await openDirectory(this.root, this.closures, this.rootIdentity);
     try {
-      const directory = await openDirectory(join(this.root, name), this.directories.get(name), root.identity.dev);
+      const directory = await openDirectory(join(this.root, name), this.closures, this.directories.get(name), root.identity.dev);
       try {
         const result = await action(directory, root);
         await checkDirectory(directory); await checkDirectory(root);
         return result;
-      } finally { await directory.handle.close(); }
-    } finally { await root.handle.close(); }
+      } finally { await this.closeOwned(directory.handle); }
+    } finally { await this.closeOwned(root.handle); }
   }
 
   private async inObjectDirectory<T>(id: string, create: boolean, action: (directory: Directory) => Promise<T>): Promise<T> {
     return this.inDirectory('objects', async parent => {
       const prefix = id.slice(0, 2), path = join(parent.path, prefix);
-      const directory = create ? await ensureDirectory(path, parent.handle, parent.identity.dev)
-        : await openDirectory(path, this.shards.get(prefix), parent.identity.dev);
+      const directory = create ? await ensureDirectory(path, parent.handle, this.closures, parent.identity.dev)
+        : await openDirectory(path, this.closures, this.shards.get(prefix), parent.identity.dev);
       try {
         const prior = this.shards.get(prefix);
         if (prior && !sameInode(prior, directory.identity)) throw new StorageError('STORAGE_CHANGED');
@@ -198,7 +214,7 @@ export class ServerFiles {
         const result = await action(directory);
         await checkDirectory(directory);
         return result;
-      } finally { await directory.handle.close(); }
+      } finally { await this.closeOwned(directory.handle); }
     });
   }
 
@@ -297,7 +313,7 @@ export class ServerFiles {
       aborted(signal);
       file = undefined; // The successfully verified file now belongs to the caller.
       return result;
-    } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
+    } catch (error) { await this.closeOwned(file); throw translate(error); }
   }
 
   private async staging(transferId: string, create: boolean, readOnly: boolean): Promise<FileHandle> {
@@ -313,7 +329,7 @@ export class ServerFiles {
         if (create) { await file.sync(); await directory.handle.sync(); }
       });
       return file!;
-    } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
+    } catch (error) { await this.closeOwned(file); throw translate(error); }
   }
 
   async openObject(objectId: string): Promise<FileHandle> {
@@ -326,7 +342,7 @@ export class ServerFiles {
         await checkFilePath(path, file, directory.identity.dev);
       });
       return file!;
-    } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
+    } catch (error) { await this.closeOwned(file); throw translate(error); }
   }
 
   /** Reconstruct a live prefix hash on a fixed, read-only object. The caller
@@ -359,7 +375,7 @@ export class ServerFiles {
         return { file: owned, hash: rebuilt.hash, identity: actual, offset, sha256: rebuilt.sha256 };
       });
       aborted(signal); file = undefined; return result;
-    } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
+    } catch (error) { await this.closeOwned(file); throw translate(error); }
   }
 
   /** Only physical publication: visibility, permissions and idempotency belong to the DB coordinator. */
@@ -382,7 +398,7 @@ export class ServerFiles {
               throw new StorageError('STORAGE_CHANGED');
             }
           });
-        } finally { await file.close(); }
+        } finally { await this.closeOwned(file); }
       });
     } catch (error) { throw translate(error); }
   }
@@ -408,7 +424,57 @@ export class ServerFiles {
     }
   }
 
-  private async removeFile(directory: Directory, name: string): Promise<boolean> {
+  /** Retirement alone may release space accounting. Require the last link and
+   * retain close uncertainty even if unlink and the directory sync succeeded.
+   * A missing leaf is retryable; a missing shard is a capability failure.
+   */
+  async removeRetiredObject(objectId: string): Promise<boolean> {
+    uuid(objectId); this.assertCloseSafe();
+    try {
+      const removed = await this.inObjectDirectory(objectId, false, directory => this.removeFile(directory, objectId, true));
+      this.assertCloseSafe(); return removed;
+    } catch (error) { throw translate(error); }
+  }
+
+  /** The published upload may retain one known staging link. Verify that it is
+   * the same inode, or the sole remaining link if the object is already absent.
+   * The caller must first drain the upload owner, hashes and download readers.
+   */
+  async removeRetiredStaging(transferId: string, objectId: string): Promise<boolean> {
+    uuid(transferId); uuid(objectId); this.assertCloseSafe();
+    try {
+      const removed = await this.inDirectory('staging', async directory => {
+        const path = join(directory.path, `${transferId}.part`); let file: FileHandle;
+        try { file = await fs.open(path, readFlags); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          await directory.handle.sync(); return false;
+        }
+        try {
+          const before = await checkFilePath(path, file, directory.identity.dev);
+          const linked = await this.inObjectDirectory(objectId, false, async objects => {
+            const target = join(objects.path, objectId); let object: FileHandle;
+            try { object = await fs.open(target, readFlags); }
+            catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+              await objects.handle.sync(); return false;
+            }
+            try {
+              const other = await checkFilePath(target, object, objects.identity.dev);
+              if (!sameInode(before, other) || before.nlink !== 2n) throw new StorageError('STORAGE_CHANGED');
+              return true;
+            } finally { await this.closeOwned(object); }
+          });
+          if (!linked && before.nlink !== 1n) throw new StorageError('STORAGE_UNSAFE_PATH');
+          unchangedFile(before, await checkFilePath(path, file, directory.identity.dev)); this.assertCloseSafe();
+          await fs.unlink(path); await directory.handle.sync(); return true;
+        } finally { await this.closeOwned(file); }
+      });
+      this.assertCloseSafe(); return removed;
+    } catch (error) { throw translate(error); }
+  }
+
+  private async removeFile(directory: Directory, name: string, lastLink = false): Promise<boolean> {
     const path = join(directory.path, name);
     let file: FileHandle;
     try { file = await fs.open(path, readFlags); }
@@ -419,11 +485,13 @@ export class ServerFiles {
     try {
       // An oversized file or extra hard links must not make recovery cleanup
       // impossible. Unlink only our checked name; never follow another link.
-      await checkFilePath(path, file, directory.identity.dev, false, true);
+      const before = await checkFilePath(path, file, directory.identity.dev, false, !lastLink);
+      if (lastLink && before.nlink !== 1n) throw new StorageError('STORAGE_UNSAFE_PATH');
+      if (lastLink) this.assertCloseSafe();
       await fs.unlink(path);
       await directory.handle.sync();
       return true;
-    } finally { await file.close(); }
+    } finally { await this.closeOwned(file); }
   }
 }
 

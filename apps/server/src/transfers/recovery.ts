@@ -31,7 +31,8 @@ function unchanged(actual: FileIdentity, expected: FileIdentity): void {
 
 /** Exclusive retained-task verification. No runtime or network lease is created. */
 export class StartupRecovery {
-  constructor(private readonly db: DatabaseClient, private readonly files: ServerFiles, private readonly hashes: HashPool) {}
+  constructor(private readonly db: DatabaseClient, private readonly files: ServerFiles, private readonly hashes: HashPool,
+    private readonly check?: () => void) {}
 
   async expire(): Promise<void> {
     while ((await this.db.call('tasks.expireUnfinished', { limit: 20 })).tasks.length) { /* Bounded transactions; no retained result list. */ }
@@ -52,11 +53,13 @@ export class StartupRecovery {
     throw error;
   }
   private async current(record: RetainedTaskRecord): Promise<void> {
+    this.check?.();
     try { await this.authorizedCurrent(record); }
     catch (error) {
       if (error instanceof DatabaseError && ['AUTH_REQUIRED', 'RESOURCE_NOT_FOUND'].includes(error.code)) throw new RecoveryDamage(error.code);
       throw error;
     }
+    this.check?.();
   }
   private async authorizedCurrent(record: RetainedTaskRecord): Promise<void> {
     await this.checkExpiry(record);
@@ -82,7 +85,7 @@ export class StartupRecovery {
       const stat = await file.stat({ bigint: true });
       if (singleLink && stat.nlink !== 1n) throw new DatabaseError('STORAGE_UNSAFE_PATH');
       unchanged(identity(stat), expected);
-    } finally { await file.close(); }
+    } finally { await this.files.closeOwned(file); }
   }
   private async upload(record: RetainedTaskRecord, offset: number, sha256: string): Promise<void> {
     const task = record.task, open = () => this.files.openStaging(task.transferId, { readOnly: true });
@@ -109,7 +112,7 @@ export class StartupRecovery {
       const checked = await this.hashes.hash(owned, { mode: 'prefix', prefixBytes: offset }, { expectedIdentity: identity(stat) });
       await this.recheck(open, checked.identity, true);
       if (checked.sha256 !== sha256) throw new RecoveryDamage('HASH_MISMATCH');
-    } finally { await file?.close(); }
+    } finally { await this.files.closeOwned(file); }
   }
   private async download(record: RetainedTaskRecord, offset: number, sha256: string): Promise<void> {
     const task = record.task; if (task.direction !== 'download') throw new DatabaseError('DB_CORRUPT');
@@ -130,7 +133,7 @@ export class StartupRecovery {
       }
       const owned = file; file = undefined;
       full = await this.hashes.hash(owned, { mode: 'full', expectedSize: Number(task.size) }, { expectedIdentity: identity(stat) });
-    } finally { await file?.close(); }
+    } finally { await this.files.closeOwned(file); }
     await this.recheck(open, full.identity, false);
     if (full.sha256 !== task.sha256) throw new RecoveryDamage('HASH_MISMATCH');
     const prefix = await this.hashes.hash(await open(), { mode: 'prefix', prefixBytes: offset, expectedFileSize: Number(task.size) },
@@ -158,7 +161,7 @@ export class StartupRecovery {
       await this.checkExpiry(record);
       return await this.db.call('tasks.recoveryFail', { transferId: task.transferId, expectedTaskRevision: task.taskRevision,
         expectedLeaseEpoch: task.leaseEpoch, expectedConnectionId: record.connectionId,
-        expectedResetOperationId: intent?.resumeOperationId ?? null, error: transferError(error.code) });
+        expectedResetOperationId: intent?.resumeOperationId ?? null, error: transferError(error.code) }, { beforeDispatch: () => this.check?.() });
     }
     if (intent) {
       // After entering the mutation primitive every error is uncertain. Never
@@ -166,14 +169,14 @@ export class StartupRecovery {
       if (task.direction === 'upload') {
         const reset = await this.hashes.runBounded(signal => this.files.resetStaging(task.transferId,
           { offset, expectedPrefixSha256: sha256, expectedSize: Number(task.size), signal }));
-        await reset.file.close();
+        await this.files.closeOwned(reset.file);
         await this.recheck(() => this.files.openStaging(task.transferId, { readOnly: true }), reset.identity, true);
       }
       await this.current(record);
       await this.db.call('tasks.resetCommit', { userId: record.userId, expectedAuthVersion: record.expectedAuthVersion,
         connectionId: intent.connectionId, transferId: task.transferId, expectedLeaseEpoch: intent.oldLeaseEpoch,
         resumeOperationId: intent.resumeOperationId, taskRevision: intent.taskRevision,
-        verifiedOffset: String(offset), verifiedPrefixSha256: sha256, mode: 'recovery' }).catch(error => this.mutationFailed(error));
+        verifiedOffset: String(offset), verifiedPrefixSha256: sha256, mode: 'recovery' }, { beforeDispatch: () => this.check?.() }).catch(error => this.mutationFailed(error));
       return null;
     }
     if (['PAUSED', 'INTERRUPTED'].includes(record.task.state)) {
@@ -182,7 +185,7 @@ export class StartupRecovery {
     }
     if (!record.connectionId) throw new DatabaseError('DB_CORRUPT');
     await this.db.call('tasks.suspend', { userId: record.userId, expectedAuthVersion: record.expectedAuthVersion,
-      connectionId: record.connectionId, transferId: record.task.transferId, leaseEpoch: record.task.leaseEpoch, state: 'INTERRUPTED' })
+      connectionId: record.connectionId, transferId: record.task.transferId, leaseEpoch: record.task.leaseEpoch, state: 'INTERRUPTED' }, { beforeDispatch: () => this.check?.() })
       .catch(error => this.mutationFailed(error));
     return null;
   }

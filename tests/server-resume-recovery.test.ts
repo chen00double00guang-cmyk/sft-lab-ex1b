@@ -220,7 +220,7 @@ for (const phase of ['short-file-close', 'hash-recheck-close'] as const) {
       }
       return file;
     });
-    await f.launch('STORAGE_IO'); assert.equal(failed, 1);
+    await f.launch('STORAGE_CLOSE_UNCERTAIN'); assert.equal(failed, 1);
     assert.deepEqual(await f.record(seeded.task.transferId), before); assert.deepEqual(await f.usage(), usage);
     assert.deepEqual(await fs.readFile(seeded.path), bytes);
     mocked.mock.restore(); await f.launch(); assert.equal((await f.task(seeded.task.transferId)).state, 'FAILED');
@@ -318,7 +318,7 @@ for (const phase of ['sync', 'close', 'db-before', 'db-after'] as const) {
         return result as DbCommands[K]['output'];
       });
     }
-    await f.launch(phase.startsWith('db-') ? 'DB_UNAVAILABLE' : 'STORAGE_IO'); assert.equal(injected, 1);
+    await f.launch(phase.startsWith('db-') ? 'DB_UNAVAILABLE' : phase === 'close' ? 'STORAGE_CLOSE_UNCERTAIN' : 'STORAGE_IO'); assert.equal(injected, 1);
     const current = await f.record(seeded.task.transferId);
     if (phase === 'db-after') {
       assert.equal(current.task.leaseEpoch, seeded.intent.newLeaseEpoch); assert.equal(current.task.state, 'INTERRUPTED');

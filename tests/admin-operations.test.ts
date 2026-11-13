@@ -55,10 +55,12 @@ test('strict business fields reject unknown paths, credentials and unsafe values
     ['users.setQuota', { userId: f.users[0]!.userId, quotaBytes: -1 }],
     ['users.setBandwidth', { userId: f.users[0]!.userId, uploadBps: 65535, downloadBps: 65536 }],
     ['tasks.inspect', { limit: 11 }], ['tasks.inspect', { cursor: 2 }], ['files.inspect', { limit: 11 }],
-    ['files.inspect', { cursor: 2 }], ['files.inspect', { path: '/objects' }], ['storage.inspect', { dataDir: '/' }]
+    ['files.inspect', { cursor: 2 }], ['files.inspect', { path: '/objects' }], ['storage.inspect', { dataDir: '/' }],
+    ['files.retire', {}], ['files.retire', { fileId: '../escape' }], ['files.retire', { fileId: f.seed.file!.fileId, durability: 'database' }]
   ];
   for (const [command, input] of bad) await assert.rejects(f.call(command, input), { code: 'ADMIN_BAD_INPUT' });
-  for (const command of ['close', 'auth.lookupPassword', 'tasks.commitUpload', 'users.setEnabled', 'files.retire', 'files.retirementComplete', 'files.retirementDebts']) await assert.rejects(f.call(command), { code: 'ADMIN_UNKNOWN_COMMAND' });
+  for (const command of ['close', 'auth.lookupPassword', 'tasks.commitUpload', 'users.setEnabled', 'files.get', 'files.retirementComplete', 'files.retirementDebts']) await assert.rejects(f.call(command), { code: 'ADMIN_UNKNOWN_COMMAND' });
+  await assert.rejects(f.call('files.retire', { fileId: randomUUID() }), { code: 'DB_NOT_FOUND' });
   assert.equal((await f.db.call('health', {})).users, 1); assert.equal(f.operations.writes.stats().maintenance, false);
 });
 test('maintenance inspection includes clean completed history and bounded file/debt summaries over the real socket', async t => {

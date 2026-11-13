@@ -37,6 +37,7 @@ interface RetiredUpload { connectionId: string; userId: string; expectedAuthVers
 export class TransferCoordinator {
   private readonly uploads = new Map<string, Upload>();
   private readonly preparingUploads = new Set<string>();
+  private readonly cleanups = new Map<string, Promise<void>>();
   private readonly credit: CreditLedger;
   private readonly downloads: DownloadCoordinator;
   private readonly resumes: ResumeCoordinator;
@@ -169,6 +170,45 @@ export class TransferCoordinator {
       const stop = Promise.all(uploads.map(async value => { await this.fail(value, 'ACCESS_DENIED'); await this.retire(value); }));
       await preparations(); await Promise.allSettled(requests); await stop; await downloads();
     };
+  }
+  fenceFile(fileId: string): () => Promise<void> {
+    const downloads = this.downloads.fenceFile(fileId), preparations = this.resumes.fenceFile(fileId);
+    const sources = [...this.uploads.values()].filter(value => value.intent?.fileId === fileId || value.task.file?.fileId === fileId);
+    let drained: Promise<void> | undefined;
+    return () => drained ??= (async () => {
+      // These are already-published sources. Wait for their local release; other
+      // uploads and user sessions continue without a global transfer drain.
+      await Promise.all([downloads(), preparations(), ...sources.map(async source => {
+        await source.publishing; await source.retiring; await source.released; await source.writer.abort();
+      })]);
+      this.files.assertCloseSafe(); this.hashes.assertCloseSafe();
+    })();
+  }
+  private retirementSafe(fileId: string): void {
+    if (this.closing || this.access.fileVisible(fileId)) throw new DatabaseError('SERVICE_MAINTENANCE');
+    this.files.assertCloseSafe(); this.hashes.assertCloseSafe();
+  }
+  async retireFile(fileId: string) {
+    this.retirementSafe(fileId);
+    const requested = await this.db.call('files.retire', { fileId }, { beforeDispatch: () => this.retirementSafe(fileId) });
+    if (requested.file.status === 'RETIRED') return { ...requested, state: 'RETIRED' as const, releasedBytes: '0', cleanupErrorCode: null };
+    const { file, stagingTransferId } = requested.file;
+    try {
+      if (stagingTransferId) await this.runCleanup(stagingTransferId, async () => {
+        this.retirementSafe(fileId);
+        await this.files.removeRetiredStaging(stagingTransferId, file.objectId);
+        await this.db.call('tasks.cleanupComplete', { transferId: stagingTransferId }, { beforeDispatch: () => this.retirementSafe(fileId) });
+      });
+      this.retirementSafe(fileId); await this.files.removeRetiredObject(file.objectId);
+    } catch (error) {
+      if (!(error instanceof StorageError) || error.code === 'STORAGE_CLOSE_UNCERTAIN') throw error;
+      this.log('FILE_RETIREMENT_PENDING', error.code);
+      return { file: await this.db.call('files.get', { fileId }), invalidatedDownloads: requested.invalidatedDownloads,
+        state: 'PENDING_CLEANUP' as const, releasedBytes: '0', cleanupErrorCode: error.code };
+    }
+    const completed = await this.db.call('files.retirementComplete', { fileId, objectId: file.objectId,
+      version: file.version, size: file.size, sha256: file.sha256 }, { beforeDispatch: () => this.retirementSafe(fileId) });
+    return { ...completed, invalidatedDownloads: requested.invalidatedDownloads, state: 'RETIRED' as const, cleanupErrorCode: null };
   }
   private async handleRequest(peer: TransferPeer, frame: Frame): Promise<void> {
     if (frame.header.type === MessageType.PAUSE || frame.header.type === MessageType.RESUME) {
@@ -336,7 +376,7 @@ export class TransferCoordinator {
       let closed = true;
       try { if (resumable && interruption(code)) await file?.sync(); }
       catch (failure) { closed = false; this.log('TRANSFER_SUSPEND_FAILED', codeOf(failure)); }
-      try { await file?.close(); }
+      try { await this.files.closeOwned(file); }
       catch (failure) { closed = false; this.log('TRANSFER_CLEANUP_FAILED', codeOf(failure)); }
       finally { if (!upload) { this.credit.remove(creditId); this.bandwidth?.detach(creditId); } }
       if (upload) { await this.fail(upload, code); }
@@ -370,6 +410,7 @@ export class TransferCoordinator {
       released: null, terminalDecision: null, announced: false, drainingOffset: null, accessFenced: false, intent: null,
       disconnect: () => { void this.fail(current, current.accessFenced ? 'ACCESS_DENIED' : disconnectCode(peer)).catch(error => this.log('TRANSFER_FAILED', codeOf(error))); } };
     current.writer = new UploadWriter(file, Number(task.size), {
+      close: file => this.files.closeOwned(file),
       checkpointObserved: ms => this.checkpointLatency.observe(ms),
       ...(initial ? { initial: { durableOffset: offset, durablePrefixSha256: initial.sha256, hash: initial.hash } } : {}),
       checkpoint: async point => {
@@ -626,12 +667,26 @@ export class TransferCoordinator {
       if (this.uploads.get(upload.task.transferId) === upload) this.uploads.delete(upload.task.transferId);
     }
   }
-  private async cleanup(task: TaskSnapshot, intent: UploadCommitIntent | null): Promise<void> {
+  private runCleanup(transferId: string, action: () => Promise<void>): Promise<void> {
+    const existing = this.cleanups.get(transferId); if (existing) return existing;
+    const job = action(); this.cleanups.set(transferId, job);
+    void job.finally(() => { if (this.cleanups.get(transferId) === job) this.cleanups.delete(transferId); }).catch(() => {});
+    return job;
+  }
+  private cleanup(task: TaskSnapshot, intent: UploadCommitIntent | null): Promise<void> {
+    return this.runCleanup(task.transferId, () => this.cleanupOnce(task, intent));
+  }
+  private async cleanupOnce(task: TaskSnapshot, intent: UploadCommitIntent | null): Promise<void> {
+    this.files.assertCloseSafe(); this.hashes.assertCloseSafe();
     if (task.direction === 'upload') {
       if (task.state !== 'COMPLETED' && intent) await this.files.removeObject(intent.objectId);
-      await this.files.removeStaging(task.transferId);
+      if (task.state === 'COMPLETED' && task.file && !this.access.fileVisible(task.file.fileId)) {
+        await this.files.removeRetiredStaging(task.transferId, task.file.objectId);
+      } else await this.files.removeStaging(task.transferId);
     }
-    await this.db.call('tasks.cleanupComplete', { transferId: task.transferId });
+    await this.db.call('tasks.cleanupComplete', { transferId: task.transferId }, { beforeDispatch: () => {
+      this.files.assertCloseSafe(); this.hashes.assertCloseSafe();
+    } });
   }
 
   private async recover(): Promise<void> {
@@ -663,7 +718,7 @@ export class TransferCoordinator {
         const actor = { userId: record.userId, expectedAuthVersion: record.expectedAuthVersion, connectionId: record.connectionId,
           transferId: task.transferId, leaseEpoch: task.leaseEpoch };
         const staged = await this.files.openStaging(task.transferId, { readOnly: true });
-        try { await staged.sync(); } catch (error) { await staged.close(); throw error; }
+        try { await staged.sync(); } catch (error) { await this.files.closeOwned(staged); throw error; }
         const checked = await this.hashes.hash(staged, { mode: 'full', expectedSize: Number(task.size) });
         if (checked.sha256 !== task.sha256) throw new DatabaseError('HASH_MISMATCH');
         // Recovery establishes a fresh durable checkpoint from actual bytes, never a lost memory hash.

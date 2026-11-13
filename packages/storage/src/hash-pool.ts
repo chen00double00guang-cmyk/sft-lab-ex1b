@@ -10,7 +10,8 @@ export interface HashResult {
   readonly sha256: string; readonly identity: FileIdentity;
 }
 export type HashErrorCode = 'HASH_BAD_INPUT' | 'HASH_QUEUE_FULL' | 'HASH_CLOSED' | 'HASH_ABORTED' | 'HASH_TIMEOUT'
-  | 'HASH_WORKER_FAILED' | 'HASH_FILE_UNSAFE' | 'HASH_FILE_CHANGED' | 'HASH_SIZE_MISMATCH' | 'HASH_IO' | 'HASH_CLOSE_TIMEOUT';
+  | 'HASH_WORKER_FAILED' | 'HASH_FILE_UNSAFE' | 'HASH_FILE_CHANGED' | 'HASH_SIZE_MISMATCH' | 'HASH_IO' | 'HASH_CLOSE_TIMEOUT'
+  | 'HASH_CLOSE_FAILED' | 'HASH_CLOSE_UNCERTAIN';
 export class HashPoolError extends Error {
   constructor(readonly code: HashErrorCode) { super(code); this.name = 'HashPoolError'; }
 }
@@ -36,7 +37,10 @@ interface Slot {
 }
 interface ScanJob { active: boolean; done: Promise<void>; start(): void; cancel(code: HashErrorCode): void }
 const knownErrors = new Set<HashErrorCode>(['HASH_BAD_INPUT', 'HASH_QUEUE_FULL', 'HASH_CLOSED', 'HASH_ABORTED', 'HASH_TIMEOUT',
-  'HASH_WORKER_FAILED', 'HASH_FILE_UNSAFE', 'HASH_FILE_CHANGED', 'HASH_SIZE_MISMATCH', 'HASH_IO', 'HASH_CLOSE_TIMEOUT']);
+  'HASH_WORKER_FAILED', 'HASH_FILE_UNSAFE', 'HASH_FILE_CHANGED', 'HASH_SIZE_MISMATCH', 'HASH_IO', 'HASH_CLOSE_TIMEOUT',
+  'HASH_CLOSE_FAILED', 'HASH_CLOSE_UNCERTAIN']);
+const closeFailure = (error: unknown): boolean => error instanceof HashPoolError
+  && (error.code === 'HASH_CLOSE_FAILED' || error.code === 'HASH_CLOSE_UNCERTAIN');
 const size = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= LIMITS.maxFileBytes;
 function identity(value: unknown): value is FileIdentity {
   if (!value || typeof value !== 'object') return false;
@@ -77,6 +81,7 @@ export class HashPool {
   private readonly startTimeoutMs: number;
   private nextId = 1;
   private closing = false;
+  private closeUncertain = false;
   private closePromise: Promise<void> | null = null;
 
   constructor(options: HashPoolOptions = {}) {
@@ -93,6 +98,11 @@ export class HashPool {
   stats(): { active: number; queued: number; workers: number; pending: number; closing: boolean } {
     return { active: this.scans.size - this.scanQueue.length, queued: this.scanQueue.length,
       workers: this.slots.size, pending: this.scans.size, closing: this.closing };
+  }
+  assertCloseSafe(): void { if (this.closeUncertain) throw new HashPoolError('HASH_CLOSE_UNCERTAIN'); }
+  private async closeOwned(file: FileHandle): Promise<void> {
+    try { await file.close(); }
+    catch { this.closeUncertain = true; throw new HashPoolError('HASH_CLOSE_UNCERTAIN'); }
   }
   /** Shared admission for worker hashes and rolling-prefix reconstruction.
    * The operation must drain its owned I/O and honor the supplied signal before
@@ -118,7 +128,7 @@ export class HashPool {
           job.active = true;
           let running: Promise<T>;
           try { running = operation(controller.signal); } catch (error) { running = Promise.reject(error); }
-          void running.then(value => { finish(); resolve(value); }, error => { finish(); reject(reason ? new HashPoolError(reason) : error); });
+          void running.then(value => { finish(); resolve(value); }, error => { finish(); reject(reason && !closeFailure(error) ? new HashPoolError(reason) : error); });
         },
         cancel: code => {
           if (ended || reason) return;
@@ -147,7 +157,7 @@ export class HashPool {
     if (options.signal?.aborted) return this.rejectOwned(file, 'HASH_ABORTED');
     const captured = { ...request }, expectedIdentity = options.expectedIdentity ? { ...options.expectedIdentity } : undefined;
     return this.runBounded(signal => this.hashOwned(file, captured, { signal, ...(expectedIdentity ? { expectedIdentity } : {}) }),
-      options.signal ? { signal: options.signal } : {}).catch(async error => { if (file.fd >= 0) await file.close().catch(() => {}); throw error; });
+      options.signal ? { signal: options.signal } : {}).catch(async error => { if (file.fd >= 0) await this.closeOwned(file); throw error; });
   }
   private hashOwned(file: FileHandle, request: HashRequest, options: HashOptions): Promise<HashResult> {
     const available = this.slots.size < this.workers || [...this.slots].some(slot => !slot.retiring && !slot.job);
@@ -164,7 +174,7 @@ export class HashPool {
     });
   }
   private async rejectOwned(file: FileHandle, code: HashErrorCode): Promise<never> {
-    try { await file.close(); } catch { /* The public rejection never exposes an OS path. */ }
+    await this.closeOwned(file);
     throw new HashPoolError(code);
   }
   private pump(): void {
@@ -199,7 +209,7 @@ export class HashPool {
       if (slot.readyTimer) clearTimeout(slot.readyTimer);
       if (slot.abortTimer) clearTimeout(slot.abortTimer);
       this.slots.delete(slot);
-      if (slot.job) { this.finish(slot.job, slot.job.stopReason ?? slot.fault); slot.job = null; }
+      if (slot.job) { this.finish(slot.job, slot.fault === 'HASH_CLOSE_FAILED' ? slot.fault : slot.job.stopReason ?? slot.fault); slot.job = null; }
       slot.resolveExit(); this.pump();
     });
     return slot;
@@ -229,6 +239,9 @@ export class HashPool {
       slot.job = null; this.finish(job, job.stopReason, message.result);
       if (this.closing) this.retire(slot, 'HASH_CLOSED'); else this.pump();
     } else if (message.ok === false && typeof message.code === 'string' && knownErrors.has(message.code as HashErrorCode)) {
+      // A failed worker close is not a completed job. Worker exit closes its
+      // transferred FileHandles before the promise or worker permit is released.
+      if (message.code === 'HASH_CLOSE_FAILED') { this.retire(slot, 'HASH_CLOSE_FAILED'); return; }
       slot.job = null; this.finish(job, job.stopReason ?? message.code as HashErrorCode);
       if (this.closing) this.retire(slot, 'HASH_CLOSED'); else this.pump();
     } else this.retire(slot, 'HASH_WORKER_FAILED');
@@ -266,7 +279,7 @@ export class HashPool {
     if (job.signal && job.onAbort) job.signal.removeEventListener('abort', job.onAbort);
     const cleanup = (async () => {
       if (job.file) {
-        try { await job.file.close(); } catch { code ??= 'HASH_IO'; }
+        try { await this.closeOwned(job.file); } catch { code = 'HASH_CLOSE_UNCERTAIN'; }
         job.file = null;
       }
       this.jobs.delete(job);

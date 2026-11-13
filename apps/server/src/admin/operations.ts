@@ -92,6 +92,18 @@ export class MaintenanceOperations {
         return { files: result.files.map(record => ({ ...record, file: { ...record.file },
           retirement: record.retirement ? { ...record.retirement } : null })), nextCursor: result.nextCursor };
       }
+      case 'files.retire': {
+        const data = fields(input, ['fileId']), fileId = id(data.fileId);
+        // Ordinary absence is rejected before installing a fail-closed fence.
+        try { await this.database.call('files.get', { fileId }); }
+        catch (error) { if (error instanceof DatabaseError && error.code === 'DB_NOT_FOUND') throw new AdminError(error.code); throw error; }
+        let fence!: WriteFence;
+        return this.writes.submit({ durability: 'database', fence: () => fence = this.server.fenceFile(fileId), execute: async () => {
+          await fence.drain(); const result = await this.server.retireFile(fileId);
+          return { ...result, file: { ...result.file, file: { ...result.file.file },
+            retirement: result.file.retirement ? { ...result.file.retirement } : null } };
+        } }, { signal });
+      }
       case 'storage.inspect': {
         fields(input, []); const result = await this.database.call('maintenance.inspect', {});
         return { tasks: { ...result.tasks }, storage: { ...result.storage }, files: { ...result.files } };

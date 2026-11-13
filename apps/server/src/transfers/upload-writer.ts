@@ -8,6 +8,7 @@ export class UploadWriteError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'UploadWriteError'; }
 }
 export interface UploadWriterOptions {
+  close?(file: FileHandle): Promise<void>;
   /** Internal only: file and prefix were independently verified after a durable reset intent. */
   initial?: DurablePoint & { hash: Hash };
   /** Persist metadata after the staging file sync; do not send acknowledgments here. */
@@ -165,5 +166,5 @@ export class UploadWriter {
     await this.tail;
     await this.close();
   }
-  private close(): Promise<void> { this.closePromise ??= this.file.close(); return this.closePromise; }
+  private close(): Promise<void> { this.closePromise ??= this.options.close ? this.options.close(this.file) : this.file.close(); return this.closePromise; }
 }

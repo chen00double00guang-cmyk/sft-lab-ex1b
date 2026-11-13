@@ -376,3 +376,73 @@ test('disk-full errors from bounded writes use a safe public code', async contex
   });
   await assert.rejects(writeAll(handle, Buffer.from('data'), 0), { code: 'DISK_FULL', message: 'DISK_FULL' });
 });
+
+test('retirement requires the last object link and syncs missing-leaf retries', async context => {
+  const setup = await fixture(context), transferId = randomUUID(), objectId = randomUUID();
+  const source = setup.keep(await setup.files.createStaging(transferId));
+  await writeAll(source, Buffer.from('last link'), 0); await source.close();
+  await setup.files.publish(transferId, objectId);
+  await assert.rejects(setup.files.removeRetiredObject(objectId), { code: 'STORAGE_UNSAFE_PATH' });
+  await setup.files.removeStaging(transferId);
+  const alias = join(setup.parent, 'extra-link'); await fs.link(setup.object(objectId), alias);
+  await assert.rejects(setup.files.removeRetiredObject(objectId), { code: 'STORAGE_UNSAFE_PATH' });
+  assert.equal(await fs.readFile(alias, 'utf8'), 'last link'); await fs.unlink(alias);
+  assert.equal(await setup.files.removeRetiredObject(objectId), true);
+  let synced = 0; const originalOpen = fs.open;
+  context.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    const handle = await originalOpen(...args);
+    if (args[0] === dirname(setup.object(objectId))) {
+      const sync = handle.sync.bind(handle); context.mock.method(handle, 'sync', async () => { synced++; await sync(); });
+    }
+    return handle;
+  });
+  assert.equal(await setup.files.removeRetiredObject(objectId), false); assert.equal(synced, 1);
+  await fs.rmdir(dirname(setup.object(objectId)));
+  await assert.rejects(setup.files.removeRetiredObject(objectId), { code: 'STORAGE_NOT_FOUND' });
+});
+
+test('retirement cannot erase an observed close failure after unlink or after a failed open', async context => {
+  for (const phase of ['unlink', 'failed-open'] as const) {
+    const setup = await fixture(context), transferId = randomUUID(), objectId = randomUUID();
+    const source = setup.keep(await setup.files.createStaging(transferId)); await source.close();
+    await setup.files.publish(transferId, objectId); await setup.files.removeStaging(transferId);
+    const originalOpen = fs.open; let close!: () => Promise<void>;
+    const mocked = context.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+      const handle = await originalOpen(...args);
+      if (args[0] === setup.object(objectId)) {
+        close = handle.close.bind(handle);
+        context.mock.method(handle, 'close', async () => { throw new Error('private native close error'); });
+      }
+      return handle;
+    });
+    if (phase === 'failed-open') {
+      await fs.chmod(setup.object(objectId), 0o640);
+      await assert.rejects(setup.files.openObject(objectId), { code: 'STORAGE_CLOSE_UNCERTAIN' });
+      await fs.chmod(setup.object(objectId), 0o600);
+    } else await assert.rejects(setup.files.removeRetiredObject(objectId), { code: 'STORAGE_CLOSE_UNCERTAIN' });
+    mocked.mock.restore(); await close();
+    assert.throws(() => setup.files.assertCloseSafe(), { code: 'STORAGE_CLOSE_UNCERTAIN' });
+    await assert.rejects(setup.files.removeRetiredObject(objectId), { code: 'STORAGE_CLOSE_UNCERTAIN' });
+    // A new capability models the next process, after all descriptors were closed.
+    const restarted = await ServerFiles.open(setup.root);
+    assert.equal(await restarted.removeRetiredObject(objectId), phase === 'failed-open');
+  }
+});
+
+test('retirement staging cleanup verifies both expected links and refuses unrelated or extra aliases', async context => {
+  const setup = await fixture(context), transferId = randomUUID(), objectId = randomUUID(), otherId = randomUUID();
+  const source = setup.keep(await setup.files.createStaging(transferId)), other = setup.keep(await setup.files.createStaging(otherId));
+  await writeAll(source, Buffer.from('retire'), 0); await source.close(); await other.close();
+  await setup.files.publish(transferId, objectId);
+  await assert.rejects(setup.files.removeRetiredStaging(otherId, objectId), { code: 'STORAGE_CHANGED' });
+  const alias = join(setup.parent, 'alias'); await fs.link(setup.staging(transferId), alias);
+  await assert.rejects(setup.files.removeRetiredStaging(transferId, objectId), { code: 'STORAGE_UNSAFE_PATH' });
+  await fs.unlink(alias); assert.equal(await setup.files.removeRetiredStaging(transferId, objectId), true);
+  assert.equal((await fs.stat(setup.object(objectId))).nlink, 1); assert.equal(await setup.files.removeRetiredStaging(transferId, objectId), false);
+  assert.equal(await setup.files.removeRetiredObject(objectId), true);
+  const remainingId = randomUUID(), missingObject = `${objectId.slice(0, 2)}${randomUUID().slice(2)}`;
+  await setup.files.closeOwned(setup.keep(await setup.files.createStaging(remainingId)));
+  await fs.link(setup.staging(remainingId), alias);
+  await assert.rejects(setup.files.removeRetiredStaging(remainingId, missingObject), { code: 'STORAGE_UNSAFE_PATH' });
+  await fs.unlink(alias); assert.equal(await setup.files.removeRetiredStaging(remainingId, missingObject), true);
+});
