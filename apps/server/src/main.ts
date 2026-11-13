@@ -20,22 +20,24 @@ async function runService(configFile: string): Promise<void> {
   const config = await loadServerConfig(configFile);
   const restored = readRestoreState(config);
   const identity = await loadServerIdentity(config);
+  let receipts: SecurityReceipts;
+  try {
+    await mkdir(config.dataDir, { recursive: true, mode: 0o700 });
+    receipts = await SecurityReceipts.forData(config.dataDir, config.securityStateDir ?? join(dirname(config.dataDir), `${basename(config.dataDir)}-security`));
+    if (restored) {
+      try { receipts.since(restored.header.securityCheckpoint);
+        if (!restored.activated && JSON.stringify(receipts.checkpoint()) !== JSON.stringify(restored.header.securityCheckpoint)) throw new AdminError('RECEIPT_CHECKPOINT_MISMATCH');
+      } catch (error) { await receipts.close(); throw error; }
+    }
+  } catch (error) { identity.key.fill(0); throw error; }
   const database = new DatabaseClient(join(config.dataDir, 'metadata', 'metadata.db'),
     config.resources ? { resources: config.resources } : {});
-  let receipts: SecurityReceipts, runtimeLog: RuntimeLog;
+  let runtimeLog: RuntimeLog;
   try {
     await database.call('health', {});
     runtimeLog = await RuntimeLog.open(config.dataDir,
       code => process.stderr.write(`${JSON.stringify({ event: 'LOG_FAILED', code })}\n`));
-    try {
-      receipts = await SecurityReceipts.forData(config.dataDir, config.securityStateDir ?? join(dirname(config.dataDir), `${basename(config.dataDir)}-security`));
-      if (restored) {
-        try { receipts.since(restored.header.securityCheckpoint);
-          if (JSON.stringify(receipts.checkpoint()) !== JSON.stringify(restored.header.securityCheckpoint)) throw new AdminError('RECEIPT_CHECKPOINT_MISMATCH');
-        } catch (error) { await receipts.close(); throw error; }
-      }
-    } catch (error) { await runtimeLog.close(); throw error; }
-  } catch (error) { await database.close(); identity.key.fill(0); throw error; }
+  } catch (error) { try { await database.close(); } finally { await receipts.close(); identity.key.fill(0); } throw error; }
   let admin: AdminSocket | undefined;
   const service = new SftServer({ ...config, identity, database, enableResume: true, enableKeyAuth: true, enableBandwidth: true,
     beforeListen: async () => {
@@ -56,7 +58,7 @@ async function runService(configFile: string): Promise<void> {
     code => { runtimeLog.record({ event: 'CLEANUP_FAILED', code }); },
     code => { runtimeLog.record({ event: 'WAL_MAINTENANCE', code }); },
     code => { runtimeLog.record({ event: 'AUDIT_MAINTENANCE', code }); }, { config });
-  if (restored) { operations.writes.failClosed(); runtimeLog.record({ event: 'RESTORE_HOLD', code: 'RECOVERY_REQUIRED' }); }
+  if (restored && !restored.activated) { operations.writes.failClosed(); runtimeLog.record({ event: 'RESTORE_HOLD', code: 'RECOVERY_REQUIRED' }); }
   let stopping = false;
   const shutdown = new ShutdownDeadline(() => {
     writeSync(2, `${JSON.stringify({ event: 'SHUTDOWN_DEADLINE', code: 'RECOVERY_REQUIRED', timeoutMs: 20000 })}\n`); process.exit(1);
@@ -66,9 +68,9 @@ async function runService(configFile: string): Promise<void> {
       const results = await Promise.allSettled([admin?.close(), operations.close()]);
       try { await service.stop(); } catch { throw new AdminError('SHUTDOWN_FAILED'); }
       if (results.some(value => value.status === 'rejected')) throw new AdminError('SHUTDOWN_FAILED');
-    } finally { try { await receipts.close(); } finally { try { await database.close(); } finally {
-      identity.key.fill(0); health.close(); await runtimeLog.close();
-    } } }
+    } finally { try { await database.close(); } finally {
+      identity.key.fill(0); health.close(); try { await runtimeLog.close(); } finally { await receipts.close(); }
+    } }
   }).catch(() => {
     // A failed drain may leave listeners or Workers alive. Exit explicitly after
     // best-effort cleanup rather than merely setting exitCode and waiting forever.

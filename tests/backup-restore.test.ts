@@ -22,14 +22,15 @@ import { callAdmin } from '../apps/server/src/admin/client.js';
 import { createTlsFixture } from './helpers/tls-fixture.js';
 
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-let root: string, dbWorker: URL, snapshotWorker: URL, closeWorker: URL, replaceWorker: URL, crashPath: string;
+let root: string, dbWorker: URL, snapshotWorker: URL, closeWorker: URL, replaceWorker: URL, activationCloseWorker: URL, crashPath: string;
 before(async () => {
   root = await fs.mkdtemp(resolve('.runtime/restore-foundation-'));
   await build({ entryPoints: { database: 'apps/server/src/db/worker.ts', snapshot: 'apps/server/src/backup/worker.ts',
-    close: 'tests/helpers/restore-close-worker.ts', replace: 'tests/helpers/restore-replace-worker.ts', crash: 'tests/helpers/crash-restore.ts' }, outdir: root,
+    close: 'tests/helpers/restore-close-worker.ts', replace: 'tests/helpers/restore-replace-worker.ts', activationClose: 'tests/helpers/activation-close-worker.ts', crash: 'tests/helpers/crash-restore.ts' }, outdir: root,
     outExtension: { '.js': '.mjs' }, bundle: true, platform: 'node', format: 'esm', target: 'node24', packages: 'external' });
   dbWorker = pathToFileURL(join(root, 'database.mjs')); snapshotWorker = pathToFileURL(join(root, 'snapshot.mjs'));
   closeWorker = pathToFileURL(join(root, 'close.mjs')); replaceWorker = pathToFileURL(join(root, 'replace.mjs')); crashPath = join(root, 'crash.mjs');
+  activationCloseWorker = pathToFileURL(join(root, 'activationClose.mjs'));
   await build({ entryPoints: { main: 'apps/server/src/main.ts', 'database-worker': 'apps/server/src/db/worker.ts',
     'hash-worker': 'packages/storage/src/hash-worker.ts', 'snapshot-worker': 'apps/server/src/backup/worker.ts' }, outdir: join(root, 'service'),
     bundle: true, platform: 'node', format: 'esm', target: 'node24', packages: 'external' });
@@ -287,4 +288,80 @@ test('a complete restored volume boots only its maintenance socket, refuses writ
   await safety(f, [{ change: { kind: 'USER_DISABLED', userId: f.users[0]!.userId } }]);
   const advanced = start(); assert.deepEqual(await advanced.exited, { code: 1, signal: null }); assert(advanced.errors().includes('RECEIPT_CHECKPOINT_MISMATCH')); assert(!advanced.output().includes('SERVER_READY'));
   t.diagnostic('OFFLINE_RESTORE_EVIDENCE {"scenario":"startup-hold","realBuiltProcesses":3,"maintenanceSocketReadable":true,"maintenanceWritesRefused":true,"tlsConnectionRefused":true,"normalExit":0,"incompleteExit":1,"advancedLedgerExit":1,"socketRemoved":true,"noLateReady":true}');
+});
+
+async function forActivation(t: TestContext) {
+  const f = await fixture(t), tls = await createTlsFixture(); t.after(() => tls.cleanup());
+  const config = { ...f.targetConfig, certFile: join(tls.directory, 'server.pem'), keyFile: join(tls.directory, 'server.key') };
+  const snapshot = await f.create(); await f.repository.restore(snapshot.snapshot.snapshotId, config); return { ...f, config, snapshot };
+}
+
+test('offline verification reads every object/prefix and policy; only explicit repeated verification and activation grants admission', async t => {
+  const f = await forActivation(t), checked = await f.repository.checkRestored(f.config);
+  assert.equal(checked.objects, 1); assert.equal(checked.uploads, 1); assert.equal(checked.users, 8); assert.equal(checked.aclRules, 8);
+  assert.equal(checked.activated, false); assert.equal(checked.activationAllowed, true); assert.equal(readRestoreState(f.config)!.activated, false);
+  const activated = await f.repository.activateRestored(f.config); assert.equal(activated.activated, true); assert.equal(readRestoreState(f.config)!.activated, true);
+  await assert.rejects(fs.stat(join(f.config.dataDir, 'restore-activating.json')), { code: 'ENOENT' });
+  assert((await fs.stat(join(f.config.dataDir, 'restore-hold.json'))).isFile());
+  await assert.rejects(f.repository.checkRestored(f.config), { code: 'RESTORE_ALREADY_ACTIVATED' });
+  await assert.rejects(f.repository.activateRestored(f.config), { code: 'RESTORE_ALREADY_ACTIVATED' });
+  const db = new Sqlite(join(f.config.dataDir, 'metadata/metadata.db'), { readonly: true });
+  try { assert.equal((db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event='RESTORE_ACTIVATION_CHECKED'").get() as { n: number }).n, 1); }
+  finally { db.close(); }
+  t.diagnostic('RESTORE_ACTIVATION_EVIDENCE {"scenario":"explicit-activation","allObjectsAndPrefixesChecked":true,"policyAndLedgerRechecked":true,"verifyDoesNotGrantAdmission":true,"criticalAuditSaved":true,"explicitActivationOnly":true,"originalHoldRetained":true}');
+});
+
+test('activation rechecks corruption after a prior success, rejects altered metadata/links/extras, and retries a held attempt only after fresh checks', async t => {
+  const f = await forActivation(t), object = join(f.config.dataDir, f.objectRelative), alias = join(f.directory, 'activation-alias');
+  await f.repository.checkRestored(f.config); await fs.writeFile(object, Buffer.alloc(f.content.length, 0x18));
+  await assert.rejects(f.repository.activateRestored(f.config), { code: 'RESTORE_VERIFICATION_FAILED' }); assert.equal(readRestoreState(f.config)!.activated, false); assert.equal(readRestoreState(f.config)!.activating, true);
+  await fs.writeFile(object, f.content); await fs.link(object, alias);
+  await assert.rejects(f.repository.checkRestored(f.config), { code: 'BACKUP_UNSAFE_PATH' }); assert.equal(hash(await fs.readFile(alias)), hash(f.content)); await fs.unlink(alias);
+  const extra = join(f.config.dataDir, 'extra'); await fs.writeFile(extra, 'preserve target extra', { mode: 0o600 });
+  await assert.rejects(f.repository.checkRestored(f.config), { code: 'BACKUP_UNSAFE_PATH' }); assert.equal(await fs.readFile(extra, 'utf8'), 'preserve target extra'); await fs.unlink(extra);
+  const db = new Sqlite(join(f.config.dataDir, 'metadata/metadata.db'));
+  try { db.prepare('UPDATE users SET enabled=0 WHERE id=?').run(f.users[0]!.userId);
+    await assert.rejects(f.repository.checkRestored(f.config), { code: 'RESTORE_VERIFICATION_FAILED' }); db.prepare('UPDATE users SET enabled=1 WHERE id=?').run(f.users[0]!.userId);
+  } finally { db.close(); }
+  await f.repository.activateRestored(f.config); assert.equal(readRestoreState(f.config)!.activated, true);
+  t.diagnostic('RESTORE_ACTIVATION_EVIDENCE {"scenario":"fresh-rechecks","postVerifyCorruptionRefused":true,"changedPolicyRefused":true,"extraLinkAndLeafPreserved":true,"failedAttemptHeld":true,"retryReverified":true}');
+});
+
+test('an advanced ledger or unresolved current intent cannot use a previously checked restore as activation permission', async t => {
+  const f = await forActivation(t); await f.repository.checkRestored(f.config);
+  await safety(f, [{ change: { kind: 'USER_DISABLED', userId: f.users[0]!.userId } }]);
+  await assert.rejects(f.repository.activateRestored(f.config), { code: 'RECEIPT_CHECKPOINT_MISMATCH' }); assert.equal(readRestoreState(f.config)!.activated, false);
+  const g = await fixture(t), tls = await createTlsFixture(); t.after(() => tls.cleanup());
+  const config = { ...g.targetConfig, certFile: join(tls.directory, 'server.pem'), keyFile: join(tls.directory, 'server.key') }, snapshot = await g.create();
+  await safety(g, [{ change: { kind: 'USER_DISABLED', userId: g.users[0]!.userId }, pending: true }]); await g.repository.restore(snapshot.snapshot.snapshotId, config);
+  assert.equal((await g.repository.checkRestored(config)).activationAllowed, false);
+  await assert.rejects(g.repository.activateRestored(config), { code: 'RECEIPT_MAINTENANCE_REQUIRED' }); assert.equal(readRestoreState(config)!.activated, false);
+  t.diagnostic('RESTORE_ACTIVATION_EVIDENCE {"scenario":"ledger-fence","advancedAfterCheckRefused":true,"unresolvedIntentRefused":true,"holdPreserved":true}');
+});
+
+test('activation audit failure is atomic, preserves its pending hold and never clears audit or WAL pressure latches', async t => {
+  const f = await forActivation(t), db = new Sqlite(join(f.config.dataDir, 'metadata/metadata.db'));
+  db.exec("CREATE TRIGGER fail_activation BEFORE INSERT ON audit_events WHEN NEW.event='RESTORE_ACTIVATION_CHECKED' BEGIN SELECT RAISE(ABORT,'activation audit failure'); END"); db.close();
+  await assert.rejects(f.repository.activateRestored(f.config), { code: 'AUDIT_WRITE_FAILED' }); assert.equal(readRestoreState(f.config)!.activated, false);
+  const repaired = new Sqlite(join(f.config.dataDir, 'metadata/metadata.db')); repaired.exec('DROP TRIGGER fail_activation'); repaired.close();
+  const walPressure = join(f.config.dataDir, 'metadata/wal-pressure.json');
+  await fs.writeFile(walPressure, '{"version":1,"reason":"wrong"}\n', { mode: 0o600 });
+  await assert.rejects(f.repository.checkRestored(f.config), { code: 'RESTORE_VERIFICATION_FAILED' });
+  await fs.writeFile(walPressure, '{"version":1,"reason":"WAL_LIMIT"}\n');
+  await f.repository.activateRestored(f.config); assert.equal(readRestoreState(f.config)!.activated, true);
+  assert.equal(await fs.readFile(join(f.config.dataDir, 'metadata/audit-pressure.json'), 'utf8'), '{"version":1,"reason":"AUDIT_BLOCKED"}\n');
+  assert.equal(await fs.readFile(walPressure, 'utf8'), '{"version":1,"reason":"WAL_LIMIT"}\n');
+  t.diagnostic('RESTORE_ACTIVATION_EVIDENCE {"scenario":"audit-failure","realSqlFailureRefused":true,"pendingHoldPreserved":true,"explicitRetryChecked":true,"auditFailureLatchNotCleared":true,"walPressureLatchNotCleared":true,"malformedPressureRefused":true}');
+});
+
+test('target or ledger close uncertainty after writing an activation proof leaves its durable pending hold until a separately verified retry', async t => {
+  for (const target of ['target', 'ledger']) {
+    const f = await forActivation(t), url = new URL(activationCloseWorker); url.searchParams.set('target', target);
+    const fault = new SnapshotRepository(f.repositoryRoot, { workerUrl: url }); t.after(() => fault.close());
+    await assert.rejects(fault.activateRestored(f.config), { code: 'BACKUP_CLOSE_UNCERTAIN' }); assert.equal(fault.stats().failed, true); assert.equal(fault.stats().active, false);
+    const state = readRestoreState(f.config); assert(state); assert.equal(state.activated, false); assert.equal(state.activating, true);
+    assert((await fs.stat(join(f.config.dataDir, 'restore-activated.json'))).isFile());
+    await f.repository.activateRestored(f.config); assert.equal(readRestoreState(f.config)!.activated, true);
+  }
+  t.diagnostic('RESTORE_ACTIVATION_EVIDENCE {"scenario":"close-uncertain","targets":["target","ledger"],"actualCloseAndWorkerExitJoined":true,"proofAloneInsufficient":true,"pendingHoldPreserved":true,"freshRetryRequired":true}');
 });

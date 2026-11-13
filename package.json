@@ -23,6 +23,7 @@
     "local:init": "node dist/tools/init-local.js",
     "server:local": "node dist/server/main.js --config .runtime/local/configs/server.json",
     "admin": "node dist/tools/admin.js",
+    "recovery": "node dist/tools/recovery.js",
     "test:platform": "node tools/g0-storage-crypto.mjs"
   },
   "dependencies": {

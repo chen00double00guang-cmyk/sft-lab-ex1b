@@ -58,11 +58,11 @@ await fs.writeFile(join(root, `${prefix}-source.json`), `${JSON.stringify(before
 const guiPath = stage === 'e02' ? 'docs/验收证据/G4-E02-原生图形并行.json' : 'docs/验收证据/G4-E01D4-原生图形续传.json';
 const keyGuiPath = 'docs/验收证据/G4-E03D-原生公钥业务.json';
 const bandwidthPath = 'docs/验收证据/G4-E04-用户聚合带宽.json';
-let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', keyAgentOutput = '', keyEntrypointOutput = '', guiContent = null, keyGuiContent = null, bandwidthContent = null, bandwidthRaw = null, bandwidthEntrypointOutput = '', adminEntrypointOutput = '', maintenanceEntrypointOutput = '', securityEntrypointOutput = '', aclEntrypointOutput = '', retirementEntrypointOutput = '', cleanupEntrypointOutput = '', walEntrypointOutput = '', runtimeLogEntrypointOutput = '', auditEntrypointOutput = '';
+let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', keyAgentOutput = '', keyEntrypointOutput = '', guiContent = null, keyGuiContent = null, bandwidthContent = null, bandwidthRaw = null, bandwidthEntrypointOutput = '', adminEntrypointOutput = '', maintenanceEntrypointOutput = '', securityEntrypointOutput = '', aclEntrypointOutput = '', retirementEntrypointOutput = '', cleanupEntrypointOutput = '', walEntrypointOutput = '', runtimeLogEntrypointOutput = '', auditEntrypointOutput = '', backupEntrypointOutput = '';
 try {
   if (['e01d4', 'e02'].includes(stage)) guiContent = await fs.readFile(join(root, guiPath));
-  if (['e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) keyGuiContent = await fs.readFile(join(root, keyGuiPath));
-  if (['e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) { bandwidthContent = await fs.readFile(join(root, bandwidthPath)); bandwidthRaw = await fs.readFile(join(root, JSON.parse(bandwidthContent).input.path)); }
+  if (['e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) keyGuiContent = await fs.readFile(join(root, keyGuiPath));
+  if (['e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) { bandwidthContent = await fs.readFile(join(root, bandwidthPath)); bandwidthRaw = await fs.readFile(join(root, JSON.parse(bandwidthContent).input.path)); }
   for (const name of ['typecheck', 'lint', 'build']) {
     if (!(await run(name, 'npm', ['run', name])).ok) { passed = false; break; }
   }
@@ -73,34 +73,34 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
   }
-  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
     if (passed) {
       const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
       passed = entrypoint.ok; entrypointOutput = entrypoint.output;
     }
   }
-  if (passed && ['e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const keyAgent = await run('key-utility-agent', process.execPath, ['--import', 'tsx', 'tools/verify-key-agent.ts']);
     passed = keyAgent.ok; keyAgentOutput = keyAgent.output;
   }
-  if (passed && ['e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const entrypoint = await run('key-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-key-agent.ts', '--production-server']);
     passed = entrypoint.ok; keyEntrypointOutput = entrypoint.output;
   }
-  if (passed && ['e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const entrypoint = await run('bandwidth-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-bandwidth-entrypoint.ts']);
     passed = entrypoint.ok; bandwidthEntrypointOutput = entrypoint.output;
   }
-  if (passed && ['g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const entrypoint = await run('admin-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-admin-entrypoint.ts']);
     passed = entrypoint.ok; adminEntrypointOutput = entrypoint.output;
   }
-  if (passed && ['g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const ordinary = await run('maintenance-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-maintenance-entrypoint.ts']);
     passed = ordinary.ok; maintenanceEntrypointOutput = ordinary.output;
     if (passed) {
@@ -108,29 +108,33 @@ try {
       passed = security.ok; securityEntrypointOutput = security.output;
     }
   }
-  if (passed && ['g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const acl = await run('acl-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-acl-entrypoint.ts']);
     passed = acl.ok; aclEntrypointOutput = acl.output;
   }
-  if (passed && ['g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const retirement = await run('retirement-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-file-retirement-entrypoint.ts']);
     passed = retirement.ok; retirementEntrypointOutput = retirement.output;
   }
-  if (passed && ['g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const cleanup = await run('cleanup-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-cleanup-entrypoint.ts']);
     passed = cleanup.ok; cleanupEntrypointOutput = cleanup.output;
   }
-  if (passed && ['g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const wal = await run('wal-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-wal-entrypoint.ts']);
     passed = wal.ok; walEntrypointOutput = wal.output;
   }
-  if (passed && ['g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const logging = await run('runtime-log-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-runtime-log-entrypoint.ts']);
     passed = logging.ok; runtimeLogEntrypointOutput = logging.output;
   }
-  if (passed && ['g5b5c3b', 'g5c2'].includes(stage)) {
+  if (passed && ['g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
     const audit = await run('audit-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-audit-entrypoint.ts']);
     passed = audit.ok; auditEntrypointOutput = audit.output;
+  }
+  if (passed && stage === 'g5c4') {
+    const backup = await run('backup-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-backup-entrypoint.ts']);
+    passed = backup.ok; backupEntrypointOutput = backup.output;
   }
 } catch (error) {
   passed = false; process.stderr.write(`${error.code ?? 'VERIFICATION_FAILED'}\n`);
@@ -209,7 +213,7 @@ if (stage === 'e01d3') {
     || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
 }
-if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const scenarios = ['key-login-upload', 'cross-connection-refused', 'key-revocation-isolation', 'active-revocation-password',
     'active-revocation-other-key', 'publication-before-commit', 'publication-after-commit', 'publication-audit-failure',
     'resume-preparation-revoked', 'real-auth-deadline-expiry'];
@@ -241,7 +245,7 @@ if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
     || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed') passed = false;
 }
-if (['e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const scenarios = ['real-worker-signature', 'real-unlock-event-loop', 'late-unlock-generation', 'real-worker-tls-bidirectional'];
   const find = scenario => keySignerEvidence.find(value => value.scenario === scenario);
   const signature = find('real-worker-signature'), timers = find('real-unlock-event-loop'), late = find('late-unlock-generation'), tls = find('real-worker-tls-bidirectional');
@@ -254,7 +258,7 @@ if (['e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4
     || tls.upload.independentSha256 !== tls.download.independentSha256 || tls.download.receiptAcknowledged !== true
     || tls.staleCallbackRefused !== true || tls.sameKeyFreshUnlockLoggedIn !== true || tls.workersFinally !== 0) passed = false;
 }
-if (['e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const scenarios = ['controller-tls-login-logout', 'late-controller-unlock', 'late-controller-other-user', 'logout-during-signature', 'controller-reconnect'];
   const find = scenario => desktopKeyEvidence.find(value => value.scenario === scenario);
   const login = find('controller-tls-login-logout'), late = find('late-controller-unlock'), other = find('late-controller-other-user'),
@@ -268,7 +272,7 @@ if (['e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4
     || reconnect?.oldConnectionId === reconnect?.newConnectionId || reconnect?.oldGrantRefused !== true
     || reconnect?.requiredExplicitFreshUnlockAndLogin !== true || reconnect?.autoAuthenticated !== false || reconnect?.freshLoginAuthenticated !== true) passed = false;
 }
-if (['e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const value = keyAgentEvidence[0];
   if (keyAgentEvidence.length !== 1 || value?.status !== 'passed' || value?.sameConnectionAuthenticated !== true
     || value?.callerBytesClearedBeforeReply !== true || value?.publicStatusesExcludeSecretsAndPaths !== true
@@ -279,7 +283,7 @@ if (['e03c2b', 'e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b
     || value?.statusMessagesChecked < 20 || !value?.agentNodeVersion || value?.agentNodeVersion !== value?.nodeVersion
     || new Set([value?.normalAgentPid, value?.crashedAgentPid, value?.restartedAgentPid]).size !== 3) passed = false;
 }
-if (['e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   try {
     const gui = JSON.parse(keyGuiContent), afterGui = await fs.readFile(join(root, keyGuiPath));
     desktopKeyGuiEvidence = { path: keyGuiPath, sha256: sha(keyGuiContent), digestUnchangedDuringRun: sha(keyGuiContent) === sha(afterGui),
@@ -314,7 +318,7 @@ if (['e03d', 'e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1
 const bandwidthEvidence = [...testOutput.matchAll(/^# BANDWIDTH_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const bandwidthEntrypointEvidence = [...bandwidthEntrypointOutput.matchAll(/^BANDWIDTH_ENTRYPOINT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 let bandwidthMeasurementEvidence = null;
-if (['e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   try {
     const value = JSON.parse(bandwidthContent), raw = JSON.parse(bandwidthRaw);
     const unchanged = sha(bandwidthContent) === sha(await fs.readFile(join(root, bandwidthPath)))
@@ -349,7 +353,7 @@ if (['e04', 'g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5
 }
 const adminHealthEvidence = [...testOutput.matchAll(/^# ADMIN_HEALTH_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const adminEntrypointEvidence = [...adminEntrypointOutput.matchAll(/^ADMIN_ENTRYPOINT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (['g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['g5a2', 'g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const live = adminHealthEvidence[0], value = adminEntrypointEvidence[0];
   if (adminHealthEvidence.length !== 1 || live?.healthy !== true || live?.tasks !== 4 || live?.directionsMeasured !== 2
     || live?.activeFinally !== 0 || live?.checkpoint.count < 1 || live?.recovery.status !== 'completed'
@@ -369,7 +373,7 @@ const maintenanceSecurityEvidence = [...testOutput.matchAll(/^# MAINTENANCE_SECU
 const securityReceiptEvidence = [...testOutput.matchAll(/^# SECURITY_RECEIPT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const maintenanceEntrypointEvidence = [...maintenanceEntrypointOutput.matchAll(/^G5B2_PRODUCTION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const securityEntrypointEvidence = [...securityEntrypointOutput.matchAll(/^G5B3B_PRODUCTION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (['g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const live = maintenanceSecurityEvidence[0], receipt = securityReceiptEvidence[0];
   const ordinary = maintenanceEntrypointEvidence[0], security = securityEntrypointEvidence[0], value = security?.observed;
   if (maintenanceSecurityEvidence.length !== 1 || live?.scenario !== 'queued-disable-four-live-tasks'
@@ -394,7 +398,7 @@ if (['g5b3b', 'g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b',
 }
 const aclMaintenanceEvidence = [...testOutput.matchAll(/^# ACL_MAINTENANCE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const aclEntrypointEvidence = [...aclEntrypointOutput.matchAll(/^G5B3C_PRODUCTION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (['g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const scenarios = ['file-revocation-isolation', 'directory-revocation-isolation', 'late-begin',
     'publication-before-commit', 'publication-after-commit', 'publication-audit-failure', 'resume-preparation'];
   const find = scenario => aclMaintenanceEvidence.find(value => value.scenario === scenario);
@@ -422,7 +426,7 @@ if (['g5b3c', 'g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].
     || value?.allProcessExitsConfirmed !== true || value?.socketRemoved !== true) passed = false;
 }
 const fileRetirementPersistenceEvidence = [...testOutput.matchAll(/^# FILE_RETIREMENT_PERSISTENCE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (['g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const value = fileRetirementPersistenceEvidence[0]?.observed;
   if (fileRetirementPersistenceEvidence.length !== 1 || value?.accounting.chargedBeforeDeletion !== '19'
     || value?.accounting.releasedAfterDeletion !== '19' || value?.accounting.duplicateReleasedBytes !== '0'
@@ -446,7 +450,7 @@ if (['g5b4a', 'g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(
 }
 const fileRetirementOnlineEvidence = [...testOutput.matchAll(/^# FILE_RETIREMENT_ONLINE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const retirementEntrypointEvidence = [...retirementEntrypointOutput.matchAll(/^G5B4B_PRODUCTION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (['g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['g5b4b', 'g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const scenarios = ['cross-user-isolation', 'directory-mode', 'extra-link', 'unlink', 'directory-sync', 'request-audit-failure',
     'late-begin', 'late-list', 'resume-before-prepare', 'resume-after-prepare', 'resume-before-reset', 'download-close-failure',
     'late-upload-release', 'staging-cleanup-debt', 'completion-audit-failure', 'final-download-dispatch', 'resume-close-failure'];
@@ -481,7 +485,7 @@ const taskMaintenanceEvidence = [...testOutput.matchAll(/^# TASK_MAINTENANCE_EVI
 const cleanupScheduleEvidence = [...testOutput.matchAll(/^# CLEANUP_SCHEDULE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const cleanupOnlineEvidence = [...testOutput.matchAll(/^# CLEANUP_ONLINE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const cleanupEntrypointEvidence = [...cleanupEntrypointOutput.matchAll(/^G5B5B_PRODUCTION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (['g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const history = name => taskHistoryEvidence.find(value => value.scenario === name), maintenance = name => taskMaintenanceEvidence.find(value => value.scenario === name);
   const online = name => cleanupOnlineEvidence.find(value => value.scenario === name), schedule = cleanupScheduleEvidence[0];
   const scenarios = ['retired-source-three-links', 'mixed-online', 'combined-budget', 'maintenance-lane', 'unlink-close-failure'];
@@ -515,7 +519,7 @@ if (['g5b5b', 'g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
 }
 const walBudgetEvidence = [...testOutput.matchAll(/^# WAL_BUDGET_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const walEntrypointEvidence = [...walEntrypointOutput.matchAll(/^G5B5C1_PRODUCTION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (['g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const scenarios = ['real-pressure', 'durable-restart', 'schedule'], find = name => walBudgetEvidence.find(value => value.scenario === name);
   const pressure = find('real-pressure'), restart = find('durable-restart'), schedule = find('schedule');
   const production = walEntrypointEvidence[0], value = production?.observed;
@@ -544,7 +548,7 @@ if (['g5b5c1', 'g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
 }
 const runtimeLogEvidence = [...testOutput.matchAll(/^# RUNTIME_LOG_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const runtimeLogEntrypointEvidence = [...runtimeLogEntrypointOutput.matchAll(/^G5B5C2_PRODUCTION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (['g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
+if (['g5b5c2', 'g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const scenarios = ['real-rotation', 'rate-merge', 'bounded-queue', 'io-recovery'], find = name => runtimeLogEvidence.find(value => value.scenario === name);
   const rotation = find('real-rotation'), merge = find('rate-merge'), queue = find('bounded-queue'), io = find('io-recovery');
   const production = runtimeLogEntrypointEvidence[0], value = production?.observed;
@@ -570,7 +574,7 @@ if (['g5b5c2', 'g5b5c3b', 'g5c2'].includes(stage)) {
 const auditArchiveEvidence = [...testOutput.matchAll(/^# AUDIT_ARCHIVE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const auditBudgetEvidence = [...testOutput.matchAll(/^# AUDIT_BUDGET_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const auditEntrypointEvidence = [...auditEntrypointOutput.matchAll(/^G5B5C3B_PRODUCTION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (['g5b5c3b', 'g5c2'].includes(stage)) {
+if (['g5b5c3b', 'g5c2', 'g5c4'].includes(stage)) {
   const archiveScenarios = ['bounded-export', 'seven-days', 'crash-published', 'crash-deleted', 'replace-pending', 'create-final', 'real-page-budget'];
   const budgetScenarios = ['real-pressure', 'durable-fault', 'post-insert-hard-budget', 'archive-fault', 'ordinary-fault-read-isolation', 'bounded-old-collection', 'schedule'];
   const find = name => auditBudgetEvidence.find(value => value.scenario === name);
@@ -615,7 +619,7 @@ if (['g5b5c3b', 'g5c2'].includes(stage)) {
 }
 const snapshotFoundationEvidence = [...testOutput.matchAll(/^# SNAPSHOT_FOUNDATION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const onlineBackupEvidence = [...testOutput.matchAll(/^# ONLINE_BACKUP_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-if (stage === 'g5c2') {
+if (['g5c2', 'g5c4'].includes(stage)) {
   const snapshots = ['consistent-copy','failed-copy','large-manifest','quiescence','source-boundaries','retention','crash','close-uncertain','worker-lifetime'];
   const online = ['four-live-tasks','late-network-handlers','unknown-close','actual-handle-close','late-resume-reset','shutdown-reopen','timeout-shutdown'];
   const live = onlineBackupEvidence.find(value => value.scenario === 'four-live-tasks');
@@ -626,7 +630,36 @@ if (stage === 'g5c2') {
     || live?.earlierReceiptSequence !== 2 || live?.laterWritesRefused !== 7 || live?.independentDigests !== true
     || live?.snapshotIndependentAfterRetirement !== true || live?.authenticatedAgain !== true) passed = false;
 }
-const evidence = { schemaVersion: 24, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+const offlineRestoreEvidence = [...testOutput.matchAll(/^# OFFLINE_RESTORE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const restoreActivationEvidence = [...testOutput.matchAll(/^# RESTORE_ACTIVATION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const backupEntrypointEvidence = [...backupEntrypointOutput.matchAll(/^G5C4_PRODUCTION_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+if (stage === 'g5c4') {
+  const restores = ['safety-replay','new-directory-only','current-ledger-required','pending-intent','snapshot-refusals','audit-failure','crash','close-uncertain','checkpoint-anchor','source-replacement','startup-hold'];
+  const activations = ['explicit-activation','fresh-rechecks','ledger-fence','audit-failure','close-uncertain'];
+  const activation = name => restoreActivationEvidence.find(value => value.scenario === name);
+  const production = backupEntrypointEvidence[0], value = production?.observed;
+  if (counts.tests < 1312 || counts.pass !== counts.tests || checks.length !== 22 || offlineRestoreEvidence.length !== restores.length
+    || restoreActivationEvidence.length !== activations.length || restores.some(name => offlineRestoreEvidence.filter(value => value.scenario === name).length !== 1)
+    || activations.some(name => restoreActivationEvidence.filter(value => value.scenario === name).length !== 1)
+    || activation('explicit-activation')?.verifyDoesNotGrantAdmission !== true || activation('explicit-activation')?.criticalAuditSaved !== true
+    || activation('fresh-rechecks')?.postVerifyCorruptionRefused !== true || activation('fresh-rechecks')?.changedPolicyRefused !== true
+    || activation('ledger-fence')?.advancedAfterCheckRefused !== true || activation('ledger-fence')?.unresolvedIntentRefused !== true
+    || activation('audit-failure')?.auditFailureLatchNotCleared !== true || activation('audit-failure')?.walPressureLatchNotCleared !== true
+    || activation('audit-failure')?.malformedPressureRefused !== true || activation('close-uncertain')?.proofAloneInsufficient !== true
+    || activation('close-uncertain')?.actualCloseAndWorkerExitJoined !== true || activation('close-uncertain')?.pendingHoldPreserved !== true
+    || backupEntrypointEvidence.length !== 1 || production?.status !== 'passed' || value?.fixedCliRuns !== 41
+    || !Number.isSafeInteger(value?.backupStatusPolls) || value?.backupStatusPolls < 1 || value?.backupStatusPolls > 1000
+    || value?.cliRuns !== value?.fixedCliRuns + value?.backupStatusPolls || value?.builtServerRuns !== 6
+    || value?.actualFourTlsTasks !== 4 || value?.savedOffsets?.length !== 4 || value?.savedOffsets?.some(offset => offset <= 0)
+    || value?.datasetObjectBytes !== 8388731 || value?.snapshotCheckpointSequence !== 10 || value?.currentReplaySequence !== 20 || value?.finalReceiptSequence !== 22
+    || ['disabledThenEnabledStillDenied','oldAndPostSnapshotPasswordRefused','revokedKeyRefused','tightenedAclWriteRefused',
+      'snapshotIndependentAfterRetirement','candidateHeldBeforeSamples','liveLedgerRefused','allPayloadsAndPolicyVerified',
+      'isolatedTrialFourResumesCompleted','independentObjectAndDownloadDigests','downloadReceiptsAcknowledged',
+      'corruptedPartialManifestLinkWrongLedgerAndExistingTargetRefused','currentExternalIdentityPreserved','oldCaRefusedAfterLeafChange',
+      'currentCrlRevocationRefused','oldReceiptIdentityRefusedAfterLeafChange','explicitCandidateSwitchAfterSamples',
+      'activatedRestartAllowsLaterReceipts','finalHealth','allProcessesExited','socketsRemoved'].some(name => value?.[name] !== true)) passed = false;
+}
+const evidence = { schemaVersion: 25, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
@@ -634,8 +667,10 @@ const evidence = { schemaVersion: 24, stage, startedAt, finishedAt: new Date().t
   desktopKeyGuiEvidence, keyEntrypointEvidence, bandwidthEvidence, bandwidthMeasurementEvidence, bandwidthEntrypointEvidence,
   adminHealthEvidence, adminEntrypointEvidence, maintenanceSecurityEvidence, securityReceiptEvidence, maintenanceEntrypointEvidence, securityEntrypointEvidence, aclMaintenanceEvidence, aclEntrypointEvidence, fileRetirementPersistenceEvidence,
   fileRetirementOnlineEvidence, retirementEntrypointEvidence, taskHistoryEvidence, taskMaintenanceEvidence, cleanupScheduleEvidence, cleanupOnlineEvidence, cleanupEntrypointEvidence, walBudgetEvidence, walEntrypointEvidence, runtimeLogEvidence, runtimeLogEntrypointEvidence, auditArchiveEvidence, auditBudgetEvidence, auditEntrypointEvidence,
-  snapshotFoundationEvidence, onlineBackupEvidence,
-  scope: stage === 'g5c2'
+  snapshotFoundationEvidence, onlineBackupEvidence, offlineRestoreEvidence, restoreActivationEvidence, backupEntrypointEvidence,
+  scope: stage === 'g5c4'
+    ? 'Frozen G5-C4 explicit restore verification/activation and actual built backup/recovery CLI, retaining every P0/P1 and G5 regression, historical native record and production entrypoint. Current independent safety ledger and TLS identity remain external; restores only acquire a new directory and replay conservative safety facts. Verification and activation independently reread all payloads, metadata policy, ACL references and current checkpoint. Pending activation remains durable until every owner close is confirmed; an activation proof alone cannot open admission. Audit and WAL latches are preserved. A held candidate stays closed while a separate restored trial proves real authentication refusals, four nonzero TLS resumptions and independent disk/receipt hashes; a changed-leaf trial proves current CA/CRL and old resume identity refusal. Only then is the candidate explicitly activated and health/download/later-receipt restart observed. Reference dataset sizes and actual timings are recorded, with no arbitrary-size guarantee. Final image is prepared but not rebuilt in this gate. Two-hour mixed runtime, real ten-minute cleanup tick and final isolated image/report/video remain unfinished. Final submission directory/ZIP waits for user acceptance.'
+    : stage === 'g5c2'
     ? 'Frozen G5-C2 online backup window and background job, retaining all P0/P1 and G5 regressions and existing built entrypoints. Acceptance reserves the single maintenance lane synchronously; earlier writes and receipts finish, later writes cannot install fences. Public admission and actual network handlers, resume/reset preparation, publication and local handles are joined before exclusive reconciliation and API snapshot. Four real TLS tasks retain nonzero durable checkpoints, reauthenticate and complete with independent hashes after reopening. Snapshot objects remain independent after online retirement. Worker close uncertainty, delayed actual close, deadline and shutdown/reopen races keep denial and join real work. Backup commands accept no paths/SQL/timeout overrides. Container backup volume/build entries are prepared; final image is not rebuilt in this gate. Offline independent-security new-volume recovery and new built backup/restore entrypoint verification remain C3/C4. Two-hour runtime, real ten-minute cleanup tick and final isolated image/report/video remain unfinished. Final submission directory/ZIP waits for user acceptance.'
     : stage === 'g5b5c3b'
     ? 'Frozen G5-B5c3b audit retention/budget with every prior P0/P1 and G5 regression and actual built entrypoint retained. Allocated live audit B-tree pages plus private immutable archives have a 128 MiB cap; ordinary writes stop at 124 MiB with a durable pressure/fault latch. Audits remain in their business transactions and post-insert page growth rolls back the whole critical mutation. Bounded seven-day collection, archive crash reconciliation, independent hashes, permission-expansion preflight and tightening fail-closed paths are verified. Actual built server/CLI waits for a real sixty-second collector tick, preserves old authorized downloads, retains both fault and pressure latches across service restarts and requires audited explicit recovery before real upload resume. Size and aged timestamp fixtures are explicit, not seven elapsed days or two-hour load. Consistent backup/restore, two-hour mixed runtime, real ten-minute cleanup tick and final isolated container/report/video remain unfinished. Final submission directory/ZIP waits for user acceptance.'

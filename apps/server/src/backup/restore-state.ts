@@ -32,7 +32,12 @@ export function restoreHold(header: Pick<RestoreHeader, 'restoreId' | 'snapshotI
   return json({ version: 1, restoreId: header.restoreId, snapshotId: header.snapshotId, snapshotManifestSha256: header.snapshotManifestSha256,
     configurationSha256: header.configurationSha256 });
 }
-export interface RestoreState { header: RestoreHeader; entries: SnapshotEntry[]; manifestSha256: string }
+export interface RestoreState { header: RestoreHeader; entries: SnapshotEntry[]; manifestSha256: string; activated: boolean; activating: boolean }
+export function activationPending(restoreId: string, manifestSha256: string): Buffer { return json({ version: 1, restoreId, manifestSha256 }); }
+export function activationProof(state: Pick<RestoreState, 'header' | 'manifestSha256'>, checkedAtMs: number): Buffer {
+  return json({ version: 1, restoreId: state.header.restoreId, manifestSha256: state.manifestSha256,
+    configurationSha256: state.header.configurationSha256, securityCheckpoint: state.header.securityCheckpoint, checkedAtMs });
+}
 function decode(bytes: Buffer): { header: RestoreHeader; entries: SnapshotEntry[] } {
   if (!bytes.length || bytes.at(-1) !== 10) invalid(); const lines = bytes.toString('utf8').split('\n'); lines.pop();
   if (lines.length < 3 || lines.length > SNAPSHOT_MAX_FILES + 1 || lines.some(line => Buffer.byteLength(line) > 1024)) invalid();
@@ -64,13 +69,21 @@ export function readRestoreState(config: ServerConfig): RestoreState | null {
   try { tree = new PrivateTree(config.dataDir); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
   try {
     const names = tree.names(), present = restoreNames.filter(name => names.includes(name));
-    if (!present.length) return null;
+    if (!present.length && !names.includes('restore-activated.json') && !names.includes('restore-activating.json')) return null;
     if (present.length !== restoreNames.length) throw new BackupError('RESTORE_INCOMPLETE');
     const bytes = tree.read('restore-manifest.jsonl', SNAPSHOT_MANIFEST_BYTES), value = decode(bytes), hash = sha256(bytes);
     if (!tree.read('restore-hold.json', 512).equals(restoreHold(value.header))
       || !tree.read('restore-complete.json', 256).equals(json({ version: 1, restoreId: value.header.restoreId, manifestSha256: hash }))) invalid();
     if (configurationDigest(config) !== value.header.configurationSha256) throw new BackupError('RESTORE_CONFIG_MISMATCH');
-    return { ...value, manifestSha256: hash };
+    const state = { ...value, manifestSha256: hash }, activating = names.includes('restore-activating.json');
+    if (activating && !tree.read('restore-activating.json', 256).equals(activationPending(value.header.restoreId, hash))) invalid();
+    if (names.includes('restore-activated.json')) {
+      const bytes = tree.read('restore-activated.json', 1024), proof = object(parseStrictJson(bytes),
+        ['version', 'restoreId', 'manifestSha256', 'configurationSha256', 'securityCheckpoint', 'checkedAtMs']);
+      if (!bytes.equals(activationProof(state, integer(proof.checkedAtMs, 0, Number.MAX_SAFE_INTEGER)))) invalid();
+      return { ...state, activating, activated: !activating };
+    }
+    return { ...state, activating, activated: false };
   } catch (error) { if (error instanceof BackupError) throw error; return invalid(); }
   finally { tree.close(); }
 }

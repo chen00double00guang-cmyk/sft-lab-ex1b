@@ -7,4 +7,4 @@ await build({ ...common, entryPoints: {
   'database-worker': 'apps/server/src/db/worker.ts', 'hash-worker': 'packages/storage/src/hash-worker.ts',
   'snapshot-worker': 'apps/server/src/backup/worker.ts',
 }, outdir: 'dist/server' });
-await build({ ...common, entryPoints: ['tools/container-health.ts', 'tools/admin.ts'], outdir: 'dist/tools' });
+await build({ ...common, entryPoints: ['tools/container-health.ts', 'tools/admin.ts', 'tools/recovery.ts'], outdir: 'dist/tools' });

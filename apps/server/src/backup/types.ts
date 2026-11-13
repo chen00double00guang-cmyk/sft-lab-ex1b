@@ -22,6 +22,7 @@ export type SnapshotRequest = { root: string } & (
   | { command: 'prune' }
 );
 export interface RestoreRequest { command: 'restore'; root: string; snapshotId: string; config: ServerConfig }
+export type RestoreCheckRequest = { root: string; config: ServerConfig } & ({ command: 'restore.check' } | { command: 'restore.activate' });
 export interface RestoreChanges { intents: number; disabledUsers: number; passwordsDestroyed: number; revokedKeys: number; aclReplacements: number; pendingIntents: number }
 export interface RestoreHeader {
   version: 1; restoreId: string; snapshotId: string; snapshotManifestSha256: string; configurationSha256: string;
@@ -32,6 +33,11 @@ export interface RestoreCompleted {
   restoreId: string; snapshotId: string; files: number; bytes: number; objects: number; uploads: number;
   changes: RestoreChanges; securityCheckpoint: ReceiptCheckpoint; durationMs: number; maintenanceRequired: true;
 }
-export type BackupRequest = SnapshotRequest | RestoreRequest;
+export interface RestoreChecked {
+  restoreId: string; snapshotId: string; files: number; bytes: number; objects: number; uploads: number;
+  users: number; aclRules: number; revokedKeys: number; securityCheckpoint: ReceiptCheckpoint;
+  checkedAtMs: number; durationMs: number; activated: boolean; activationAllowed: boolean;
+}
+export type BackupRequest = SnapshotRequest | RestoreRequest | RestoreCheckRequest;
 export interface SnapshotCreated { snapshot: SnapshotSummary; retention: { pruned: number; blocked: boolean } }
-export type BackupResult = SnapshotCreated | SnapshotSummary | { pruned: number; blocked: boolean } | RestoreCompleted;
+export type BackupResult = SnapshotCreated | SnapshotSummary | { pruned: number; blocked: boolean } | RestoreCompleted | RestoreChecked;
