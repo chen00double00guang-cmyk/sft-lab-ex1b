@@ -56,9 +56,11 @@ await fs.mkdir(join(root, 'docs/验收证据'), { recursive: true });
 const before = await snapshot();
 await fs.writeFile(join(root, `${prefix}-source.json`), `${JSON.stringify(before, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
 const guiPath = stage === 'e02' ? 'docs/验收证据/G4-E02-原生图形并行.json' : 'docs/验收证据/G4-E01D4-原生图形续传.json';
-let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', keyAgentOutput = '', guiContent = null;
+const keyGuiPath = 'docs/验收证据/G4-E03D-原生公钥业务.json';
+let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', keyAgentOutput = '', keyEntrypointOutput = '', guiContent = null, keyGuiContent = null;
 try {
   if (['e01d4', 'e02'].includes(stage)) guiContent = await fs.readFile(join(root, guiPath));
+  if (stage === 'e03d') keyGuiContent = await fs.readFile(join(root, keyGuiPath));
   for (const name of ['typecheck', 'lint', 'build']) {
     if (!(await run(name, 'npm', ['run', name])).ok) { passed = false; break; }
   }
@@ -69,20 +71,24 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b'].includes(stage)) {
+  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
   }
-  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b'].includes(stage)) {
+  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
     passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
     if (passed) {
       const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
       passed = entrypoint.ok; entrypointOutput = entrypoint.output;
     }
   }
-  if (passed && stage === 'e03c2b') {
+  if (passed && ['e03c2b', 'e03d'].includes(stage)) {
     const keyAgent = await run('key-utility-agent', process.execPath, ['--import', 'tsx', 'tools/verify-key-agent.ts']);
     passed = keyAgent.ok; keyAgentOutput = keyAgent.output;
+  }
+  if (passed && stage === 'e03d') {
+    const entrypoint = await run('key-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-key-agent.ts', '--production-server']);
+    passed = entrypoint.ok; keyEntrypointOutput = entrypoint.output;
   }
 } catch (error) {
   passed = false; process.stderr.write(`${error.code ?? 'VERIFICATION_FAILED'}\n`);
@@ -105,7 +111,8 @@ const keyAuthEvidence = [...testOutput.matchAll(/^# KEY_AUTH_EVIDENCE (.+)$/gm)]
 const keySignerEvidence = [...testOutput.matchAll(/^# KEY_SIGNER_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const desktopKeyEvidence = [...testOutput.matchAll(/^# DESKTOP_KEY_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const keyAgentEvidence = [...keyAgentOutput.matchAll(/^KEY_AGENT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-let desktopGuiEvidence = null, desktopParallelGuiEvidence = null;
+const keyEntrypointEvidence = [...keyEntrypointOutput.matchAll(/^KEY_AGENT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+let desktopGuiEvidence = null, desktopParallelGuiEvidence = null, desktopKeyGuiEvidence = null;
 if (stage === 'e01d4') {
   try {
     const gui = JSON.parse(guiContent), afterGui = await fs.readFile(join(root, 'docs/验收证据/G4-E01D4-原生图形续传.json'));
@@ -160,7 +167,7 @@ if (stage === 'e01d3') {
     || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
 }
-if (['e03b', 'e03c1', 'e03c2a', 'e03c2b'].includes(stage)) {
+if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
   const scenarios = ['key-login-upload', 'cross-connection-refused', 'key-revocation-isolation', 'active-revocation-password',
     'active-revocation-other-key', 'publication-before-commit', 'publication-after-commit', 'publication-audit-failure',
     'resume-preparation-revoked', 'real-auth-deadline-expiry'];
@@ -192,7 +199,7 @@ if (['e03b', 'e03c1', 'e03c2a', 'e03c2b'].includes(stage)) {
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
     || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed') passed = false;
 }
-if (['e03c1', 'e03c2a', 'e03c2b'].includes(stage)) {
+if (['e03c1', 'e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
   const scenarios = ['real-worker-signature', 'real-unlock-event-loop', 'late-unlock-generation', 'real-worker-tls-bidirectional'];
   const find = scenario => keySignerEvidence.find(value => value.scenario === scenario);
   const signature = find('real-worker-signature'), timers = find('real-unlock-event-loop'), late = find('late-unlock-generation'), tls = find('real-worker-tls-bidirectional');
@@ -205,7 +212,7 @@ if (['e03c1', 'e03c2a', 'e03c2b'].includes(stage)) {
     || tls.upload.independentSha256 !== tls.download.independentSha256 || tls.download.receiptAcknowledged !== true
     || tls.staleCallbackRefused !== true || tls.sameKeyFreshUnlockLoggedIn !== true || tls.workersFinally !== 0) passed = false;
 }
-if (['e03c2a', 'e03c2b'].includes(stage)) {
+if (['e03c2a', 'e03c2b', 'e03d'].includes(stage)) {
   const scenarios = ['controller-tls-login-logout', 'late-controller-unlock', 'late-controller-other-user', 'logout-during-signature', 'controller-reconnect'];
   const find = scenario => desktopKeyEvidence.find(value => value.scenario === scenario);
   const login = find('controller-tls-login-logout'), late = find('late-controller-unlock'), other = find('late-controller-other-user'),
@@ -219,7 +226,7 @@ if (['e03c2a', 'e03c2b'].includes(stage)) {
     || reconnect?.oldConnectionId === reconnect?.newConnectionId || reconnect?.oldGrantRefused !== true
     || reconnect?.requiredExplicitFreshUnlockAndLogin !== true || reconnect?.autoAuthenticated !== false || reconnect?.freshLoginAuthenticated !== true) passed = false;
 }
-if (stage === 'e03c2b') {
+if (['e03c2b', 'e03d'].includes(stage)) {
   const value = keyAgentEvidence[0];
   if (keyAgentEvidence.length !== 1 || value?.status !== 'passed' || value?.sameConnectionAuthenticated !== true
     || value?.callerBytesClearedBeforeReply !== true || value?.publicStatusesExcludeSecretsAndPaths !== true
@@ -230,12 +237,47 @@ if (stage === 'e03c2b') {
     || value?.statusMessagesChecked < 20 || !value?.agentNodeVersion || value?.agentNodeVersion !== value?.nodeVersion
     || new Set([value?.normalAgentPid, value?.crashedAgentPid, value?.restartedAgentPid]).size !== 3) passed = false;
 }
-const evidence = { schemaVersion: 12, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+if (stage === 'e03d') {
+  try {
+    const gui = JSON.parse(keyGuiContent), afterGui = await fs.readFile(join(root, keyGuiPath));
+    desktopKeyGuiEvidence = { path: keyGuiPath, sha256: sha(keyGuiContent), digestUnchangedDuringRun: sha(keyGuiContent) === sha(afterGui),
+      application: gui.application, userId: gui.userId, keyId: gui.keyId, negativeSelections: gui.negativeSelections,
+      nativeReload: gui.nativeReload, transfers: gui.transfers, logout: gui.logout, agentCrash: gui.agentCrash, revocation: gui.revocation, limitations: gui.limitations };
+    if (gui.status !== 'passed' || !desktopKeyGuiEvidence.digestUnchangedDuringRun || !gui.application.exited || gui.application.exitCode !== 0 || gui.application.signal !== null
+      || gui.negativeSelections.length !== 3 || gui.negativeSelections.some(value => value.authRequests !== 0 || value.dataBytes !== 0)
+      || ['unsafe-key', 'wrong-passphrase', 'wrong-fingerprint'].some(name => !gui.negativeSelections.some(value => value.name === name))
+      || gui.nativeReload.sameConnection !== true || gui.nativeReload.noNewAuthentication !== true || gui.nativeReload.completedTasksPreserved !== true
+      || gui.transfers.length !== 2 || new Set(gui.transfers.map(value => value.direction)).size !== 2
+      || gui.transfers.some(value => value.state !== 'COMPLETED' || value.totalBytes !== 2097275 || value.dataBytes !== value.totalBytes
+        || value.persistedCredentialKeyId !== gui.keyId || value.independentSha256 !== gui.transfers[0].independentSha256)
+      || !/^[a-f0-9]{64}$/.test(gui.transfers[0].independentSha256) || gui.transfers.find(value => value.direction === 'download')?.receiptAcknowledged !== true
+      || gui.logout.disconnected !== true || gui.logout.authenticatedFinally !== 0
+      || gui.agentCrash.signal !== 'SIGKILL' || gui.agentCrash.oldExitConfirmed !== true || gui.agentCrash.oldPid === gui.agentCrash.newPid
+      || gui.agentCrash.authenticatedAfter !== 0 || gui.agentCrash.reconnectedWithoutCredentialReplay !== true
+      || gui.agentCrash.freshNativeSelectionAndUnlockRequired !== true || gui.agentCrash.freshLoginAuthenticated !== true
+      || gui.revocation.persistedStatus !== 'REVOKED' || gui.revocation.oldSessionInvalidated !== true || gui.revocation.freshLoginCode !== 'AUTH_FAILED'
+      || gui.revocation.passwordFallbackRequests !== 0 || gui.revocation.newDataBytes !== 0
+      || Object.entries(gui.nativeObservations).some(([key, value]) => key !== 'tool' && value !== true)) passed = false;
+    const value = keyEntrypointEvidence[0];
+    if (keyEntrypointEvidence.length !== 1 || value?.status !== 'passed' || value?.productionServer !== true
+      || value?.defaultAgentKeyCapability !== true || value?.keyCapabilityArguments !== false || value?.capabilityEnvironmentSwitch !== false
+      || value?.sameConnectionAuthenticated !== true || value?.publicStatusesExcludeSecretsAndPaths !== true || value?.callerBytesClearedBeforeReply !== true
+      || value?.logoutLockedAndDisconnected !== true || value?.crashSignal !== 'SIGKILL' || value?.oldProcessExitConfirmed !== true
+      || value?.restartedLockedAndDisconnected !== true || value?.missingKeyLoginCode !== 'KEY_LOCKED' || value?.automaticAuthentication !== false
+      || value?.allAgentExitsConfirmed !== true || value?.serverExitConfirmed !== true || value?.authenticatedConnections !== 2
+      || value?.authenticatedConnectionsClosedBeforeStop !== true || value?.serverAuthenticatedFinally !== 0
+      || value?.serverExit?.code !== 0 || value?.serverExit?.signal !== null || value?.desktopExit?.code !== 0 || value?.desktopExit?.signal !== null) passed = false;
+  } catch { passed = false; }
+}
+const evidence = { schemaVersion: 13, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
   desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence, keyAuthEvidence, keySignerEvidence, desktopKeyEvidence, keyAgentEvidence,
-  scope: stage === 'e03c2b'
+  desktopKeyGuiEvidence, keyEntrypointEvidence,
+  scope: stage === 'e03d'
+    ? 'Frozen E03 regression retaining the ten TLS security/revocation scenarios, four real-Worker scenarios and five controller lifecycle scenarios. Separately hashed native dialog/GUI evidence covers public-key bidirectional transfer, reload/logout, real Agent SIGKILL, fresh explicit authorization and revoked-key refusal; that native run used the staged switch. New actual built server --config and default utility-Agent runs use no capability switch and confirm fd3-only passphrase supply, normal logout, crash/recreation refusal and all process exits. Existing password/resume/parallel/platform/SQLite/Electron checks are retained. Native rejection wording is fixed and build-checked. E04 and G5 remain unfinished; no final video or delivery is claimed.'
+    : stage === 'e03c2b'
     ? 'Frozen regression of native key-selection capability rules, renderer/preload/main key form wiring and opt-in utility-Agent key authentication. Actual Electron utilityProcess and encrypted-key Workers authenticate over real TLS; a private fd3 pipe supplies the passphrase, sender bytes are cleared immediately, logout locks ownership, and SIGKILL/recreation never restores credentials. The Agent harness uses trusted fixture paths with the same file/grant validation, so it does not claim native dialog/renderer business acceptance. Existing password/resume/parallel, platform, SQLite and Electron lifecycle checks are retained. Native GUI key business and default production key capability remain D; full E03, E04 and G5 remain open.'
     : stage === 'e03c2a'
     ? 'Frozen regression of opt-in AgentSessionController key authentication in Node test processes using real TLS and encrypted-key Workers. Signing capabilities bind profile/connection/process; logout, disconnect, explicit password login, save and close invalidate key ownership. Controlled public-result/signature Promise gates test late completion after real cryptographic work, same-key reload and Alice-to-Bob isolation. Actual TLS close triggers the normal reconnect without credential replay. Existing native Electron lifecycle and production password/resume entrypoints are regressed, but native key grants/GUI, default utility-Agent key capability and full E03 remain unfinished; E04/G5 remain open.'

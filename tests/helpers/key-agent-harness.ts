@@ -41,7 +41,7 @@ class HarnessAgent {
   exitCode: number | undefined;
   readonly replies = new Map<string, ActionResult>();
   constructor(fixture: KeyAgentFixture) {
-    this.child = utilityProcess.fork(fixture.agentEntry, [`--task-index=${fixture.taskIndex}`, '--enable-key-auth'], { serviceName: 'SFT key acceptance Agent', stdio: 'pipe' });
+    this.child = utilityProcess.fork(fixture.agentEntry, [`--task-index=${fixture.taskIndex}`], { serviceName: 'SFT key acceptance Agent', stdio: 'pipe' });
     this.child.stdout?.resume(); this.child.stderr?.resume();
     this.child.on('message', (value: unknown) => {
       if (isAgentStatusMessage(value)) { this.status = value; assert(statuses.length < 256); statuses.push(value); return; }
@@ -115,6 +115,7 @@ try {
   assert(!publicBytes.includes('PRIVATE KEY')); publicBytes.fill(0);
   process.stdout.write(`KEY_AGENT_EVIDENCE ${JSON.stringify({ status: 'passed', scope: 'Actual Electron utilityProcess and encrypted-key Worker over real TLS. Selection uses trusted fixture paths through native grant validation; no native dialog or renderer is exercised.',
     desktopPid: process.pid, electronVersion: process.versions.electron, nodeVersion: process.versions.node, agentNodeVersion: normal.status?.nodeVersion,
+    defaultAgentKeyCapability: true, keyCapabilityArguments: false,
     userId, normalAgentPid: normal.status?.pid, crashedAgentPid: crashedPid, restartedAgentPid: restarted.status?.pid,
     sameConnectionAuthenticated: true, callerBytesClearedBeforeReply: true, publicStatusesExcludeSecretsAndPaths: true,
     logoutLockedAndDisconnected: true, crashSignal: 'SIGKILL', oldProcessExitConfirmed: true, restartedLockedAndDisconnected: true,

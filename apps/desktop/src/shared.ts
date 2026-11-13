@@ -317,7 +317,7 @@ const descriptions: Record<string, string> = {
   ETIMEDOUT: "连接超时，请确认服务器状态。", HEARTBEAT_TIMEOUT: "服务器心跳超时，正在恢复连接。",
   CONNECTION_CLOSED: "连接已断开。", ECONNRESET: "连接被中断，正在恢复连接。",
   PEER_ENDED: "服务器已关闭连接。若登录等待超时，请重新连接后登录。",
-  AUTH_FAILED: "用户名或密码不正确，请重新输入。", AUTH_INVALID: "用户名或密码不正确，请重新输入。",
+  AUTH_FAILED: "身份认证未通过，请核对凭据与账户状态。", AUTH_INVALID: "身份认证未通过，请核对凭据与账户状态。",
   AUTH_TIMEOUT: "登录等待已超时，请重新连接后登录。", AUTH_UNAVAILABLE: "身份服务暂不可用，请联系维护者。",
   SESSION_LIMIT: "账号连接数已达上限，请先退出其他连接。", SERVICE_MAINTENANCE: "服务器正在维护，稍后将尝试重新连接。",
   TLS_TIMEOUT: "服务器安全握手超时，请确认服务状态。", TLS_AUTH_FAILED: "服务器身份校验失败，连接已停止。",

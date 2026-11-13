@@ -74,7 +74,6 @@ const directorySmoke = process.env.SFT_SMOKE === "g2-directory";
 const uploadSmoke = process.env.SFT_SMOKE === "g2-upload";
 const downloadSmoke = process.env.SFT_SMOKE === "g2-download";
 const sessionSmoke = loginSmoke || directorySmoke || uploadSmoke || downloadSmoke;
-const stagedKeyAuth = process.env.SFT_KEY_AUTH_STAGED === "1";
 const smokeMode = runtimeSmoke || sessionSmoke;
 app.setName("SFT 安全文件传输");
 const instanceLock = app.requestSingleInstanceLock();
@@ -834,7 +833,7 @@ async function rendererAssets(): Promise<Map<string, { file: string; type: strin
 
 function startAgent(): void {
   if (agent || shuttingDown) return;
-  const child = utilityProcess.fork(path.join(outputDirectory, "agent.js"), [...(taskIndexRoot ? [`--task-index=${taskIndexRoot}`] : []), ...(stagedKeyAuth ? ["--enable-key-auth"] : [])], {
+  const child = utilityProcess.fork(path.join(outputDirectory, "agent.js"), taskIndexRoot ? [`--task-index=${taskIndexRoot}`] : [], {
     serviceName: "SFT Session Agent",
     stdio: "ignore",
     env: Object.fromEntries(

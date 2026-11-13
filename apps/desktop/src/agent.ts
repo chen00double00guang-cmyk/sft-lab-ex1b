@@ -19,7 +19,7 @@ try {
 } catch (error) { downloadIndexCode = safeCode(error, "TASK_INDEX_UNAVAILABLE"); }
 const controller = new AgentSessionController(() => publishStatus(), { ...(downloadIndex ? { downloadIndex, uploadIndex: downloadIndex } : {}),
   enableResume: true,
-  enableKeyAuth: process.argv.includes("--enable-key-auth"),
+  enableKeyAuth: true,
   ...(downloadIndexCode ? { downloadIndexCode } : {}) });
 
 function publishStatus(): void {
