@@ -182,3 +182,23 @@ export async function migrateTaskResume(db: Database.Database, path: string, exi
     if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
   })();
 }
+
+export async function migrateUserKeys(db: Database.Database, path: string, existingVersionFive: boolean): Promise<void> {
+  if ((db.pragma('user_version', { simple: true }) as number) >= 6) return;
+  if (existingVersionFive) await backupBeforeMigration(db, path, 6);
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE user_keys (
+        id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+        public_key TEXT NOT NULL, fingerprint TEXT NOT NULL UNIQUE CHECK(length(fingerprint)=64),
+        status TEXT NOT NULL CHECK(status IN ('ACTIVE','REVOKED')),
+        created_at_ms INTEGER NOT NULL CHECK(created_at_ms>=0), revoked_at_ms INTEGER,
+        CHECK((status='ACTIVE' AND revoked_at_ms IS NULL) OR (status='REVOKED' AND revoked_at_ms>=created_at_ms))
+      );
+      CREATE INDEX user_key_owner ON user_keys(user_id,created_at_ms,id);
+      ALTER TABLE audit_events ADD COLUMN key_id TEXT;
+      PRAGMA user_version=6;
+    `);
+    if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
+  })();
+}

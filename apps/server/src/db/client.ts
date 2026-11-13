@@ -7,7 +7,7 @@ interface Pending {
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
-const criticalCommands = new Set<DbCommand>(['users.setEnabled', 'users.setPassword', 'acl.replace', 'tasks.cancel', 'tasks.terminate',
+const criticalCommands = new Set<DbCommand>(['users.setEnabled', 'users.setPassword', 'keys.revoke', 'acl.replace', 'tasks.cancel', 'tasks.terminate',
   'tasks.recoveryFail', 'tasks.pauseBegin', 'tasks.suspend', 'tasks.resetCommit', 'tasks.expireUnfinished', 'tasks.cleanupComplete', 'close']);
 
 /** Only this transport crosses the main-thread/database-Worker boundary. */

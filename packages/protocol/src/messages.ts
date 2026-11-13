@@ -28,6 +28,15 @@ export type AuthPasswordResponseMetadata = SuccessMetadata & {
   roots: Array<{ dirId: string; name: string }>;
   session: { authMethod: 'password'; maxConnections: number };
 };
+export type AuthKeyBeginRequestMetadata = { username: string; keyId: string };
+export type AuthKeyBeginResponseMetadata = SuccessMetadata & {
+  challengeId: string; userId: string; username: string; keyId: string; fingerprint: string;
+  connectionId: string; nonce: string; expiryUnixSeconds: string;
+};
+export type AuthKeyProofRequestMetadata = { challengeId: string; signature: string };
+export type AuthKeyProofResponseMetadata = Omit<AuthPasswordResponseMetadata, 'session'> & {
+  session: { authMethod: 'ed25519'; keyId: string; fingerprint: string; maxConnections: number };
+};
 export type PingRequestMetadata = { nonce: string };
 export type PingResponseMetadata = SuccessMetadata & PingRequestMetadata;
 export type LogoutRequestMetadata = Record<string, never>;
@@ -42,6 +51,8 @@ type Message<T extends MessageType, M extends JsonObject> = {
 export type G1Request =
   | Message<typeof MessageType.HELLO, HelloRequestMetadata>
   | Message<typeof MessageType.AUTH_PASSWORD, AuthPasswordRequestMetadata>
+  | Message<typeof MessageType.AUTH_KEY_BEGIN, AuthKeyBeginRequestMetadata>
+  | Message<typeof MessageType.AUTH_KEY_PROOF, AuthKeyProofRequestMetadata>
   | Message<typeof MessageType.PING, PingRequestMetadata>
   | Message<typeof MessageType.LOGOUT, LogoutRequestMetadata>
   | Message<typeof MessageType.GOAWAY, GoawayRequestMetadata>;
@@ -50,6 +61,8 @@ export type G1Request =
 export type G1Response =
   | Message<typeof MessageType.HELLO, HelloResponseMetadata>
   | Message<typeof MessageType.AUTH_PASSWORD, AuthPasswordResponseMetadata>
+  | Message<typeof MessageType.AUTH_KEY_BEGIN, AuthKeyBeginResponseMetadata>
+  | Message<typeof MessageType.AUTH_KEY_PROOF, AuthKeyProofResponseMetadata>
   | Message<typeof MessageType.PING, PingResponseMetadata>
   | Message<typeof MessageType.LOGOUT, SuccessMetadata>
   | Message<typeof MessageType.GOAWAY, SuccessMetadata>
@@ -111,6 +124,15 @@ function capabilities(value: unknown): string[] {
 
 function nonce(value: unknown): string {
   if (typeof value !== 'string' || !/^[0-9a-f]{32}$/.test(value)) invalid('nonce');
+  return value;
+}
+
+function hex(value: unknown, field: string, length: number): string {
+  if (typeof value !== 'string' || value.length !== length || !/^[0-9a-f]+$/.test(value)) invalid(field);
+  return value;
+}
+function expiry(value: unknown): string {
+  if (typeof value !== 'string' || !/^[1-9][0-9]{0,19}$/.test(value) || BigInt(value) > MAX_UINT64) invalid('expiryUnixSeconds');
   return value;
 }
 
@@ -179,6 +201,16 @@ export function validateG1Request(frame: Frame, sender: EndpointRole): G1Request
       const value = object(metadata, ['username', 'password']);
       return { type: header.type, header, metadata: { username: username(value.username), password: text(value.password, 'password', 1, 1024) } };
     }
+    case MessageType.AUTH_KEY_BEGIN: {
+      expectedSender(sender, 'client');
+      const value = object(metadata, ['username', 'keyId']);
+      return { type: header.type, header, metadata: { username: username(value.username), keyId: uuid(value.keyId, 'keyId').toLowerCase() } };
+    }
+    case MessageType.AUTH_KEY_PROOF: {
+      expectedSender(sender, 'client');
+      const value = object(metadata, ['challengeId', 'signature']);
+      return { type: header.type, header, metadata: { challengeId: uuid(value.challengeId, 'challengeId').toLowerCase(), signature: hex(value.signature, 'signature', 128) } };
+    }
     case MessageType.PING: {
       const value = object(metadata, ['nonce']);
       return { type: header.type, header, metadata: { nonce: nonce(value.nonce) } };
@@ -222,20 +254,31 @@ export function validateG1Response(frame: Frame, sender: EndpointRole): G1Respon
         heartbeat: { ...G1_HEARTBEAT },
       } };
     }
-    case MessageType.AUTH_PASSWORD: {
+    case MessageType.AUTH_PASSWORD:
+    case MessageType.AUTH_KEY_PROOF: {
       expectedSender(sender, 'server');
       const value = object(metadata, [...successKeys, 'user', 'roots', 'session']);
       const user = object(value.user, ['userId', 'username']);
-      const session = object(value.session, ['authMethod', 'maxConnections']);
-      if (session.authMethod !== 'password' || !Array.isArray(value.roots)) invalid('password session');
+      const key = header.type === MessageType.AUTH_KEY_PROOF;
+      const session = object(value.session, ['authMethod', 'maxConnections', ...(key ? ['keyId', 'fingerprint'] : [])]);
+      if (session.authMethod !== (key ? 'ed25519' : 'password') || !Array.isArray(value.roots) || value.roots.length > 64) invalid('authentication session');
       const roots = value.roots.map(item => {
         const root = object(item, ['dirId', 'name']);
         return { dirId: uuid(root.dirId, 'dirId'), name: text(root.name, 'root name', 1, 255) };
       });
-      return { type: header.type, header, metadata: {
-        ...success(value), user: { userId: uuid(user.userId, 'userId'), username: username(user.username) }, roots,
-        session: { authMethod: 'password', maxConnections: integer(session.maxConnections, 'maxConnections', 1, 2) },
-      } };
+      const common = { ...success(value), user: { userId: uuid(user.userId, 'userId'), username: username(user.username) }, roots };
+      const maxConnections = integer(session.maxConnections, 'maxConnections', 1, 2);
+      if (header.type === MessageType.AUTH_KEY_PROOF) return { type: header.type, header, metadata: { ...common,
+        session: { authMethod: 'ed25519', keyId: uuid(session.keyId, 'keyId').toLowerCase(), fingerprint: hex(session.fingerprint, 'fingerprint', 64), maxConnections } } };
+      return { type: header.type, header, metadata: { ...common, session: { authMethod: 'password', maxConnections } } };
+    }
+    case MessageType.AUTH_KEY_BEGIN: {
+      expectedSender(sender, 'server');
+      const value = object(metadata, [...successKeys, 'challengeId', 'userId', 'username', 'keyId', 'fingerprint', 'connectionId', 'nonce', 'expiryUnixSeconds']);
+      return { type: header.type, header, metadata: { ...success(value), challengeId: uuid(value.challengeId, 'challengeId').toLowerCase(),
+        userId: uuid(value.userId, 'userId').toLowerCase(), username: username(value.username), keyId: uuid(value.keyId, 'keyId').toLowerCase(),
+        fingerprint: hex(value.fingerprint, 'fingerprint', 64), connectionId: uuid(value.connectionId, 'connectionId').toLowerCase(),
+        nonce: hex(value.nonce, 'nonce', 64), expiryUnixSeconds: expiry(value.expiryUnixSeconds) } };
     }
     case MessageType.PING: {
       const value = object(metadata, [...successKeys, 'nonce']);

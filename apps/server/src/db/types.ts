@@ -23,13 +23,17 @@ export interface PasswordRecord extends PublicUser {
   credential: PasswordCredential;
 }
 
-export interface Principal {
+interface PrincipalBase {
   userId: string;
   username: string;
   authVersion: number;
   aclVersion: number;
-  authMethod: 'password';
 }
+export type Principal = PrincipalBase & ({ authMethod: 'password' } | { authMethod: 'ed25519'; keyId: string; fingerprint: string });
+export interface RegisteredKey {
+  keyId: string; userId: string; fingerprint: string; status: 'ACTIVE' | 'REVOKED'; createdAtMs: number; revokedAtMs: number | null;
+}
+export interface KeyRecord { user: PublicUser; key: RegisteredKey; publicKey: string }
 
 export interface CatalogActor { userId: string; expectedAuthVersion: number }
 export interface CatalogDirectory { dirId: string; parentId: string | null; name: string }
@@ -90,6 +94,11 @@ export interface DbCommands {
   'auth.lookupPassword': { input: { username: string }; output: PasswordRecord | null };
   'auth.confirmPassword': { input: { userId: string; expectedAuthVersion: number; attemptId: string; connectionId: string }; output: Principal | null };
   'auth.recordFailure': { input: { attemptId: string; connectionId: string }; output: null };
+  'keys.register': { input: { userId: string; publicKey: string }; output: RegisteredKey };
+  'keys.list': { input: { userId: string }; output: RegisteredKey[] };
+  'keys.revoke': { input: { userId: string; keyId: string }; output: RegisteredKey };
+  'auth.lookupKey': { input: { username: string; keyId: string }; output: KeyRecord | null };
+  'auth.confirmKey': { input: { userId: string; keyId: string; fingerprint: string; expectedAuthVersion: number; attemptId: string; connectionId: string }; output: Principal | null };
   'directories.create': { input: { parentId: string | null; name: string }; output: CatalogDirectory };
   'acl.replace': { input: { userId: string; rules: AccessRule[]; expectedAclVersion?: number }; output: PublicUser };
   'catalog.roots': { input: CatalogActor; output: CatalogRoots };

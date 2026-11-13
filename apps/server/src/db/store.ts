@@ -2,17 +2,24 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { DatabaseError, type DbCommands, type DbRequest, type PasswordCredential, type PasswordRecord, type PublicUser } from './types.js';
+import { DatabaseError, type DbCommands, type DbRequest, type PasswordCredential, type PasswordRecord, type PublicUser, type RegisteredKey } from './types.js';
 import { CatalogStore } from './catalog.js';
-import { migrateCatalog, migrateTasks, migrateTaskCompletion, migrateTaskResume } from './migrations.js';
+import { migrateCatalog, migrateTasks, migrateTaskCompletion, migrateTaskResume, migrateUserKeys } from './migrations.js';
 import { TaskStore } from './tasks.js';
 import { identifier, integer, object } from './validation.js';
 import { resolveResources, type ResourceOverrides } from '../../../../packages/domain/src/resources.js';
+import { readEd25519PublicKey } from '../../../../packages/security/src/key-auth.js';
 
 type UserRow = {
   id: string; username: string; enabled: number; auth_version: number; acl_version: number;
   quota_bytes: number; upload_bps: number; download_bps: number; salt: Buffer; password_hash: Buffer;
 };
+type KeyRow = { id: string; user_id: string; public_key: string; fingerprint: string;
+  status: 'ACTIVE' | 'REVOKED'; created_at_ms: number; revoked_at_ms: number | null };
+function publicKey(row: KeyRow): RegisteredKey {
+  return { keyId: row.id, userId: row.user_id, fingerprint: row.fingerprint, status: row.status,
+    createdAtMs: row.created_at_ms, revokedAtMs: row.revoked_at_ms };
+}
 
 function publicUser(row: UserRow): PublicUser {
   return { userId: row.id, username: row.username, enabled: row.enabled === 1, authVersion: row.auth_version,
@@ -48,6 +55,7 @@ export class MetadataStore {
       await migrateTasks(store.db, databasePath, store.originalVersion === 2);
       await migrateTaskCompletion(store.db, databasePath, store.originalVersion === 3);
       await migrateTaskResume(store.db, databasePath, store.originalVersion === 4);
+      await migrateUserKeys(store.db, databasePath, store.originalVersion === 5);
       store.catalog = new CatalogStore(store.db, (event, userId, code) => store.audit(event, userId, code),
         userId => store.tasks.invalidateUser(userId, 'ACCESS_DENIED', true));
       store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code), resources);
@@ -73,7 +81,7 @@ export class MetadataStore {
       db.pragma('synchronous=FULL');
       db.pragma('busy_timeout=2000');
       const version = db.pragma('user_version', { simple: true });
-      if (version !== 0 && version !== 1 && version !== 2 && version !== 3 && version !== 4 && version !== 5) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
+      if (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > 6) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
       this.originalVersion = version;
       if (version === 0) {
         const tables = db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get() as { count: number };
@@ -107,9 +115,9 @@ export class MetadataStore {
     return this.db.prepare('SELECT * FROM users WHERE id=?').get(id) as UserRow | undefined;
   }
 
-  private audit(event: string, userId: string | null, code: string, attemptId: string | null = null, connectionId: string | null = null): void {
-    this.db.prepare('INSERT INTO audit_events(occurred_at,event,user_id,attempt_id,connection_id,code) VALUES(?,?,?,?,?,?)')
-      .run(Date.now(), event, userId, attemptId, connectionId, code);
+  private audit(event: string, userId: string | null, code: string, attemptId: string | null = null, connectionId: string | null = null, keyId: string | null = null): void {
+    this.db.prepare('INSERT INTO audit_events(occurred_at,event,user_id,attempt_id,connection_id,code,key_id) VALUES(?,?,?,?,?,?,?)')
+      .run(Date.now(), event, userId, attemptId, connectionId, code, keyId);
   }
 
   execute(request: DbRequest): unknown {
@@ -119,7 +127,7 @@ export class MetadataStore {
       case 'health': {
         object(input, []);
         const counts = this.db.prepare('SELECT (SELECT COUNT(*) FROM users) AS users,(SELECT COUNT(*) FROM audit_events) AS auditEvents').get() as { users: number; auditEvents: number };
-        return { schemaVersion: 5, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
+        return { schemaVersion: 6, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
       }
       case 'users.create': {
         const data = object(input, ['username', 'credential'], ['quotaBytes', 'uploadBps', 'downloadBps']);
@@ -182,6 +190,60 @@ export class MetadataStore {
         const data = object(input, ['attemptId', 'connectionId']);
         this.audit('AUTH_FAILED', null, 'AUTH_FAILED', identifier(data.attemptId), identifier(data.connectionId));
         return null;
+      }
+      case 'keys.register': {
+        const data = object(input, ['userId', 'publicKey']), userId = identifier(data.userId);
+        let key: ReturnType<typeof readEd25519PublicKey>;
+        try { key = readEd25519PublicKey(data.publicKey); } catch { throw new DatabaseError('DB_BAD_REQUEST'); }
+        return this.db.transaction(() => {
+          if (!this.getUser(userId)) throw new DatabaseError('DB_NOT_FOUND');
+          const counts = this.db.prepare('SELECT COUNT(*) AS total,SUM(CASE WHEN user_id=? THEN 1 ELSE 0 END) AS owned FROM user_keys').get(userId) as { total: number; owned: number | null };
+          if (counts.total >= 4096 || (counts.owned ?? 0) >= 32) throw new DatabaseError('KEY_LIMIT');
+          const keyId = randomUUID(), now = Date.now();
+          this.db.prepare("INSERT INTO user_keys(id,user_id,public_key,fingerprint,status,created_at_ms,revoked_at_ms) VALUES(?,?,?,?,'ACTIVE',?,NULL)")
+            .run(keyId, userId, key.pem, key.fingerprint, now);
+          this.audit('KEY_REGISTERED', userId, 'OK', null, null, keyId);
+          return { keyId, userId, fingerprint: key.fingerprint, status: 'ACTIVE', createdAtMs: now, revokedAtMs: null } satisfies RegisteredKey;
+        }).immediate();
+      }
+      case 'keys.list': {
+        const data = object(input, ['userId']), userId = identifier(data.userId);
+        if (!this.getUser(userId)) throw new DatabaseError('DB_NOT_FOUND');
+        return (this.db.prepare('SELECT * FROM user_keys WHERE user_id=? ORDER BY created_at_ms,id LIMIT 32').all(userId) as KeyRow[]).map(publicKey);
+      }
+      case 'keys.revoke': {
+        const data = object(input, ['userId', 'keyId']), userId = identifier(data.userId), keyId = identifier(data.keyId);
+        return this.db.transaction(() => {
+          const row = this.db.prepare('SELECT * FROM user_keys WHERE id=? AND user_id=?').get(keyId, userId) as KeyRow | undefined;
+          if (!row) throw new DatabaseError('DB_NOT_FOUND');
+          if (row.status === 'REVOKED') return publicKey(row);
+          const now = Math.max(Date.now(), row.created_at_ms);
+          this.db.prepare("UPDATE user_keys SET status='REVOKED',revoked_at_ms=? WHERE id=?").run(now, keyId);
+          this.audit('KEY_REVOKED', userId, 'OK', null, null, keyId);
+          return publicKey({ ...row, status: 'REVOKED', revoked_at_ms: now });
+        }).immediate();
+      }
+      case 'auth.lookupKey': {
+        const data = object(input, ['username', 'keyId']), name = username(data.username, false), keyId = identifier(data.keyId);
+        const user = this.db.prepare('SELECT * FROM users WHERE username=?').get(name) as UserRow | undefined;
+        if (!user) return null;
+        const row = this.db.prepare('SELECT * FROM user_keys WHERE id=? AND user_id=?').get(keyId, user.id) as KeyRow | undefined;
+        return row ? { user: publicUser(user), key: publicKey(row), publicKey: row.public_key } : null;
+      }
+      case 'auth.confirmKey': {
+        const data = object(input, ['userId', 'keyId', 'fingerprint', 'expectedAuthVersion', 'attemptId', 'connectionId']);
+        const id = identifier(data.userId), keyId = identifier(data.keyId), attemptId = identifier(data.attemptId), connectionId = identifier(data.connectionId);
+        const version = integer(data.expectedAuthVersion, 1, Number.MAX_SAFE_INTEGER);
+        if (typeof data.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(data.fingerprint)) throw new DatabaseError('DB_BAD_REQUEST');
+        return this.db.transaction(() => {
+          const user = this.getUser(id), key = this.db.prepare('SELECT * FROM user_keys WHERE id=? AND user_id=?').get(keyId, id) as KeyRow | undefined;
+          if (!user || user.enabled !== 1 || user.auth_version !== version || key?.status !== 'ACTIVE' || key.fingerprint !== data.fingerprint) {
+            this.audit('AUTH_FAILED', id, 'AUTH_FAILED', attemptId, connectionId, keyId); return null;
+          }
+          this.audit('AUTH_CONFIRMED', id, 'OK', attemptId, connectionId, keyId);
+          return { userId: user.id, username: user.username, authVersion: user.auth_version, aclVersion: user.acl_version,
+            authMethod: 'ed25519', keyId, fingerprint: key.fingerprint } satisfies DbCommands['auth.confirmKey']['output'];
+        }).immediate();
       }
       case 'directories.create': return this.catalog.create(input);
       case 'acl.replace': return publicUser(this.getUser(this.catalog.replace(input))!);

@@ -38,7 +38,7 @@ test('DB Worker uses WAL/FULL, persists identities through restart and exposes n
   assert.equal(created.authVersion, 1);
   assert.equal(created.quotaBytes, 8 * 1024 ** 3);
   assert(!('credential' in created));
-  assert.deepEqual(await client.call('health', {}), { schemaVersion: 5, journalMode: 'wal', synchronous: 2, integrity: 'ok', users: 1, auditEvents: 1 });
+  assert.deepEqual(await client.call('health', {}), { schemaVersion: 6, journalMode: 'wal', synchronous: 2, integrity: 'ok', users: 1, auditEvents: 1 });
   await client.close();
   const restarted = clientFor('persistence');
   assert.deepEqual(await restarted.call('users.get', { userId: created.userId }), created);
@@ -71,7 +71,7 @@ test('DB confirmation rechecks disable/reset versions and writes safe audit atom
   const db = new Database(join(root, 'versions/metadata.db'), { readonly: true });
   try {
     const columns = db.pragma('table_info(audit_events)') as { name: string }[];
-    assert.deepEqual(columns.map(column => column.name), ['id', 'occurred_at', 'event', 'user_id', 'attempt_id', 'connection_id', 'code']);
+    assert.deepEqual(columns.map(column => column.name), ['id', 'occurred_at', 'event', 'user_id', 'attempt_id', 'connection_id', 'code', 'key_id']);
     const schema = db.prepare("SELECT sql FROM sqlite_master WHERE name='users'").get() as { sql: string };
     assert.doesNotMatch(schema.sql, /\bpassword\b/);
   } finally { db.close(); }

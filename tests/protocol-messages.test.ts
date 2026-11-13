@@ -280,7 +280,7 @@ test('schema entry points also reject inconsistent locally constructed envelopes
 });
 
 test('known messages outside G1 remain explicitly unsupported', () => {
-  for (const type of [MessageType.LIST, MessageType.AUTH_KEY_BEGIN, MessageType.AUTH_KEY_PROOF, MessageType.TASK_LIST]) {
+  for (const type of [MessageType.LIST, MessageType.TASK_LIST]) {
     assert.throws(() => validateG1Request(frame(type, {}), 'client'), /not supported by G1/);
     assert.throws(() => validateG1Response(frame(type, {}, FrameFlag.RESPONSE, 'server'), 'server'), /not supported by G1/);
   }

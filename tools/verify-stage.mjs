@@ -69,11 +69,11 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && ['e01d3', 'e01d4', 'e02'].includes(stage)) {
+  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
   }
-  if (passed && ['e01d4', 'e02'].includes(stage)) {
+  if (passed && ['e01d4', 'e02', 'e03a'].includes(stage)) {
     passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
     if (passed) {
       const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
@@ -157,7 +157,9 @@ const evidence = { schemaVersion: 8, stage, startedAt, finishedAt: new Date().to
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
   desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence,
-  scope: stage === 'e02'
+  scope: stage === 'e03a'
+    ? 'Frozen regression of E03 foundation: exact challenge signature encoding, strict key message schemas, bounded public-key registry/tombstones and schema 6 migration with private backup. Existing password, transfer, resume, parallel, platform and Electron lifecycle regressions are retained. Key authentication handlers/client/GUI and revocation of live key sessions are not yet implemented or advertised. E03 remains open.'
+    : stage === 'e02'
     ? 'Frozen regression of two executors per desktop direction, independent cancellation/pause/finalization and four-task checkpoint exit. Real TLS evidence shares one user/session/TransferClient/HashPool/TaskIndex. Native four-task GUI record is separately hashed. Platform, SQLite, Electron lifecycle, production entrypoints and E01 regressions run against this frozen source. E03/E04 and G5 remain unfinished.'
     : stage === 'e01d4'
     ? 'Frozen full regression, platform/SQLite/Electron checks, actual single-instance/Agent lifecycle, and actual production server --config plus default desktop Agent negotiation and transfer. Native GUI records are separately hashed and cover nonzero bidirectional resume, active download Agent SIGKILL, native source grants, save-and-quit, reload and four refusal cases. Production resume is enabled; E02/E03/E04 and G5 remain separate unfinished gates.'
