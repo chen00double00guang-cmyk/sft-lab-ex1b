@@ -215,3 +215,24 @@ export async function migrateTaskCredentials(db: Database.Database, path: string
     if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
   })();
 }
+
+export async function migrateFileRetirements(db: Database.Database, path: string, existingVersionSeven: boolean): Promise<void> {
+  if ((db.pragma('user_version', { simple: true }) as number) >= 8) return;
+  if (existingVersionSeven) await backupBeforeMigration(db, path, 8);
+  db.transaction(() => {
+    db.exec(`
+      CREATE TABLE file_retirements (
+        file_id TEXT PRIMARY KEY REFERENCES files(id),
+        requested_at_ms INTEGER NOT NULL CHECK(requested_at_ms>=0), completed_at_ms INTEGER,
+        CHECK(completed_at_ms IS NULL OR completed_at_ms>=requested_at_ms)
+      );
+      CREATE INDEX retirement_debt_page ON file_retirements(requested_at_ms,file_id) WHERE completed_at_ms IS NULL;
+      CREATE INDEX file_inspection_page ON files(committed_at_ms,id);
+      CREATE INDEX transfer_file_state ON transfers(file_id,state) WHERE direction='download';
+      CREATE INDEX transfer_file_cleanup ON transfers(file_id,cleanup_pending) WHERE direction='upload';
+      ALTER TABLE audit_events ADD COLUMN file_id TEXT;
+      PRAGMA user_version=8;
+    `);
+    if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
+  })();
+}

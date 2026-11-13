@@ -25,7 +25,7 @@ function name(value: unknown): string {
   try { return normalizeName(value); } catch { throw new DatabaseError('DB_BAD_REQUEST'); }
 }
 function directory(row: DirectoryRow): CatalogDirectory { return { dirId: row.id, parentId: row.parent_id, name: row.name }; }
-function asFile(row: FileRow): TransferFile {
+export function asFile(row: FileRow): TransferFile {
   try {
     identifier(row.id); identifier(row.dir_id); identifier(row.object_id);
     if (name(row.name) !== row.name || row.name !== row.name_key

@@ -6,8 +6,9 @@ import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/dom
 import { createErrorMetadata, createSuccessMetadata, type ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
 import { EMPTY_SHA256, normalizeName, parseResumeRequestMetadata, type DownloadTaskSnapshot, type ResumeRequestMetadata, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import { CatalogStore } from './catalog.js';
-import { DatabaseError, type CatalogActor, type TaskIdentity, type ResumeEvidence, type ResumeLookupResult, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
+import { DatabaseError, type CatalogActor, type TaskIdentity, type ResumeEvidence, type ResumeLookupResult, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskInspection, type TaskInspectionPage, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
 import { identifier, integer, object as strictObject } from './validation.js';
+import { InspectionCursor } from './inspection-cursor.js';
 
 const TERMINAL = ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'];
 const DAY = 86_400_000;
@@ -73,6 +74,7 @@ function snapshot(row: TaskRow): TaskSnapshot {
 /** Persistent state and quotas; file I/O, sync and scheduling remain coordinator responsibilities. */
 export class TaskStore {
   private readonly cursorKey = randomBytes(32);
+  private readonly inspectionCursors = new InspectionCursor();
   constructor(private readonly db: Database.Database, private readonly catalog: CatalogStore,
     private readonly audit: (event: string, userId: string | null, code: string) => void,
     private readonly resources: Readonly<ResourceLimits> = DEFAULT_RESOURCES) {}
@@ -774,6 +776,30 @@ export class TaskStore {
   invalidateKey(userId: string, keyId: string): void {
     const rows = this.db.prepare(`SELECT * FROM transfers WHERE user_id=? AND auth_key_id=? AND state NOT IN (${terminalSql})`).all(userId, keyId) as TaskRow[];
     for (const row of rows) this.terminateRow(row, 'CANCELLED', failure('CREDENTIAL_REVOKED', '任务所用公钥已撤销。'));
+  }
+
+  /** Same transaction as explicit file retirement; uploads and terminal history survive. */
+  invalidateFile(fileId: string): number {
+    const rows = this.db.prepare(`SELECT * FROM transfers WHERE direction='download' AND file_id=? AND state NOT IN (${terminalSql})`).all(fileId) as TaskRow[];
+    for (const row of rows) this.terminateRow(row, 'FAILED', failure('FILE_RETIRED', '文件已由维护者退役。'));
+    return rows.length;
+  }
+
+  inspect(input: unknown): TaskInspectionPage {
+    const data = object(input, [], ['cursor', 'limit']), limit = integer(data.limit ?? 10, 1, 10);
+    const position = this.inspectionCursors.decode(data.cursor, 'tasks');
+    return this.db.transaction(() => {
+      const rows = this.db.prepare('SELECT * FROM transfers WHERE (created_at_ms,id)>(?,?) ORDER BY created_at_ms,id LIMIT ?')
+        .all(position.time, position.id, limit + 1) as TaskRow[];
+      const tasks: TaskInspection[] = rows.slice(0, limit).map(row => ({ transferId: row.id, userId: row.user_id,
+        direction: row.direction, state: row.state, fileId: row.file_id, dirId: row.dir_id, size: String(row.expected_size),
+        durableOffset: String(row.durable_offset), createdAtMs: row.created_at_ms, updatedAtMs: row.updated_at_ms,
+        expiresAtMs: row.expires_at_ms, cleanupPending: row.cleanup_pending === 1, storageChargeBytes: String(row.storage_charge_bytes),
+        errorCode: row.error_json === null ? null : failureMetadata(JSON.parse(row.error_json)).code }));
+      const last = rows[Math.min(rows.length, limit) - 1];
+      return { tasks, nextCursor: last && rows.length > limit
+        ? this.inspectionCursors.encode('tasks', { time: last.created_at_ms, id: last.id }) : null };
+    })();
   }
 
   private encodeCursor(scope: string, actor: Actor | null, position: Position): string {

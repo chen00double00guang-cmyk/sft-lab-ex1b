@@ -16,3 +16,8 @@ export function page(value: unknown): { afterId?: string; limit: number } {
   const data = fields(value, [], ['afterId', 'limit']);
   return { ...(data.afterId === undefined ? {} : { afterId: id(data.afterId) }), limit: number(data.limit ?? 20, 1, 20) };
 }
+export function inspectionPage(value: unknown): { cursor?: string; limit: number } {
+  const data = fields(value, [], ['cursor', 'limit']);
+  if (data.cursor !== undefined && (typeof data.cursor !== 'string' || data.cursor.length > 512)) throw new AdminError('ADMIN_BAD_INPUT');
+  return { ...(data.cursor === undefined ? {} : { cursor: data.cursor as string }), limit: number(data.limit ?? 10, 1, 10) };
+}

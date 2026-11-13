@@ -6,7 +6,7 @@ import { readEd25519PublicKey } from '../../../../packages/security/src/key-auth
 import type { JsonObject } from '../../../../packages/protocol/src/types.js';
 import { MaintenanceCoordinator, MaintenanceRefusal } from './coordinator.js';
 import { AdminError, type AdminRequest } from './protocol.js';
-import { fields, id, name, number, page, username } from './input.js';
+import { fields, id, inspectionPage, name, number, page, username } from './input.js';
 import type { SecurityReceipts, SecurityChange } from './receipts.js';
 import type { WriteFence } from './coordinator.js';
 import { validateRule, type AccessRule } from '../../../../packages/domain/src/access.js';
@@ -84,13 +84,13 @@ export class MaintenanceOperations {
         return { directories: result.directories.map(directory => ({ ...directory })), nextId: result.nextId };
       }
       case 'tasks.inspect': {
-        const data = fields(input, [], ['cursor', 'limit']);
-        if (data.cursor !== undefined && (typeof data.cursor !== 'string' || data.cursor.length > 512)) throw new AdminError('ADMIN_BAD_INPUT');
-        const result = await this.database.call('tasks.recovery', { limit: number(data.limit ?? 10, 1, 10),
-          ...(data.cursor === undefined ? {} : { cursor: data.cursor as string }) });
-        return { tasks: result.tasks.map(record => ({ transferId: record.task.transferId, userId: record.userId,
-          direction: record.task.direction, state: record.task.state, durableOffset: record.task.durableOffset,
-          size: record.task.size, cleanupPending: record.cleanupPending, errorCode: record.task.error?.code ?? null })), nextCursor: result.nextCursor };
+        const result = await this.database.call('tasks.inspect', inspectionPage(input));
+        return { tasks: result.tasks.map(record => ({ ...record })), nextCursor: result.nextCursor };
+      }
+      case 'files.inspect': {
+        const result = await this.database.call('files.inspect', inspectionPage(input));
+        return { files: result.files.map(record => ({ ...record, file: { ...record.file },
+          retirement: record.retirement ? { ...record.retirement } : null })), nextCursor: result.nextCursor };
       }
       case 'storage.inspect': {
         fields(input, []); const result = await this.database.call('maintenance.inspect', {});

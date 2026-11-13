@@ -54,11 +54,22 @@ test('strict business fields reject unknown paths, credentials and unsafe values
     ['users.create', { username: 'x', password: '' }], ['directories.create', { parentId: null, name: '../bad' }],
     ['users.setQuota', { userId: f.users[0]!.userId, quotaBytes: -1 }],
     ['users.setBandwidth', { userId: f.users[0]!.userId, uploadBps: 65535, downloadBps: 65536 }],
-    ['tasks.inspect', { limit: 11 }], ['tasks.inspect', { cursor: 2 }], ['storage.inspect', { dataDir: '/' }]
+    ['tasks.inspect', { limit: 11 }], ['tasks.inspect', { cursor: 2 }], ['files.inspect', { limit: 11 }],
+    ['files.inspect', { cursor: 2 }], ['files.inspect', { path: '/objects' }], ['storage.inspect', { dataDir: '/' }]
   ];
   for (const [command, input] of bad) await assert.rejects(f.call(command, input), { code: 'ADMIN_BAD_INPUT' });
-  for (const command of ['close', 'auth.lookupPassword', 'tasks.commitUpload', 'users.setEnabled']) await assert.rejects(f.call(command), { code: 'ADMIN_UNKNOWN_COMMAND' });
+  for (const command of ['close', 'auth.lookupPassword', 'tasks.commitUpload', 'users.setEnabled', 'files.retire', 'files.retirementComplete', 'files.retirementDebts']) await assert.rejects(f.call(command), { code: 'ADMIN_UNKNOWN_COMMAND' });
   assert.equal((await f.db.call('health', {})).users, 1); assert.equal(f.operations.writes.stats().maintenance, false);
+});
+test('maintenance inspection includes clean completed history and bounded file/debt summaries over the real socket', async t => {
+  const f = await fixture(); t.after(() => f.close());
+  const history = await f.call('tasks.inspect'), tasks = history.tasks as { transferId: string; state: string; cleanupPending: boolean }[];
+  assert(tasks.some(task => task.transferId === f.seed.transferId && task.state === 'COMPLETED' && !task.cleanupPending));
+  assert.equal((await f.db.call('tasks.recovery', {})).tasks.length, 0);
+  const files = (await f.call('files.inspect')).files as { file: { fileId: string }; status: string; retirement: unknown }[];
+  assert.equal(files.length, 1); assert.equal(files[0]!.file.fileId, f.seed.file!.fileId); assert.equal(files[0]!.status, 'AVAILABLE'); assert.equal(files[0]!.retirement, null);
+  assert.equal(((await f.call('storage.inspect')).files as { retirementPending: number }).retirementPending, 0);
+  assert.equal(f.operations.writes.stats().pending, 0); assert.equal(f.operations.writes.stats().maintenance, false);
 });
 test('public lists have stable bounded pages and never include stored password material', async t => {
   const f = await fixture(); t.after(() => f.close()); const credential = createDummyCredential();

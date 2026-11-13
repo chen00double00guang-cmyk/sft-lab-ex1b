@@ -53,8 +53,13 @@ try {
   assert.equal(queried.uploadBps, 65536); assert.equal(queried.downloadBps, 131072);
   assert.equal((await cli('users.setQuota', { userId: f.users[0]!.userId, quotaBytes: f.size - 1 }, 1)).code, 'QUOTA_IN_USE');
   assert.equal((await cli('maintenance.status')).maintenance, false);
+  const taskHistory = await cli('tasks.inspect'), fileInspection = await cli('files.inspect');
+  assert((taskHistory.tasks as { transferId: string; state: string; cleanupPending: boolean }[])
+    .some(task => task.transferId === f.seed.transferId && task.state === 'COMPLETED' && !task.cleanupPending));
+  assert((fileInspection.files as { file: { fileId: string }; status: string }[])
+    .some(file => file.file.fileId === f.seed.file!.fileId && file.status === 'AVAILABLE'));
   const lists = [await cli('users.list'), await cli('directories.list'), await cli('keys.list', { userId: user.userId }),
-    await cli('tasks.inspect'), await cli('storage.inspect'), await cli('users.usage', { userId: f.users[0]!.userId })];
+    taskHistory, fileInspection, await cli('storage.inspect'), await cli('users.usage', { userId: f.users[0]!.userId })];
   assert(!JSON.stringify([created, lists]).includes(password)); assert(!logs.includes(password));
   const sqlite = new Sqlite(join(f.dataDir, 'metadata/metadata.db'));
   let auditRows = 0;
@@ -75,7 +80,8 @@ try {
       quotaBytes: 2097152, uploadBps: queried.uploadBps, downloadBps: queried.downloadBps, auditRows,
       auditFailureRolledBack: true, maintenance: true, oldSessionDisconnected: true, readIntegrity: 'ok', laterWriteRefused: true,
       passwordAbsentFromPublicResultsAndServerLogs: true, socketRemoved: true, processExitConfirmed: true },
-    scope: 'Actual built server and CLI ordinary maintenance; safety mutations and independent receipts remain separate.' };
+    inspection: { cleanCompletedTaskVisible: true, availableFileVisible: true },
+    scope: 'Actual built server and CLI ordinary maintenance plus complete task/file inspection; online file retirement remains separate.' };
   const path = '.runtime/g5b2-production-evidence.json'; await fs.writeFile(path, JSON.stringify(evidence, null, 2) + '\n', { mode: 0o600 });
   process.stdout.write(`G5B2_PRODUCTION_EVIDENCE ${JSON.stringify(evidence)}\n`);
 } finally {

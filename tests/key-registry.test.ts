@@ -101,9 +101,9 @@ test('schema 5 upgrade preserves existing identities and tasks after a verified 
     size: '17', sha256: 'ab'.repeat(32), resumable: true });
   const beforeUser = await db.call('users.get', { userId: user.userId }); await db.close();
   const sqlite = new Sqlite(path);
-  sqlite.exec('DROP INDEX transfer_credential; ALTER TABLE transfers DROP COLUMN auth_key_id; DROP TABLE user_keys; ALTER TABLE audit_events DROP COLUMN key_id; PRAGMA user_version=5;'); sqlite.close();
+  sqlite.exec('DROP TABLE file_retirements; DROP INDEX file_inspection_page; DROP INDEX transfer_file_state; DROP INDEX transfer_file_cleanup; ALTER TABLE audit_events DROP COLUMN file_id; DROP INDEX transfer_credential; ALTER TABLE transfers DROP COLUMN auth_key_id; DROP TABLE user_keys; ALTER TABLE audit_events DROP COLUMN key_id; PRAGMA user_version=5;'); sqlite.close();
   const next = new DatabaseClient(path, { workerUrl }); t.after(() => next.close());
-  assert.equal((await next.call('health', {})).schemaVersion, 7); assert.deepEqual(await next.call('users.get', { userId: user.userId }), beforeUser);
+  assert.equal((await next.call('health', {})).schemaVersion, 8); assert.deepEqual(await next.call('users.get', { userId: user.userId }), beforeUser);
   assert.deepEqual(await next.call('tasks.get', { userId: user.userId, expectedAuthVersion: 1, transferId: before.task.transferId }), before.task);
   assert.equal((await next.call('tasks.recovery', {})).tasks[0]!.resumable, true);
   assert.equal((await next.call('tasks.usage', { userId: user.userId })).reservedBytes, '17');
@@ -172,9 +172,9 @@ test('a new resume rebinds task credentials before lease installation and schema
   assert(prepared.intent); await db.call('keys.revoke', { userId: user.userId, keyId: key.keyId });
   assert.equal((await db.call('tasks.get', { userId: user.userId, expectedAuthVersion: 1, transferId: task.transferId })).state, 'PREPARING');
   await db.close(); const sqlite = new Sqlite(path);
-  sqlite.exec('DROP INDEX transfer_credential; ALTER TABLE transfers DROP COLUMN auth_key_id; PRAGMA user_version=6;'); sqlite.close();
+  sqlite.exec('DROP TABLE file_retirements; DROP INDEX file_inspection_page; DROP INDEX transfer_file_state; DROP INDEX transfer_file_cleanup; ALTER TABLE audit_events DROP COLUMN file_id; DROP INDEX transfer_credential; ALTER TABLE transfers DROP COLUMN auth_key_id; PRAGMA user_version=6;'); sqlite.close();
   const next = new DatabaseClient(path, { workerUrl }); t.after(() => next.close());
-  assert.equal((await next.call('health', {})).schemaVersion, 7);
+  assert.equal((await next.call('health', {})).schemaVersion, 8);
   assert.equal((await next.call('tasks.get', { userId: user.userId, expectedAuthVersion: 1, transferId: task.transferId })).state, 'PREPARING');
   assert.equal((await next.call('keys.list', { userId: user.userId }))[0]!.status, 'REVOKED');
   const backups = (await fs.readdir(join(path, '..'))).filter(file => file.includes('.pre-v7-') && file.endsWith('.bak'));

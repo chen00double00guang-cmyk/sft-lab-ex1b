@@ -79,6 +79,22 @@ export interface TaskRecoveryRecord {
   storageChargeBytes: string; commitIntent: UploadCommitIntent | null; resumable: boolean; resetIntent: TaskResetIntent | null;
 }
 export interface TaskRecoveryPage { tasks: TaskRecoveryRecord[]; nextCursor: string | null }
+export interface InspectionInput { cursor?: string; limit?: number }
+export interface TaskInspection {
+  transferId: string; userId: string; direction: 'upload' | 'download'; state: TaskSnapshot['state'];
+  fileId: string | null; dirId: string; size: string; durableOffset: string;
+  createdAtMs: number; updatedAtMs: number; expiresAtMs: number;
+  cleanupPending: boolean; storageChargeBytes: string; errorCode: string | null;
+}
+export interface TaskInspectionPage { tasks: TaskInspection[]; nextCursor: string | null }
+export interface FileRetirement { requestedAtMs: number; completedAtMs: number | null }
+export interface FileInspection {
+  file: TransferFile; ownerId: string; status: 'AVAILABLE' | 'UNAVAILABLE' | 'RETIRED'; retirement: FileRetirement | null;
+  /** A committed upload can still retain the object's staging hard link. */
+  stagingTransferId: string | null;
+}
+export interface FileInspectionPage { files: FileInspection[]; nextCursor: string | null }
+export interface FileRetirementEvidence { fileId: string; objectId: string; version: string; size: string; sha256: string }
 export interface TaskUsage {
   usedBytes: string; reservedBytes: string; serviceCommittedBytes: string; serviceReservedBytes: string;
   serviceCleanupBytes: string;
@@ -88,7 +104,7 @@ export interface TaskUsage {
 export interface MaintenanceInspection {
   tasks: { active: number; paused: number; interrupted: number; unfinished: number; cleanup: number };
   storage: { committedBytes: number; reservedBytes: number; cleanupBytes: number; remainingBytes: number };
-  files: { available: number; unavailable: number; retired: number };
+  files: { available: number; unavailable: number; retired: number; retirementPending: number; retirementBytes: number };
 }
 
 export interface DbCommands {
@@ -115,6 +131,13 @@ export interface DbCommands {
   'catalog.roots': { input: CatalogActor; output: CatalogRoots };
   'catalog.list': { input: CatalogActor & { dirId: string; cursor?: string; limit?: number }; output: CatalogPage };
   'catalog.authorize': { input: CatalogActor & { resourceKind: 'directory' | 'file'; resourceId: string; action: Action }; output: CatalogAuthorization };
+  'files.inspect': { input: InspectionInput; output: FileInspectionPage };
+  /** Internal only, after the online coordinator has fenced and drained this file's readers. */
+  'files.retire': { input: { fileId: string }; output: { file: FileInspection; invalidatedDownloads: number } };
+  /** Internal only: successful object unlink and directory sync must precede this evidence. */
+  'files.retirementComplete': { input: FileRetirementEvidence; output: { file: FileInspection; releasedBytes: string } };
+  /** Explicit retirement debts only; UNAVAILABLE alone never authorizes deletion. */
+  'files.retirementDebts': { input: InspectionInput; output: FileInspectionPage };
   'tasks.beginUpload': { input: TaskActor & { clientOperationId: string; dirId: string; name: string; size: string; sha256: string; resumable?: boolean }; output: TaskBeginResult };
   'tasks.beginDownload': { input: TaskActor & { clientOperationId: string; fileId: string; resumable?: boolean }; output: TaskBeginResult };
   'tasks.get': { input: TaskIdentity & { transferId: string }; output: TaskSnapshot };
@@ -152,6 +175,7 @@ export interface DbCommands {
     expectedConnectionId: string | null; expectedResetOperationId: string | null; error: ErrorMetadata }; output: TaskSnapshot };
   'tasks.cleanupComplete': { input: { transferId: string }; output: { releasedBytes: string } };
   'tasks.recovery': { input: { cursor?: string; limit?: number }; output: TaskRecoveryPage };
+  'tasks.inspect': { input: InspectionInput; output: TaskInspectionPage };
   'tasks.usage': { input: { userId: string }; output: TaskUsage };
   close: { input: Record<string, never>; output: null };
 }

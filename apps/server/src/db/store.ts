@@ -4,8 +4,9 @@ import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseError, type DbCommands, type DbRequest, type PasswordCredential, type PasswordRecord, type PublicUser, type RegisteredKey } from './types.js';
 import { CatalogStore } from './catalog.js';
-import { migrateCatalog, migrateTasks, migrateTaskCompletion, migrateTaskResume, migrateUserKeys, migrateTaskCredentials } from './migrations.js';
+import { migrateCatalog, migrateTasks, migrateTaskCompletion, migrateTaskResume, migrateUserKeys, migrateTaskCredentials, migrateFileRetirements } from './migrations.js';
 import { TaskStore } from './tasks.js';
+import { FileStore } from './files.js';
 import { identifier, integer, object } from './validation.js';
 import { resolveResources, type ResourceOverrides } from '../../../../packages/domain/src/resources.js';
 import { readEd25519PublicKey } from '../../../../packages/security/src/key-auth.js';
@@ -45,6 +46,7 @@ export class MetadataStore {
   private readonly originalVersion: number;
   private catalog!: CatalogStore;
   private tasks!: TaskStore;
+  private files!: FileStore;
   private closed = false;
 
   static async open(databasePath: string, inputResources: ResourceOverrides = {}): Promise<MetadataStore> {
@@ -57,9 +59,12 @@ export class MetadataStore {
       await migrateTaskResume(store.db, databasePath, store.originalVersion === 4);
       await migrateUserKeys(store.db, databasePath, store.originalVersion === 5);
       await migrateTaskCredentials(store.db, databasePath, store.originalVersion === 6);
+      await migrateFileRetirements(store.db, databasePath, store.originalVersion === 7);
       store.catalog = new CatalogStore(store.db, (event, userId, code) => store.audit(event, userId, code),
         userId => store.tasks.invalidateUser(userId, 'ACCESS_DENIED', true));
       store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code), resources);
+      store.files = new FileStore(store.db, (event, ownerId, fileId) => store.audit(event, ownerId, 'OK', null, null, null, fileId),
+        fileId => store.tasks.invalidateFile(fileId));
       return store;
     } catch (error) { store.db.close(); throw error; }
   }
@@ -82,7 +87,7 @@ export class MetadataStore {
       db.pragma('synchronous=FULL');
       db.pragma('busy_timeout=2000');
       const version = db.pragma('user_version', { simple: true });
-      if (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > 7) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
+      if (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > 8) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
       this.originalVersion = version;
       if (version === 0) {
         const tables = db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get() as { count: number };
@@ -116,9 +121,10 @@ export class MetadataStore {
     return this.db.prepare('SELECT * FROM users WHERE id=?').get(id) as UserRow | undefined;
   }
 
-  private audit(event: string, userId: string | null, code: string, attemptId: string | null = null, connectionId: string | null = null, keyId: string | null = null): void {
-    this.db.prepare('INSERT INTO audit_events(occurred_at,event,user_id,attempt_id,connection_id,code,key_id) VALUES(?,?,?,?,?,?,?)')
-      .run(Date.now(), event, userId, attemptId, connectionId, code, keyId);
+  private audit(event: string, userId: string | null, code: string, attemptId: string | null = null, connectionId: string | null = null,
+    keyId: string | null = null, fileId: string | null = null): void {
+    this.db.prepare('INSERT INTO audit_events(occurred_at,event,user_id,attempt_id,connection_id,code,key_id,file_id) VALUES(?,?,?,?,?,?,?,?)')
+      .run(Date.now(), event, userId, attemptId, connectionId, code, keyId, fileId);
   }
 
   execute(request: DbRequest): unknown {
@@ -128,7 +134,7 @@ export class MetadataStore {
       case 'health': {
         object(input, []);
         const counts = this.db.prepare('SELECT (SELECT COUNT(*) FROM users) AS users,(SELECT COUNT(*) FROM audit_events) AS auditEvents').get() as { users: number; auditEvents: number };
-        return { schemaVersion: 7, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
+        return { schemaVersion: 8, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
       }
       case 'maintenance.inspect': {
         object(input, []);
@@ -142,8 +148,11 @@ export class MetadataStore {
           (SELECT COALESCE(SUM(expected_size),0) FROM transfers WHERE direction='upload' AND reservation='HELD') AS reservedBytes,
           (SELECT COALESCE(SUM(storage_charge_bytes),0) FROM transfers WHERE cleanup_pending=1 AND reservation='RELEASED') AS cleanupBytes,
           (SELECT COALESCE(SUM(expected_size-durable_offset),0) FROM transfers WHERE direction='upload' AND reservation='HELD') AS remainingBytes`).get() as Record<string, number>;
-        const files = this.db.prepare(`SELECT COALESCE(SUM(status='AVAILABLE'),0) AS available,
-          COALESCE(SUM(status='UNAVAILABLE'),0) AS unavailable, COALESCE(SUM(status='RETIRED'),0) AS retired FROM files`).get() as Record<string, number>;
+        const files = this.db.prepare(`SELECT COALESCE(SUM(f.status='AVAILABLE'),0) AS available,
+          COALESCE(SUM(f.status='UNAVAILABLE'),0) AS unavailable, COALESCE(SUM(f.status='RETIRED'),0) AS retired,
+          COALESCE(SUM(r.file_id IS NOT NULL AND r.completed_at_ms IS NULL),0) AS retirementPending,
+          COALESCE(SUM(CASE WHEN r.file_id IS NOT NULL AND r.completed_at_ms IS NULL THEN CAST(f.size AS INTEGER) ELSE 0 END),0) AS retirementBytes
+          FROM files f LEFT JOIN file_retirements r ON r.file_id=f.id`).get() as Record<string, number>;
         if ([...Object.values(tasks), ...Object.values(storage), ...Object.values(files)].some(value => !Number.isSafeInteger(value) || value < 0)) throw new DatabaseError('DB_CORRUPT');
         return { tasks, storage, files };
       }
@@ -302,6 +311,10 @@ export class MetadataStore {
       case 'catalog.roots': return this.catalog.roots(input);
       case 'catalog.list': return this.catalog.list(input);
       case 'catalog.authorize': return this.catalog.authorize(input);
+      case 'files.inspect': return this.files.inspect(input);
+      case 'files.retire': return this.files.retire(input);
+      case 'files.retirementComplete': return this.files.complete(input);
+      case 'files.retirementDebts': return this.files.inspect(input, true);
       case 'tasks.beginUpload': return this.tasks.begin(input, 'upload');
       case 'tasks.beginDownload': return this.tasks.begin(input, 'download');
       case 'tasks.get': return this.tasks.read(input);
@@ -326,6 +339,7 @@ export class MetadataStore {
       case 'tasks.recoveryFail': return this.tasks.recoveryFail(input);
       case 'tasks.cleanupComplete': return this.tasks.cleanupComplete(input);
       case 'tasks.recovery': return this.tasks.recovery(input);
+      case 'tasks.inspect': return this.tasks.inspect(input);
       case 'tasks.usage': return this.tasks.usage(input);
       case 'close': object(input, []); this.close(); return null;
       default: throw new DatabaseError('DB_BAD_REQUEST');
