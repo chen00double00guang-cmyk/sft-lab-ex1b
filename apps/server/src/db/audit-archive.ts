@@ -75,6 +75,12 @@ function decode(bytes: Buffer, archiveId: string): Archive {
     return { header, rows, digest: footer.sha256 };
   } catch { return unsafe(); }
 }
+/** Pure verification for immutable backup material; does not open or reconcile
+ * live audit storage and never deletes live rows.
+ */
+export function auditArchiveProof(bytes: Buffer, archiveId: string): { records: number; sha256: string } {
+  const value = decode(bytes, identifier(archiveId)); return { records: value.rows.length, sha256: value.digest };
+}
 function privateFile(value: Stats): void {
   if (!value.isFile() || value.isSymbolicLink() || value.uid !== process.getuid?.() || value.nlink !== 1
     || (value.mode & 0o7777) !== 0o600 || value.size > AUDIT_ARCHIVE_BYTES) unsafe();
