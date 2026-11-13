@@ -19,6 +19,7 @@ try {
 } catch (error) { downloadIndexCode = safeCode(error, "TASK_INDEX_UNAVAILABLE"); }
 const controller = new AgentSessionController(() => publishStatus(), { ...(downloadIndex ? { downloadIndex, uploadIndex: downloadIndex } : {}),
   enableResume: true,
+  enableKeyAuth: process.argv.includes("--enable-key-auth"),
   ...(downloadIndexCode ? { downloadIndexCode } : {}) });
 
 function publishStatus(): void {
@@ -52,6 +53,13 @@ async function request(command: AgentRequest): Promise<void> {
         command.password = "";
         await pending; break;
       }
+      case "unlock-key": {
+        const pending = controller.unlockKey(command.key, command.passphrase);
+        if (command.passphrase instanceof Uint8Array) command.passphrase.fill(0);
+        await pending; break;
+      }
+      case "login-key": await controller.loginKey(); break;
+      case "lock-key": await controller.lockKey(); break;
       case "logout": await controller.logout(); break;
       case "disconnect": controller.disconnect(); break;
       case "directory": {

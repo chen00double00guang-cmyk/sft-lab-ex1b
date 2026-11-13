@@ -9,6 +9,7 @@ export const IPC = {
   snapshot: "sft:snapshot", statusChanged: "sft:status-changed", rendererReady: "sft:renderer-ready",
   selectSource: "sft:select-source", selectDestination: "sft:select-destination", releaseSelection: "sft:release-selection",
   importProfile: "sft:import-profile", connect: "sft:connect", loginPassword: "sft:login-password",
+  selectKey: "sft:select-key", unlockKey: "sft:unlock-key", loginKey: "sft:login-key", lockKey: "sft:lock-key",
   logout: "sft:logout", disconnect: "sft:disconnect", smokeBootstrap: "sft:smoke-bootstrap", smokeStep: "sft:smoke-step",
   directory: "sft:directory",
   startUpload: "sft:start-upload", taskCommand: "sft:task-command",
@@ -65,6 +66,7 @@ export function emptySession(code: string | null = null): DesktopSession {
 export interface RuntimeSnapshot {
   schemaVersion: 1; revision: number; stage: "G2"; connection: "not-connected" | "connecting" | "secure";
   profile: ProfileSummary | null; session: DesktopSession;
+  keySelection: KeySelectionSummary | null;
   main: { pid: number; electronVersion: string; nodeVersion: string; chromiumVersion: string; platform: string; arch: string };
   agent: AgentRuntime;
   security: { sandbox: true; contextIsolation: true; nodeIntegration: false; packagedContentOnly: true };
@@ -78,6 +80,11 @@ export interface DesktopKeyAuthentication {
   available: boolean; state: "disabled" | "locked" | "unlocking" | "unlocked" | "locking" | "closed";
   enrollment: Readonly<KeyEnrollment> | null; code: string | null;
 }
+export interface KeySelectionSummary {
+  selectionId: string; enrollment: Readonly<KeyEnrollment>; privateKeyName: string; receiptName: string; expiresAt: string;
+}
+export type KeySelectionResult = { status: "selected"; selection: KeySelectionSummary } | { status: "cancelled" }
+  | Extract<ActionResult, { status: "error" }>;
 export interface UploadInput { selectionId: string; dirId: string; name: string }
 export interface UploadResumeInput { operationId: string; selectionId: string }
 export interface TaskCommand { operationId: string; action: "cancel" | "refresh" | "pause" }
@@ -124,6 +131,8 @@ export interface DesktopApi {
   getSnapshot(): Promise<RuntimeSnapshot>; rendererReady(): Promise<void>;
   importProfile(): Promise<ProfileResult>; connect(selectionId: string): Promise<ActionResult>;
   loginPassword(username: string, password: string): Promise<ActionResult>;
+  selectKey(): Promise<KeySelectionResult>; unlockKey(selectionId: string, passphrase: string): Promise<ActionResult>;
+  loginKey(): Promise<ActionResult>; lockKey(): Promise<ActionResult>;
   logout(): Promise<ActionResult>; disconnect(): Promise<ActionResult>;
   directory(command: DirectoryCommand): Promise<ActionResult>;
   startUpload(input: UploadInput): Promise<UploadResult>; taskCommand(command: TaskCommand): Promise<ActionResult>;
@@ -144,6 +153,8 @@ export interface AgentStatusMessage {
 export type AgentRequest = { version: 1; type: "request"; requestId: string } & (
   | { operation: "connect"; profile: ClientProfile }
   | { operation: "login"; username: string; password: string }
+  | { operation: "unlock-key"; key: AuthorizedKey; passphrase: Uint8Array }
+  | { operation: "login-key" | "lock-key" }
   | { operation: "directory"; command: DirectoryCommand }
   | { operation: "upload"; upload: AuthorizedUpload }
   | { operation: "resume-upload"; upload: AuthorizedUpload }
@@ -169,7 +180,22 @@ export function isAgentStatusMessage(value: unknown): value is AgentStatusMessag
     && !!session.directory && Array.isArray(session.directory.entries) && session.directory.entries.length <= 20
     && Array.isArray(session.directory.breadcrumbs) && session.directory.breadcrumbs.length <= 32
     && typeof session.resumeEnabled === "boolean" && typeof session.uploadAvailable === "boolean" && Array.isArray(session.uploads) && session.uploads.length <= 100
-    && typeof session.downloadAvailable === "boolean" && Array.isArray(session.downloads) && session.downloads.length <= 100;
+    && typeof session.downloadAvailable === "boolean" && Array.isArray(session.downloads) && session.downloads.length <= 100
+    && validKeyAuthentication(session.keyAuthentication);
+}
+export function validKeyAuthentication(value: unknown): value is DesktopKeyAuthentication {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const key = value as Partial<DesktopKeyAuthentication>, fields = ["available", "state", "enrollment", "code"];
+  if (Object.keys(key).length !== fields.length || fields.some(field => !Object.hasOwn(key, field)) || typeof key.available !== "boolean"
+    || !["disabled", "locked", "unlocking", "unlocked", "locking", "closed"].includes(key.state ?? "")
+    || key.code !== null && (typeof key.code !== "string" || !/^[A-Z][A-Z0-9_]{0,63}$/.test(key.code))) return false;
+  if (key.enrollment === null) return true;
+  const receipt = key.enrollment, expected = ["schemaVersion", "algorithm", "username", "userId", "keyId", "fingerprint"];
+  return !!receipt && typeof receipt === "object" && !Array.isArray(receipt) && Object.keys(receipt).length === expected.length && expected.every(field => Object.hasOwn(receipt, field))
+    && receipt.schemaVersion === 1 && receipt.algorithm === "ed25519" && typeof receipt.username === "string" && receipt.username.length >= 1
+    && receipt.username.length <= 64 && new TextEncoder().encode(receipt.username).byteLength <= 64 && !/[\p{C}]/u.test(receipt.username)
+    && [receipt.userId, receipt.keyId].every(id => typeof id === "string" && validDirectoryId(id) && id === id.toLowerCase() && id !== "00000000-0000-0000-0000-000000000000")
+    && typeof receipt.fingerprint === "string" && /^[a-f0-9]{64}$/.test(receipt.fingerprint);
 }
 export function validDownloadInput(value: unknown): value is DownloadInput {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -233,8 +259,13 @@ export function validCredentials(username: unknown, password: unknown): username
       const code = character.charCodeAt(0); return code <= 31 || (code >= 127 && code <= 159);
     });
 }
+export function validKeyPassphrase(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 1024 && new TextEncoder().encode(value).byteLength <= 1024;
+}
 const descriptions: Record<string, string> = {
   KEY_AUTH_DISABLED: "当前连接未提供公钥登录，请核对服务器能力。",
+  KEY_SELECTION_REQUIRED: "请先使用原生对话框选择登记回执与加密私钥。",
+  KEY_SELECTION_EXPIRED: "密钥选择已过期，请在当前连接重新选择。",
   KEY_LOCKED: "请先选择登记回执与加密私钥并解锁。", KEY_BUSY: "密钥操作正在处理，请等待结束。",
   KEY_BAD_INPUT: "请输入非空、至多 1024 字节的私钥口令。", KEY_CLOSED: "密钥已释放，请重新启动应用后解锁。",
   KEY_ABORTED: "密钥操作已取消，请在当前连接重新选择并解锁。", KEY_TIMEOUT: "密钥处理超时，请核对文件后重新解锁。",
@@ -243,7 +274,7 @@ const descriptions: Record<string, string> = {
   KEY_FILE_UNSAFE: "密钥文件的类型、权限或身份不符合要求；私钥须仅允许当前用户读写（0600）。",
   KEY_TOO_LARGE: "密钥材料过大，请选择正确的登记回执或加密私钥。",
   KEY_FORMAT_INVALID: "请选择单个加密 PKCS#8 PEM 私钥文件。", KEY_PARAMETERS_INVALID: "私钥加密参数与登记要求不符，请使用规定的离线生成工具。",
-  KEY_ENROLLMENT_INVALID: "登记回执格式无效，请向维护者核对。", KEY_UNLOCK_FAILED: "无法解锁私钥，请核对口令与文件。",
+  KEY_ENROLLMENT_INVALID: "登记回执格式无效，请向维护者核对。", KEY_UNLOCK_FAILED: "无法解锁私钥，请核对口令并重新选择文件。",
   KEY_TYPE_INVALID: "只支持登记的 Ed25519 私钥。", KEY_FINGERPRINT_MISMATCH: "私钥与登记回执的指纹不一致，请核对所选材料。",
   KEY_BINDING_INVALID: "登录挑战与当前身份或连接不一致，请重新连接并解锁。",
   SOURCE_CHANGED: "重新选择的文件与原任务内容不同。请选回原文件，或取消原任务后从头上传。",

@@ -394,6 +394,11 @@ export class AgentSessionController {
       throw error;
     } finally { if (generation === this.generation) { this.loginPending = false; this.publish(); } }
   }
+  async lockKey(): Promise<void> {
+    if (!this.keys) throw failure("KEY_AUTH_DISABLED");
+    if (this.closed || this.stoppingTransfers || this.loginPending || this.session.snapshot().state !== "awaiting-auth") throw failure("BAD_STATE");
+    await this.keys.lock();
+  }
   disconnect(code = "USER_DISCONNECT"): void {
     void this.keys?.lock().catch(() => undefined);
     this.stoppingTransfers = true;

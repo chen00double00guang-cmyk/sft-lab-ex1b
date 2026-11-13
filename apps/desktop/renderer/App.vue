@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { canRetryDownload } from "../src/download-retry.js";
-import { describeCode, validCredentials, validUploadName, type ActionResult, type DirectoryCommand, type FileSelection, type RuntimeSnapshot,
+import { describeCode, validCredentials, validKeyPassphrase, validUploadName, type ActionResult, type DirectoryCommand, type FileSelection, type RuntimeSnapshot,
   type TaskCommand, type UploadTaskView, type DownloadTaskView, type DownloadCommand } from "../src/shared.js";
 
 const runtime = ref<RuntimeSnapshot | null>(null);
 const username = ref("");
 const password = ref("");
+const keyPassphrase = ref("");
+const authMode = ref<"password" | "key">("password");
 const busy = ref<string | null>(null);
 const message = ref("");
 const hasError = ref(false);
@@ -23,6 +25,8 @@ const now = ref(Date.now());
 let unsubscribe: (() => void) | undefined;
 let clock: ReturnType<typeof setInterval> | undefined;
 const session = computed(() => runtime.value?.session);
+const keyAuthentication = computed(() => session.value?.keyAuthentication);
+const keyEnrollment = computed(() => runtime.value?.keySelection?.enrollment ?? keyAuthentication.value?.enrollment);
 const directory = computed(() => session.value?.directory);
 const directoryLoading = computed(() => directoryBusy.value || directory.value?.state === "loading");
 const canUpload = computed(() => state.value === "authenticated" && runtime.value?.capabilities.upload
@@ -44,7 +48,9 @@ function acceptSnapshot(next: RuntimeSnapshot): void {
     || next.session.state !== "authenticated") {
     directoryMessage.value = ""; uploadMessage.value = ""; downloadMessage.value = ""; source.value = null; uploadName.value = "";
   }
-  if (next.session.state !== "awaiting-auth") password.value = "";
+  if (!runtime.value && (next.keySelection || next.session.keyAuthentication.enrollment)) authMode.value = "key";
+  if (next.session.state !== "awaiting-auth") { password.value = ""; keyPassphrase.value = ""; }
+  if (next.session.connectionId !== runtime.value?.session.connectionId || next.agent.pid !== runtime.value?.agent.pid) keyPassphrase.value = "";
   if (next.session.state === "disconnected" && runtime.value?.session.state !== "disconnected") { message.value = ""; hasError.value = false; }
   if (["disconnected", "connecting"].includes(runtime.value?.session.state ?? "") && next.session.state === "awaiting-auth") { message.value = ""; hasError.value = false; }
   runtime.value = next;
@@ -117,16 +123,45 @@ async function login(): Promise<boolean> {
   secret = "";
   return pending;
 }
+async function setAuthMode(mode: "password" | "key"): Promise<void> {
+  if (busy.value || authMode.value === mode) return;
+  password.value = ""; keyPassphrase.value = ""; const previous = authMode.value; authMode.value = mode;
+  if (previous === "key" && mode === "password" && keyAuthentication.value?.available && window.sftDesktop) {
+    await action("key-lock", () => window.sftDesktop!.lockKey());
+  }
+}
+async function selectKey(): Promise<void> {
+  const api = window.sftDesktop;
+  if (!api || busy.value || state.value !== "awaiting-auth" || !keyAuthentication.value?.available) return;
+  keyPassphrase.value = ""; busy.value = "key-select"; message.value = ""; hasError.value = false;
+  try {
+    const result = await api.selectKey(); acceptSnapshot(await api.getSnapshot());
+    if (result.status === "error") { message.value = result.message; hasError.value = true; }
+  } catch { message.value = "密钥选择未完成，请在当前连接重新选择。"; hasError.value = true; }
+  finally { busy.value = null; }
+}
+async function unlockKey(): Promise<void> {
+  const api = window.sftDesktop, selected = runtime.value?.keySelection;
+  if (!api || !selected || busy.value || state.value !== "awaiting-auth") return;
+  if (!validKeyPassphrase(keyPassphrase.value)) { message.value = describeCode("KEY_BAD_INPUT"); hasError.value = true; return; }
+  let secret = keyPassphrase.value; keyPassphrase.value = "";
+  const pending = action("key-unlock", () => api.unlockKey(selected.selectionId, secret)); secret = ""; await pending;
+}
+async function loginKey(): Promise<void> {
+  const api = window.sftDesktop;
+  if (!api || busy.value || state.value !== "awaiting-auth" || !keyAuthentication.value?.enrollment) return;
+  keyPassphrase.value = ""; await action("key-login", () => api.loginKey());
+}
 async function logout(): Promise<boolean> {
   const api = window.sftDesktop;
   if (!api) return false;
-  password.value = "";
+  password.value = ""; keyPassphrase.value = "";
   return action("logout", () => api.logout());
 }
 async function disconnect(): Promise<void> {
   const api = window.sftDesktop;
   if (!api) return;
-  password.value = "";
+  password.value = ""; keyPassphrase.value = "";
   // Cancellation must remain available while connect/login is pending.
   try {
     const result = await api.disconnect();
@@ -417,7 +452,7 @@ onMounted(async () => {
     void runSmoke();
   } catch { message.value = "无法读取运行状态，请重新加载界面或重启应用。"; hasError.value = true; }
 });
-onBeforeUnmount(() => { password.value = ""; unsubscribe?.(); if (clock) clearInterval(clock); });
+onBeforeUnmount(() => { password.value = ""; keyPassphrase.value = ""; unsubscribe?.(); if (clock) clearInterval(clock); });
 </script>
 
 <template>
@@ -434,7 +469,7 @@ onBeforeUnmount(() => { password.value = ""; unsubscribe?.(); if (clock) clearIn
       <section class="hero" aria-labelledby="page-title"><div class="eyebrow accent">安全连接 · 授权访问</div><h1 id="page-title">{{ headline }}</h1><p>{{ state === 'authenticated' ? '从授权根目录开始浏览，在可写目录中上传文件。任务成功以服务器校验和发布结果为准。' : '导入实验服务器配置，建立经过验证的加密连接，再使用实验账户登录。' }}</p></section>
       <section class="runtime-grid" aria-label="会话状态">
         <article class="status-card"><div class="card-label"><span>服务器连接</span><span :class="['dot', { green: secure, amber: retrying }]"></span></div><strong>{{ secure ? '安全连接' : retrying ? '恢复连接中' : state === 'connecting' ? '验证中' : '未连接' }}</strong><p>{{ secure ? 'TLS 1.3 · 已验证服务器身份' : '连接成功后启用账户登录' }}</p><div class="card-foot">目标 <span>{{ runtime?.profile ? `${runtime.profile.host}:${runtime.profile.port}` : '尚未选择' }}</span></div></article>
-        <article class="status-card"><div class="card-label"><span>账户状态</span><span :class="['dot', { green: state === 'authenticated' }]"></span></div><strong>{{ session?.user?.username ?? (state === 'authenticating' ? '认证中' : '尚未登录') }}</strong><p>{{ state === 'authenticated' ? '已通过服务器密码认证' : session?.requiresLoginAgain ? '连接已恢复，请重新输入密码' : '密码仅用于本次登录' }}</p><div class="card-foot">授权目录 <span>{{ session?.roots.length ?? 0 }} 个</span></div></article>
+        <article class="status-card"><div class="card-label"><span>账户状态</span><span :class="['dot', { green: state === 'authenticated' }]"></span></div><strong>{{ session?.user?.username ?? (state === 'authenticating' ? '认证中' : '尚未登录') }}</strong><p>{{ state === 'authenticated' ? '已通过服务器身份认证' : session?.requiresLoginAgain ? '连接已恢复，请重新验证身份' : '凭据仅用于本次登录' }}</p><div class="card-foot">授权目录 <span>{{ session?.roots.length ?? 0 }} 个</span></div></article>
         <article class="status-card"><div class="card-label"><span>连接进程</span><span :class="['dot', { green: runtime?.agent.state === 'ready', amber: runtime?.agent.state === 'failed' }]"></span></div><strong>{{ agentLabel }}</strong><p>{{ secure ? `心跳：已发送 ${session?.heartbeat?.sent ?? 0} · 已确认 ${session?.heartbeat?.received ?? 0}` : '独立进程维护连接与心跳' }}</p><div class="card-foot">运行时长 <span>{{ runtime?.agent.uptimeSeconds ?? 0 }} 秒</span></div></article>
       </section>
       <section v-if="state === 'authenticated'" class="directory-section" aria-labelledby="directory-title" :aria-busy="directoryLoading">
@@ -488,11 +523,21 @@ onBeforeUnmount(() => { password.value = ""; unsubscribe?.(); if (clock) clearIn
           </article>
           <article class="connection-card">
             <div class="step-heading"><span>02</span><h3>{{ state === 'authenticated' ? '当前账户' : '账户登录' }}</h3></div>
-            <form v-if="state === 'awaiting-auth' || state === 'authenticating'" class="login-form" @submit.prevent="login">
+            <div v-if="state === 'awaiting-auth' || state === 'authenticating'">
+              <div class="auth-methods" role="group" aria-label="登录方式"><button type="button" class="secondary-button" :aria-pressed="authMode === 'password'" :disabled="!!busy" @click="setAuthMode('password')">密码登录</button><button type="button" class="secondary-button" :aria-pressed="authMode === 'key'" :disabled="!!busy || !keyAuthentication?.available" @click="setAuthMode('key')">公钥登录</button></div>
+            <form v-if="authMode === 'password'" class="login-form" @submit.prevent="login">
               <label for="username">用户名</label><input id="username" v-model="username" type="text" autocomplete="username" autocapitalize="none" :spellcheck="false" :disabled="!!busy" maxlength="64" placeholder="输入实验账户" />
               <label for="password">密码</label><input id="password" v-model="password" type="password" autocomplete="off" :disabled="!!busy" maxlength="1024" placeholder="输入账户密码" />
               <div class="button-row"><button type="submit" class="primary-button" :disabled="!!busy || !username || !password">{{ state === 'authenticating' ? '正在登录…' : '安全登录' }}</button><span class="form-note">密码不会保留</span></div>
             </form>
+            <form v-else class="login-form" @submit.prevent="unlockKey">
+              <button type="button" class="secondary-button" :disabled="!!busy || state !== 'awaiting-auth' || !keyAuthentication?.available" @click="selectKey">{{ busy === 'key-select' ? '正在选择…' : '选择登记回执与加密私钥' }}</button>
+              <div v-if="keyEnrollment" class="key-summary"><strong>{{ keyEnrollment.username }}</strong><span>{{ keyAuthentication?.enrollment ? '私钥已解锁' : runtime?.keySelection?.privateKeyName }}</span><span>登记指纹</span><code>{{ keyEnrollment.fingerprint }}</code></div>
+              <template v-if="runtime?.keySelection"><label for="key-passphrase">私钥口令</label><input id="key-passphrase" v-model="keyPassphrase" type="password" autocomplete="off" :disabled="!!busy" maxlength="1024" placeholder="输入本机私钥口令" /><div class="button-row"><button type="submit" class="primary-button" :disabled="!!busy || !keyPassphrase">{{ busy === 'key-unlock' ? '正在解锁…' : '解锁私钥' }}</button><span class="form-note">口令不会保留</span></div></template>
+              <button v-if="keyAuthentication?.enrollment" type="button" class="primary-button" :disabled="!!busy || state !== 'awaiting-auth'" @click="loginKey">{{ state === 'authenticating' ? '正在登录…' : '使用公钥安全登录' }}</button>
+              <p class="helper-text">{{ keyAuthentication?.available ? '注销、断线或退出后释放私钥；重新连接时须重新选择并解锁。' : '当前连接未提供公钥登录，请核对服务器能力或选择密码登录。' }}</p>
+            </form>
+            </div>
             <div v-else-if="state === 'authenticated'" class="account-summary"><div class="account-avatar" aria-hidden="true">{{ session?.user?.username.slice(0, 1).toUpperCase() }}</div><div><strong>{{ session?.user?.username }}</strong><span>服务器认证已通过</span></div><p>可访问的授权根目录</p><div class="root-list"><span v-for="root in session?.roots" :key="root.dirId">{{ root.name }}</span><span v-if="!session?.roots.length">暂无授权目录</span></div><div class="button-row"><button class="secondary-button" :disabled="!!busy" @click="logout">退出登录</button></div></div>
             <div v-else class="login-placeholder"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><strong>{{ state === 'logging-out' ? '正在安全退出' : '先建立安全连接' }}</strong><p>{{ state === 'logging-out' ? '正在通知服务器并释放当前会话。' : '服务器身份验证成功后，这里将显示登录表单。' }}</p></div>
           </article>

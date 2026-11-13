@@ -23,12 +23,16 @@ import { DownloadSmokeTracker } from "./download-smoke.js";
 import { resolveDownloadRetry } from "./download-retry.js";
 import type { TransferFile } from "../../../packages/protocol/src/index.js";
 import { SelectionGrants, sameSelectionScope } from "./selection-grants.js";
+import { KeySelectionGrants, captureKeyFile } from "./key-grants.js";
+import { sameKeyScope } from "./key-controller.js";
+import { readKeyEnrollment } from "../../../packages/security/src/key-material.js";
 import {
   IPC,
   actionError,
   emptySession,
   isAgentStatusMessage,
   validCredentials,
+  validKeyPassphrase,
   validDirectoryCommand,
   validDirectoryId,
   validTaskCommand,
@@ -42,6 +46,9 @@ import {
   type AgentRuntime,
   type AuthorizedUpload,
   type AuthorizedDownload,
+  type AuthorizedKey,
+  type KeySelectionScope,
+  type KeySelectionResult,
   type DownloadCommand,
   type DirectoryCommand,
   type FileSelection,
@@ -67,6 +74,7 @@ const directorySmoke = process.env.SFT_SMOKE === "g2-directory";
 const uploadSmoke = process.env.SFT_SMOKE === "g2-upload";
 const downloadSmoke = process.env.SFT_SMOKE === "g2-download";
 const sessionSmoke = loginSmoke || directorySmoke || uploadSmoke || downloadSmoke;
+const stagedKeyAuth = process.env.SFT_KEY_AUTH_STAGED === "1";
 const smokeMode = runtimeSmoke || sessionSmoke;
 app.setName("SFT 安全文件传输");
 const instanceLock = app.requestSingleInstanceLock();
@@ -113,6 +121,7 @@ let startupTimer: ReturnType<typeof setTimeout> | null = null;
 let smokeTimer: ReturnType<typeof setTimeout> | null = null;
 const restartTimes: number[] = [];
 const selections = new SelectionGrants();
+const keySelections = new KeySelectionGrants();
 const uploadAdmissions = new Set<string>();
 const downloadAdmissions = new Set<string>();
 let quitPromptOpen = false;
@@ -149,6 +158,7 @@ function snapshot(): RuntimeSnapshot {
     connection: currentSession.state === "disconnected" ? "not-connected" : currentSession.state === "connecting" ? "connecting" : "secure",
     profile: profileGrant ? { ...profileGrant.summary } : null,
     session: structuredClone(currentSession),
+    keySelection: keySelections.summary(keySelectionScope()),
     main: {
       pid: process.pid,
       electronVersion: process.versions.electron ?? "unknown",
@@ -241,6 +251,36 @@ function selectionScope(): SelectionScope | null {
   return profileGrant && currentSession.state === "authenticated" && currentSession.user && currentSession.connectionId && agentRuntime.pid
     ? { profileId: profileGrant.profile.id, connectionId: currentSession.connectionId, userId: currentSession.user.userId, agentPid: agentRuntime.pid } : null;
 }
+function keySelectionScope(): KeySelectionScope | null {
+  return profileGrant && currentSession.state === "awaiting-auth" && currentSession.connectionId && currentSession.keyAuthentication.available
+    && agentRuntime.state === "ready" && agentRuntime.pid
+    ? { profileId: profileGrant.profile.id, connectionId: currentSession.connectionId, agentPid: agentRuntime.pid } : null;
+}
+async function chooseKey(): Promise<KeySelectionResult> {
+  const scope = keySelectionScope();
+  if (!window || window.isDestroyed() || shuttingDown || !scope) return actionError("KEY_AUTH_DISABLED");
+  if (dialogOpen || pendingRequests.size > 0) return actionError("BUSY");
+  dialogOpen = true; keySelections.clear();
+  try {
+    if (currentSession.keyAuthentication.state !== "locked") {
+      const result = await requestAgent({ operation: "lock-key" }); if (result.status === "error") return result;
+    }
+    if (!window || window.isDestroyed() || shuttingDown || !sameKeyScope(scope, keySelectionScope())) return { status: "cancelled" };
+    const receipt = await dialog.showOpenDialog(window, { title: "选择维护者交付的公钥登记回执", buttonLabel: "选择回执",
+      filters: [{ name: "登记回执", extensions: ["json"] }], properties: ["openFile", "dontAddToRecent"] });
+    if (receipt.canceled || !receipt.filePaths[0] || shuttingDown || !sameKeyScope(scope, keySelectionScope())) return { status: "cancelled" };
+    const enrollment = await readKeyEnrollment(await captureKeyFile(receipt.filePaths[0], false));
+    if (!window || window.isDestroyed() || shuttingDown || !sameKeyScope(scope, keySelectionScope())) return actionError("SELECTION_SCOPE");
+    const key = await dialog.showOpenDialog(window, { title: "选择本机加密 Ed25519 私钥 · 权限须为 0600", buttonLabel: "选择加密私钥",
+      filters: [{ name: "加密 PKCS#8 私钥", extensions: ["pem", "key"] }], properties: ["openFile", "dontAddToRecent"] });
+    if (key.canceled || !key.filePaths[0] || shuttingDown || !sameKeyScope(scope, keySelectionScope())) return { status: "cancelled" };
+    const selection = await captureKeyFile(key.filePaths[0], true);
+    if (!sameKeyScope(scope, keySelectionScope())) return actionError("SELECTION_SCOPE");
+    return { status: "selected", selection: keySelections.add({ selection, enrollment, scope,
+      privateKeyName: path.basename(key.filePaths[0]), receiptName: path.basename(receipt.filePaths[0]) }) };
+  } catch (error) { return actionError(error); }
+  finally { dialogOpen = false; publishStatus(); }
+}
 async function grantSelectedPath(kind: FileSelection["kind"], selectedPath: string, scope: SelectionScope | null, file?: TransferFile, uploadOperationId?: string): Promise<SelectionResult> {
   if (kind === "destination") {
     if (!file || !scope) return { status: "error", code: "UNAVAILABLE", message: "请先选择当前可读取的文件。" };
@@ -330,7 +370,7 @@ async function acceptProfile(filename: string): Promise<ProfileSummary> {
   if (!canReplaceProfile()) throw Object.assign(new Error("Active connection"), { code: "BAD_STATE" });
   const summary: ProfileSummary = { selectionId: randomUUID(), displayName: profile.displayName, host: profile.host, port: profile.port };
   profileGrant = { profile, summary };
-  selections.clear();
+  selections.clear(); keySelections.clear();
   publishStatus();
   return { ...summary };
 }
@@ -352,6 +392,8 @@ async function importProfile(): Promise<ProfileResult> {
 }
 
 type Operation = { operation: "connect"; profile: ClientProfile } | { operation: "login"; username: string; password: string }
+  | { operation: "unlock-key"; key: AuthorizedKey; passphrase: Uint8Array }
+  | { operation: "login-key" | "lock-key" }
   | { operation: "logout" | "disconnect" } | { operation: "directory"; command: DirectoryCommand }
   | { operation: "upload"; upload: AuthorizedUpload } | { operation: "task"; command: TaskCommand }
   | { operation: "resume-upload"; upload: AuthorizedUpload }
@@ -371,12 +413,15 @@ function requestAgent(operation: Operation): Promise<ActionResult> {
         currentSession = emptySession("OPERATION_TIMEOUT"); agentRuntime = { ...agentRuntime, state: "restarting" }; publishStatus();
         void terminateAgent(child, "REQUEST_TIMEOUT");
       }
-    }, operation.operation === "login" ? 35_000 : operation.operation === "connect" ? 25_000 : 12_000);
+    }, ["login", "unlock-key", "login-key"].includes(operation.operation) ? 35_000 : operation.operation === "connect" ? 25_000 : 12_000);
     pendingRequests.set(requestId, { timer, resolve });
     try { child.postMessage(command); }
     catch {
       clearTimeout(timer); pendingRequests.delete(requestId); resolve(actionError("AGENT_UNAVAILABLE"));
-    } finally { if (command.operation === "login") command.password = ""; if (operation.operation === "login") operation.password = ""; }
+    } finally {
+      if (command.operation === "login") command.password = ""; if (operation.operation === "login") operation.password = "";
+      if (command.operation === "unlock-key") command.passphrase.fill(0); if (operation.operation === "unlock-key") operation.passphrase.fill(0);
+    }
   });
 }
 
@@ -505,6 +550,11 @@ async function verifySmokeDownload(): Promise<void> {
   } finally { await file.close(); }
 }
 
+/** Keep the temporary input string out of the asynchronous request's frame. */
+function takeKeyPassphrase(args: unknown[]): Uint8Array | null {
+  const value = args[1]; args[1] = "";
+  return validKeyPassphrase(value) ? new TextEncoder().encode(value) : null;
+}
 function registerIpc(): void {
   ipcMain.handle(IPC.snapshot, (event, ...args: unknown[]) => {
     validateInvocation(event, args);
@@ -531,10 +581,30 @@ function registerIpc(): void {
     const password = args[1];
     args[1] = "";
     if (typeof password !== "string" || !validCredentials(username, password)) return actionError("INVALID_INPUT");
-    if (currentSession.state !== "awaiting-auth" || pendingRequests.size > 0) return actionError("BAD_STATE");
+    if (dialogOpen || currentSession.state !== "awaiting-auth" || pendingRequests.size > 0) return actionError("BAD_STATE");
+    keySelections.clear(); publishStatus();
     const result = requestAgent({ operation: "login", username, password });
     return result;
   });
+  ipcMain.handle(IPC.selectKey, (event, ...args: unknown[]) => { validateInvocation(event, args); return chooseKey(); });
+  ipcMain.handle(IPC.unlockKey, async (event, ...args: unknown[]) => {
+    validateInvocation(event, args, 2); const selectionId = args[0], passphrase = takeKeyPassphrase(args);
+    try {
+      const scope = keySelectionScope();
+      if (dialogOpen || !scope || pendingRequests.size > 0) return actionError("BAD_STATE");
+      if (!validDirectoryId(selectionId) || !passphrase) return actionError("KEY_BAD_INPUT");
+      const key = keySelections.consume(selectionId, scope); publishStatus();
+      return await requestAgent({ operation: "unlock-key", key, passphrase });
+    } catch (error) { return actionError(error); }
+    finally { passphrase?.fill(0); }
+  });
+  for (const operation of ["login-key", "lock-key"] as const) {
+    ipcMain.handle(operation === "login-key" ? IPC.loginKey : IPC.lockKey, (event, ...args: unknown[]) => {
+      validateInvocation(event, args);
+      if (dialogOpen || !keySelectionScope() || pendingRequests.size > 0) return actionError("BAD_STATE");
+      keySelections.clear(); publishStatus(); return requestAgent({ operation });
+    });
+  }
   for (const operation of ["logout", "disconnect"] as const) {
     ipcMain.handle(IPC[operation], (event, ...args: unknown[]) => {
       validateInvocation(event, args);
@@ -546,7 +616,7 @@ function registerIpc(): void {
         try { downloadSmokeTracker.markLogoutRequested(currentSession); }
         catch { failSmoke("SMOKE_DOWNLOAD_LOGOUT_FAILED", downloadSmokeTracker.diagnostics(currentSession)); return actionError("UNAVAILABLE"); }
       }
-      selections.clear(); return requestAgent({ operation });
+      selections.clear(); keySelections.clear(); publishStatus(); return requestAgent({ operation });
     });
   }
   ipcMain.handle(IPC.startUpload, async (event, ...args: unknown[]) => {
@@ -764,7 +834,7 @@ async function rendererAssets(): Promise<Map<string, { file: string; type: strin
 
 function startAgent(): void {
   if (agent || shuttingDown) return;
-  const child = utilityProcess.fork(path.join(outputDirectory, "agent.js"), taskIndexRoot ? [`--task-index=${taskIndexRoot}`] : [], {
+  const child = utilityProcess.fork(path.join(outputDirectory, "agent.js"), [...(taskIndexRoot ? [`--task-index=${taskIndexRoot}`] : []), ...(stagedKeyAuth ? ["--enable-key-auth"] : [])], {
     serviceName: "SFT Session Agent",
     stdio: "ignore",
     env: Object.fromEntries(
@@ -799,6 +869,7 @@ function startAgent(): void {
     if (!isAgentStatusMessage(message) || message.pid !== child.pid) return;
     if (startupTimer) clearTimeout(startupTimer);
     const beforeScope = selectionScope();
+    const beforeKeyScope = keySelectionScope();
     agentRuntime = {
       state: "ready",
       pid: message.pid,
@@ -810,6 +881,7 @@ function startAgent(): void {
       restartCount: restartTimes.length,
     };
     currentSession = message.session;
+    if (!sameKeyScope(beforeKeyScope, keySelectionScope())) keySelections.clear();
     if (!sameSelectionScope(beforeScope, selectionScope())) { selections.clear(); uploadAdmissions.clear(); downloadAdmissions.clear(); }
     for (const task of currentSession.uploads) uploadAdmissions.delete(task.operationId);
     for (const task of currentSession.downloads) downloadAdmissions.delete(task.operationId);
@@ -836,7 +908,7 @@ function startAgent(): void {
     agent = null;
     rejectPending("AGENT_UNAVAILABLE");
     currentSession = emptySession("AGENT_RESTARTED");
-    selections.clear(); uploadAdmissions.clear(); downloadAdmissions.clear();
+    selections.clear(); keySelections.clear(); uploadAdmissions.clear(); downloadAdmissions.clear();
     if (startupTimer) clearTimeout(startupTimer);
     if (shuttingDown) {
       agentRuntime = { ...agentRuntime, state: "stopped", pid: null };
@@ -863,7 +935,7 @@ async function shutdownAndQuit(): Promise<void> {
   if (restartTimer) clearTimeout(restartTimer);
   if (startupTimer) clearTimeout(startupTimer);
   if (smokeTimer) clearTimeout(smokeTimer);
-  selections.clear();
+  selections.clear(); keySelections.clear();
   profileGrant = null;
   rejectPending("AGENT_UNAVAILABLE");
   const child = agent;

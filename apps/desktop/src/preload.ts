@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import { IPC, actionError, validCredentials, validDirectoryCommand, validDirectoryId, validDownloadInput, validDownloadCommand, validUploadInput, validUploadResumeInput, validTaskCommand, type ActionResult, type DesktopApi, type FileSelection, type ProfileResult, type RuntimeSnapshot, type SelectionResult, type SmokeBootstrap, type UploadResult } from "./shared.js";
+import { IPC, actionError, validCredentials, validKeyPassphrase, validDirectoryCommand, validDirectoryId, validDownloadInput, validDownloadCommand, validUploadInput, validUploadResumeInput, validTaskCommand, type ActionResult, type DesktopApi, type FileSelection, type KeySelectionResult, type ProfileResult, type RuntimeSnapshot, type SelectionResult, type SmokeBootstrap, type UploadResult } from "./shared.js";
 
 const api: DesktopApi = {
   getSnapshot: () => ipcRenderer.invoke(IPC.snapshot) as Promise<RuntimeSnapshot>,
@@ -9,6 +9,13 @@ const api: DesktopApi = {
   loginPassword: (username, password) => validCredentials(username, password)
     ? ipcRenderer.invoke(IPC.loginPassword, username, password) as Promise<ActionResult>
     : Promise.resolve(actionError("INVALID_INPUT")),
+  selectKey: () => ipcRenderer.invoke(IPC.selectKey) as Promise<KeySelectionResult>,
+  unlockKey(selectionId, passphrase) {
+    if (!validDirectoryId(selectionId) || !validKeyPassphrase(passphrase)) return Promise.resolve(actionError("KEY_BAD_INPUT"));
+    return ipcRenderer.invoke(IPC.unlockKey, selectionId, passphrase) as Promise<ActionResult>;
+  },
+  loginKey: () => ipcRenderer.invoke(IPC.loginKey) as Promise<ActionResult>,
+  lockKey: () => ipcRenderer.invoke(IPC.lockKey) as Promise<ActionResult>,
   logout: () => ipcRenderer.invoke(IPC.logout) as Promise<ActionResult>,
   disconnect: () => ipcRenderer.invoke(IPC.disconnect) as Promise<ActionResult>,
   directory: command => validDirectoryCommand(command)
