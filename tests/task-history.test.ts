@@ -167,3 +167,52 @@ test('history pruning rejects unbounded, malformed or externally supplied time/p
   for (const input of invalid) await assert.rejects(f.db.call('tasks.pruneHistory', input as DbCommands['tasks.pruneHistory']['input']), { code: 'DB_BAD_REQUEST' });
   assert.deepEqual(snapshot(f), before);
 });
+
+test('one task maintenance budget combines expiry, charged cleanup debt and history without deleting physical data', async t => {
+  const f = await fixture(t), histories = [];
+  for (let i = 0; i < 23; i++) histories.push(await cancelled(f));
+  const unfinished = [await begin(f), await begin(f)]; await f.advance(RETENTION);
+  const protectedTransferIds = [histories[0]!.task.transferId], seen = new Set<string>();
+  let cursor: string | undefined, examined = 0, pruned = 0, expired = 0, pages = 0;
+  do {
+    const page: DbCommands['tasks.maintenanceBatch']['output'] = await f.db.call('tasks.maintenanceBatch', { limit: 10, protectedTransferIds, ...(cursor ? { cursor } : {}) });
+    assert(page.examined <= 10); assert.equal(page.records.length + page.pruned.tasks, page.examined);
+    examined += page.examined; pruned += page.pruned.tasks; expired += page.expired; pages++;
+    for (const record of page.records) { assert(!seen.has(record.task.transferId)); seen.add(record.task.transferId);
+      assert.equal(record.task.state, 'EXPIRED'); assert.equal(record.cleanupPending, true); assert.equal(record.storageChargeBytes, String(content.length)); }
+    cursor = page.nextCursor ?? undefined;
+    if (pages === 1) await f.advance(660001);
+  } while (cursor);
+  assert.deepEqual({ examined, pruned, expired, pages }, { examined: 24, pruned: 22, expired: 2, pages: 3 });
+  assert.deepEqual(seen, new Set(unfinished.map(value => value.task.transferId)));
+  for (const value of unfinished) assert.deepEqual(await fs.readFile(join(f.dataDir, 'staging', `${value.task.transferId}.part`)), content);
+  assert.equal((await f.db.call('tasks.usage', { userId: f.actor.userId })).serviceCleanupBytes, String(2 * content.length));
+  assert.equal((await f.db.call('tasks.get', { userId: f.actor.userId, expectedAuthVersion: 1, transferId: protectedTransferIds[0]! })).state, 'CANCELLED');
+  const retry = await f.db.call('tasks.maintenanceBatch', {}); assert.equal(retry.expired, 0); assert.equal(retry.records.length, 2); assert.equal(retry.pruned.tasks, 1);
+  t.diagnostic('TASK_MAINTENANCE_EVIDENCE {"scenario":"shared-task-budget","examined":24,"maximumPage":10,"historyPruned":22,"expired":2,"cursorSurvivesTenMinutes":true,"protectedHistoryPreserved":true,"physicalDebtPreserved":true}');
+});
+
+test('task maintenance audit failure atomically rolls back both expiry and history deletion', async t => {
+  const f = await fixture(t), history = await cancelled(f), active = await begin(f); await f.advance(RETENTION);
+  f.raw(db => db.exec("CREATE TRIGGER maintenance_audit_failure BEFORE INSERT ON audit_events WHEN NEW.event='TASK_HISTORY_PRUNED' BEGIN SELECT RAISE(ABORT,'controlled collection audit failure'); END;"));
+  const before = snapshot(f); await assert.rejects(f.db.call('tasks.maintenanceBatch', {}), { code: 'DB_UNAVAILABLE' }); assert.deepEqual(snapshot(f), before);
+  await f.restart(); assert.deepEqual(snapshot(f), before); f.raw(db => db.exec('DROP TRIGGER maintenance_audit_failure'));
+  const page = await f.db.call('tasks.maintenanceBatch', {}); assert.equal(page.examined, 2); assert.equal(page.expired, 1); assert.equal(page.pruned.tasks, 1);
+  assert.equal(page.records[0]!.task.transferId, active.task.transferId);
+  await assert.rejects(f.db.call('tasks.get', { userId: f.actor.userId, expectedAuthVersion: 1, transferId: history.task.transferId }), { code: 'RESOURCE_NOT_FOUND' });
+  t.diagnostic('TASK_MAINTENANCE_EVIDENCE {"scenario":"combined-audit-rollback","expiryAndHistoryRolledBack":true,"workerRestartPreserved":true,"retryExpired":1,"retryPruned":1}');
+});
+
+test('recurring task cursors are private to their scope and Worker and reject unbounded collection inputs', async t => {
+  const f = await fixture(t); await cancelled(f); await cancelled(f); await f.advance(RETENTION);
+  const publicPage = await f.db.call('tasks.list', { userId: f.actor.userId, expectedAuthVersion: 1, limit: 1 }); assert(publicPage.nextCursor);
+  const bad: unknown[] = [{ limit: 101 }, { limit: null }, { protectedTransferIds: null }, { now: Date.now() },
+    { protectedTransferIds: Array.from({ length: 257 }, () => randomUUID()) }];
+  const before = snapshot(f);
+  for (const input of bad) await assert.rejects(f.db.call('tasks.maintenanceBatch', input as DbCommands['tasks.maintenanceBatch']['input']), { code: 'DB_BAD_REQUEST' });
+  await assert.rejects(f.db.call('tasks.maintenanceBatch', { cursor: publicPage.nextCursor }), { code: 'CURSOR_INVALID' }); assert.deepEqual(snapshot(f), before);
+  const page = await f.db.call('tasks.maintenanceBatch', { limit: 1 }); assert(page.nextCursor);
+  await assert.rejects(f.db.call('tasks.recovery', { cursor: page.nextCursor }), { code: 'CURSOR_INVALID' });
+  await assert.rejects(f.db.call('tasks.list', { userId: f.actor.userId, expectedAuthVersion: 1, cursor: page.nextCursor }), { code: 'CURSOR_INVALID' });
+  await f.restart(); await assert.rejects(f.db.call('tasks.maintenanceBatch', { cursor: page.nextCursor }), { code: 'CURSOR_INVALID' });
+});

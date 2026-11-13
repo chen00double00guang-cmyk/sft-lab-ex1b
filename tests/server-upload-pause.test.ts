@@ -15,6 +15,7 @@ import { bytes, type TransferPeer } from '../apps/server/src/transfers/common.js
 import { FrameFlag, MessageType, encodeStrictJson, validateG2Response, validateResumeResponse,
   type Frame, type JsonObject } from '../packages/protocol/src/index.js';
 import type { WireConnection } from '../packages/transport/src/connection.js';
+import { StorageError } from '../packages/storage/src/server-files.js';
 
 const digest = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
 let root: string, workerUrl: URL, hashWorkerUrl: URL, sequence = 0;
@@ -315,15 +316,15 @@ test('P1 security rejection remains terminal while controlled shutdown retains p
 
 
 test('running expiry cleans a detached paused upload and retries a failed cleanup on a later sweep', { timeout: 10_000 }, async t => {
-  const f = await fixture(t), view = f.coordinator as unknown as { check(): Promise<void>; files: { removeStaging(id: string): Promise<void> } };
+  const f = await fixture(t), view = f.coordinator as unknown as { files: { removeStaging(id: string): Promise<void> } };
   await f.coordinator.request(f.peer, frame(MessageType.PAUSE, { phase: 'request', leaseEpoch: f.epoch }, f.task.transferId));
   const raw = new Database(join(f.dataDir, 'metadata', 'db.sqlite'));
   try { raw.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(f.task.transferId); } finally { raw.close(); }
   const remove = view.files.removeStaging.bind(view.files); let failed = false;
-  view.files.removeStaging = async id => { if (!failed) { failed = true; throw Object.assign(new Error('busy'), { code: 'EIO' }); } await remove(id); };
-  await view.check(); assert.equal((await f.readTask()).state, 'EXPIRED');
+  view.files.removeStaging = async id => { if (!failed) { failed = true; throw new StorageError('STORAGE_IO'); } await remove(id); };
+  assert.equal((await f.coordinator.collectGarbage()).cleanupFailures, 1); assert.equal((await f.readTask()).state, 'EXPIRED');
   assert.equal((await f.db.call('tasks.recovery', { limit: 20 })).tasks.some(value => value.task.transferId === f.task.transferId && value.cleanupPending), true);
-  await view.check(); await assert.rejects(readFile(join(f.dataDir, 'staging', `${f.task.transferId}.part`)), { code: 'ENOENT' });
+  await f.coordinator.collectGarbage(); await assert.rejects(readFile(join(f.dataDir, 'staging', `${f.task.transferId}.part`)), { code: 'ENOENT' });
   assert.equal((await f.db.call('tasks.usage', { userId: f.user.userId })).reservedBytes, '0');
 });
 
@@ -343,7 +344,7 @@ test('P1 disconnect before upload staging preparation preserves epoch zero and f
 
 test('expiry persists its tombstone but does not unlink an upload whose preparation still owns its descriptor', { timeout: 10_000 }, async t => {
   const f = await fixture(t), entered = gate(), release = gate();
-  const view = f.coordinator as unknown as { check(): Promise<void>; files: { createStaging(id: string): Promise<FileHandle> } };
+  const view = f.coordinator as unknown as { files: { createStaging(id: string): Promise<FileHandle> } };
   const create = view.files.createStaging.bind(view.files); let preparingId = '';
   view.files.createStaging = async id => { const file = await create(id); preparingId = id; entered.resolve(); await release.promise; return file; };
   const begin = f.coordinator.request(f.peer, frame(MessageType.UPLOAD_BEGIN, { clientOperationId: randomUUID(), dirId: f.directory.dirId,
@@ -352,7 +353,7 @@ test('expiry persists its tombstone but does not unlink an upload whose preparat
     await entered.promise;
     const raw = new Database(join(f.dataDir, 'metadata', 'db.sqlite'));
     try { raw.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(preparingId); } finally { raw.close(); }
-    await view.check();
+    assert.equal((await f.coordinator.collectGarbage()).deferredTasks, 1);
     const task = await f.db.call('tasks.get', { userId: f.user.userId, expectedAuthVersion: 1, transferId: preparingId });
     assert.equal(task.state, 'EXPIRED');
     assert.deepEqual(await readFile(join(f.dataDir, 'staging', `${preparingId}.part`)), Buffer.alloc(0));

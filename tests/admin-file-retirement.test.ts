@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -11,8 +11,8 @@ import { AdminSocket } from '../apps/server/src/admin/socket.js';
 import { callAdmin } from '../apps/server/src/admin/client.js';
 import type { DbCallOptions } from '../apps/server/src/db/client.js';
 import type { DbCommand, DbCommands, FileInspection } from '../apps/server/src/db/types.js';
-import type { JsonObject, TransferFile } from '../packages/protocol/src/index.js';
-import { ServerFiles, StorageError } from '../packages/storage/src/server-files.js';
+import type { JsonObject, TaskSnapshot, TransferFile } from '../packages/protocol/src/index.js';
+import { ServerFiles, StorageError, writeAll } from '../packages/storage/src/server-files.js';
 import type { DownloadBinding } from '../packages/storage/src/client-files.js';
 import { createBandwidthFixture, fileSha256 } from './helpers/bandwidth-fixture.js';
 
@@ -46,6 +46,29 @@ async function fixture() {
   const usage = () => f.db.call('tasks.usage', { userId: f.users[0]!.userId });
   return { ...f, operations, call, retire, objectPath, downloadFrom, stored, usage,
     close: async () => { await Promise.all([socket.close(), operations.close()]); health.close(); await f.close(); await fs.rm(root, { recursive: true, force: true }); } };
+}
+
+// Trusted disk/Worker fixtures deliberately do not count as TLS business traffic.
+async function stagedTask(f: Awaited<ReturnType<typeof fixture>>, cancel = false, clean = false) {
+  const bytes = Buffer.from('bounded cleanup debt'), files = await ServerFiles.open(f.dataDir);
+  const actor = { userId: f.users[0]!.userId, expectedAuthVersion: 1, connectionId: randomUUID() };
+  const begun = await f.db.call('tasks.beginUpload', { ...actor, clientOperationId: randomUUID(), dirId: f.root.dirId,
+    name: randomUUID(), size: String(bytes.length), sha256: createHash('sha256').update(bytes).digest('hex'), resumable: true });
+  const transferId = begun.task.transferId, file = await files.createStaging(transferId);
+  try { await writeAll(file, bytes, 0); await file.sync(); } finally { await files.closeOwned(file); }
+  if (cancel) await f.db.call('tasks.cancel', { ...actor, transferId });
+  if (clean) { await files.removeStaging(transferId); await f.db.call('tasks.cleanupComplete', { transferId }); }
+  return { transferId, path: join(f.dataDir, 'staging', `${transferId}.part`), bytes };
+}
+function raw<T>(f: Awaited<ReturnType<typeof fixture>>, action: (db: Sqlite.Database) => T): T {
+  const db = new Sqlite(join(f.dataDir, 'metadata/metadata.db')); try { return action(db); } finally { db.close(); }
+}
+function ageHistory(f: Awaited<ReturnType<typeof fixture>>, ids: string[]) {
+  const old = Date.now() - 8 * 86400000;
+  raw(f, db => db.transaction(() => {
+    const update = db.prepare('UPDATE transfers SET created_at_ms=?,updated_at_ms=?,expires_at_ms=? WHERE id=?');
+    for (const id of ids) update.run(old - 1000, old, old + 7 * 86400000, id);
+  }).immediate());
 }
 
 test('queued retirement drains both users of one file while four other real TLS tasks complete', { timeout: 25000 }, async t => {
@@ -288,4 +311,109 @@ test('a failed close of uninstalled resume state blocks retirement and retains i
     assert.deepEqual(await f.usage(), before); assert.equal(await fileSha256(f.objectPath), f.digest); assert.equal((await f.call('health')).phase, 'MAINTENANCE');
     t.diagnostic('FILE_RETIREMENT_ONLINE_EVIDENCE {"scenario":"resume-close-failure","noDeletion":true,"noQuotaRelease":true,"maintenance":true}');
   } finally { release.resolve(); await retiring?.catch(() => {}); callMock.mock.restore(); openMock.mock.restore(); await actualClose?.(); }
+});
+
+test('garbage collection retains all three retired source links until the unknown alias is removed', { timeout: 15000 }, async t => {
+  const f = await fixture(); t.after(() => f.close()); const client = await f.connect();
+  await f.server.setBandwidth(client.user.userId, { uploadBps: 4194304, downloadBps: 4194304 });
+  const mock = t.mock.method(ServerFiles.prototype, 'removeStaging', async () => { throw new StorageError('STORAGE_IO'); });
+  let upload!: TaskSnapshot;
+  try { upload = await (await f.upload(client)).done; await until(() => f.server.stats().transfers!.activeTasks === 0); }
+  finally { mock.mock.restore(); }
+  assert(upload.file);
+  const objectPath = join(f.dataDir, 'objects', upload.file.objectId.slice(0, 2), upload.file.objectId);
+  const stagingPath = join(f.dataDir, 'staging', `${upload.transferId}.part`), alias = join(f.directory, 'unknown-link');
+  await fs.link(objectPath, alias); assert.equal((await fs.stat(stagingPath)).nlink, 3);
+  assert.equal((await f.retire(upload.file.fileId)).state, 'PENDING_CLEANUP'); const before = await f.usage();
+  const blocked = await f.call('cleanup.run');
+  assert.equal(blocked.cleanupAttempts, 0); assert.equal(blocked.deferredTasks, 1); assert.equal(blocked.pendingFiles, 1); assert.equal(blocked.retiredFiles, 0);
+  for (const path of [stagingPath, objectPath, alias]) { assert.equal((await fs.stat(path)).nlink, 3); assert.equal(await fileSha256(path), f.digest); }
+  assert.deepEqual(await f.usage(), before); assert.equal((await f.call('health')).healthy, true);
+  await fs.unlink(alias); const retried = await f.call('cleanup.run');
+  assert.equal(retried.retiredFiles, 1); assert.equal(retried.retiredBytes, String(f.size)); assert.equal(retried.cleanupAttempts, 0);
+  for (const path of [stagingPath, objectPath]) await assert.rejects(fs.stat(path), { code: 'ENOENT' });
+  assert.equal((await f.db.call('files.get', { fileId: upload.file.fileId })).stagingTransferId, null);
+  assert.equal((await f.usage()).usedBytes, String(f.size)); assert.equal((await f.call('cleanup.run')).retiredBytes, '0');
+  t.diagnostic('CLEANUP_ONLINE_EVIDENCE {"scenario":"retired-source-three-links","initialLinks":3,"genericCleanupAttempts":0,"allLinksAndChargePreserved":true,"unknownAliasRemovedBeforeRetry":true,"releasedOnce":true}');
+});
+
+test('one cleanup round combines expiry, history and retirement while ordinary disk faults and unrelated TLS tasks remain isolated', { timeout: 20000 }, async t => {
+  const f = await fixture(); t.after(() => f.close()); const client = await f.connect(), other = await f.connect(1);
+  await f.server.setBandwidth(client.user.userId, { uploadBps: 4194304, downloadBps: 4194304 });
+  const alternate = await (await f.upload(client, 'cleanup-unaffected.bin')).done; assert(alternate.file);
+  await until(() => f.server.stats().transfers!.activeTasks === 0);
+  await f.server.setBandwidth(client.user.userId, { uploadBps: 65536, downloadBps: 65536 });
+  const debt = await stagedTask(f, true), overdue = await stagedTask(f), histories = [];
+  for (let i = 0; i < 3; i++) histories.push((await stagedTask(f, true, true)).transferId); ageHistory(f, histories);
+  raw(f, db => db.prepare('UPDATE transfers SET expires_at_ms=? WHERE id=?').run(Date.now(), overdue.transferId));
+  const alias = join(f.directory, 'cleanup-retirement-alias'); await fs.link(f.objectPath, alias); assert.equal((await f.retire()).state, 'PENDING_CLEANUP');
+  const download = await f.downloadFrom(client, alternate.file), upload = await f.upload(other); void upload.done.catch(() => {});
+  await until(() => download.handle.snapshot().durableOffset > 0 && upload.snapshot().durableOffset > 0);
+  const remove = ServerFiles.prototype.removeStaging;
+  const mock = t.mock.method(ServerFiles.prototype, 'removeStaging', async function (this: ServerFiles, id: string) {
+    if (id === debt.transferId) throw new StorageError('STORAGE_IO'); return remove.call(this, id);
+  });
+  try {
+    const report = await f.call('cleanup.run'); assert.equal(report.expiredTasks, 1); assert.equal(report.historyPruned, 3);
+    assert.equal(report.cleanupAttempts, 2); assert.equal(report.cleanupFailures, 1); assert.equal(report.pendingFiles, 1); assert(Number(report.examined) <= 100);
+    assert.equal(f.stored(overdue.transferId).state, 'EXPIRED'); await assert.rejects(fs.stat(overdue.path), { code: 'ENOENT' });
+    assert.deepEqual(await fs.readFile(debt.path), debt.bytes); for (const id of histories) assert.equal(f.stored(id), undefined);
+    assert.equal((await f.db.call('files.get', { fileId: f.seed.file!.fileId })).retirement!.completedAtMs, null);
+    assert.equal((await f.call('health')).healthy, true); assert.equal(client.session.snapshot().state, 'authenticated'); assert.equal(other.session.snapshot().state, 'authenticated');
+  } finally { mock.mock.restore(); }
+  await fs.unlink(alias); const retry = await f.call('cleanup.run'); assert.equal(retry.cleanupAttempts, 1); assert.equal(retry.cleanupFailures, 0);
+  assert.equal(retry.retiredFiles, 1); assert.equal(retry.retiredBytes, String(f.size)); await assert.rejects(fs.stat(debt.path), { code: 'ENOENT' });
+  for (const peer of [client, other]) await f.server.setBandwidth(peer.user.userId, { uploadBps: 4194304, downloadBps: 4194304 });
+  assert.equal((await upload.done).state, 'COMPLETED'); assert.equal((await download.handle.done).task.state, 'COMPLETED');
+  assert.equal(await fileSha256(download.selection.destinationPath), f.digest); assert.equal((await f.usage()).usedBytes, String(f.size));
+  assert.equal((await f.call('cleanup.run')).retiredBytes, '0');
+  t.diagnostic('CLEANUP_ONLINE_EVIDENCE {"scenario":"mixed-online","expiredTasks":1,"historyPruned":3,"ordinaryFailureContinued":true,"debtRetried":true,"unrelatedTlsCompleted":2,"sessionsPreserved":true,"independentDownloadHash":true,"retiredOnce":true}');
+});
+
+test('collector enforces a combined one hundred candidate budget and advances to the remaining ten histories', { timeout: 30000 }, async t => {
+  const f = await fixture(); t.after(() => f.close()); const ids = [];
+  for (let i = 0; i < 110; i++) ids.push((await stagedTask(f, true, true)).transferId); ageHistory(f, ids);
+  const usage = await f.usage(), batches = [];
+  for (let i = 0; i < 3; i++) { const report = await f.call('cleanup.run'); batches.push(report.historyPruned); assert(Number(report.examined) <= 100); }
+  assert.deepEqual(batches, [100, 10, 0]); assert.deepEqual(await f.usage(), usage); assert.equal(await fileSha256(f.objectPath), f.digest);
+  assert.equal(raw(f, db => (db.prepare("SELECT COUNT(*) AS n FROM audit_events WHERE event='TASK_HISTORY_PRUNED'").get() as { n: number }).n), 110);
+  t.diagnostic('CLEANUP_ONLINE_EVIDENCE {"scenario":"combined-budget","batches":[100,10,0],"candidateMaximum":100,"objectAndAccountingPreserved":true,"historyTime":"trusted-aged-fixtures"}');
+});
+
+test('cleanup occupies the common maintenance lane while health reads stay live and later configuration waits', { timeout: 15000 }, async t => {
+  const f = await fixture(); t.after(() => f.close()); const entered = gate(), release = gate(), call = f.db.call.bind(f.db);
+  const mock = t.mock.method(f.db, 'call', async <K extends Exclude<DbCommand, 'close'>>(command: K, input: DbCommands[K]['input'], options?: DbCallOptions): Promise<DbCommands[K]['output']> => {
+    if (command === 'tasks.maintenanceBatch') { entered.resolve(); await release.promise; } return call(command, input, options);
+  });
+  const collecting = f.call('cleanup.run'); void collecting.catch(() => {}); let changed = false;
+  const quota = Number((await f.db.call('users.get', { userId: f.users[0]!.userId }))!.quotaBytes) + 1;
+  let changing: Promise<JsonObject> | undefined;
+  try {
+    await entered.promise; changing = f.call('users.setQuota', { userId: f.users[0]!.userId, quotaBytes: quota }).then(value => { changed = true; return value; });
+    await until(() => f.operations.writes.stats().pending === 2); assert.equal(changed, false);
+    assert.equal((await f.call('health')).healthy, true); assert.equal(((await f.call('cleanup.status')).collector as { running: boolean }).running, true);
+    release.resolve(); await collecting; await changing; assert.equal(changed, true);
+    assert.equal(((await f.call('cleanup.status')).collector as { running: boolean }).running, false);
+    await assert.rejects(f.call('cleanup.run', { limit: 1000 }), { code: 'ADMIN_BAD_INPUT' });
+    t.diagnostic('CLEANUP_ONLINE_EVIDENCE {"scenario":"maintenance-lane","configurationWaited":true,"healthReadIndependent":true,"collectorObservedRunning":true,"externalBudgetOverrideRejected":true}');
+  } finally { release.resolve(); await collecting.catch(() => {}); await changing?.catch(() => {}); mock.mock.restore(); }
+});
+
+test('an object descriptor close failure after cleanup unlink retains occupancy and seals later writes', { timeout: 15000 }, async t => {
+  const f = await fixture(); t.after(() => f.close()); const alias = join(f.directory, 'close-guard-alias');
+  await fs.link(f.objectPath, alias); assert.equal((await f.retire()).state, 'PENDING_CLEANUP'); await fs.unlink(alias);
+  const before = await f.usage(), open = fs.open; let actualClose: (() => Promise<void>) | undefined;
+  const mock = t.mock.method(fs, 'open', async (...args: Parameters<typeof fs.open>) => {
+    const file = await open(...args);
+    if (args[0] === f.objectPath) { actualClose = file.close.bind(file); t.mock.method(file, 'close', async () => { throw new Error('controlled native close fault'); }); }
+    return file;
+  });
+  try {
+    await assert.rejects(f.call('cleanup.run'), { code: 'ADMIN_MAINTENANCE_REQUIRED' }); assert(actualClose);
+    await assert.rejects(fs.stat(f.objectPath), { code: 'ENOENT' }); assert.deepEqual(await f.usage(), before);
+    assert.equal((await f.db.call('files.get', { fileId: f.seed.file!.fileId })).retirement!.completedAtMs, null);
+    assert.equal((await f.call('health')).phase, 'MAINTENANCE');
+    await assert.rejects(f.call('users.setQuota', { userId: f.users[0]!.userId, quotaBytes: 16777216 }), { code: 'ADMIN_MAINTENANCE_REQUIRED' });
+    t.diagnostic('CLEANUP_ONLINE_EVIDENCE {"scenario":"unlink-close-failure","leafRemoved":true,"chargeRetained":true,"maintenance":true,"laterWriteRefused":true}');
+  } finally { mock.mock.restore(); await actualClose?.(); }
 });

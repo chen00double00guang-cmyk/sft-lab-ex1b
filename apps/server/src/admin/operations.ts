@@ -10,22 +10,32 @@ import { fields, id, inspectionPage, name, number, page, username } from './inpu
 import type { SecurityReceipts, SecurityChange } from './receipts.js';
 import type { WriteFence } from './coordinator.js';
 import { validateRule, type AccessRule } from '../../../../packages/domain/src/access.js';
+import { CleanupSchedule } from './cleanup-schedule.js';
 
 const ordinaryRefusals = new Set(['DB_NOT_FOUND', 'DB_CONFLICT', 'QUOTA_IN_USE', 'CATALOG_LIMIT', 'DIRECTORY_DEPTH_LIMIT', 'KEY_LIMIT']);
 /** Explicit business allowlist, never a generic database-command proxy. */
 export class MaintenanceOperations {
   readonly writes: MaintenanceCoordinator;
+  private readonly cleanupSchedule: CleanupSchedule;
   constructor(private readonly database: DatabaseClient, private readonly server: SftServer,
-    private readonly health: () => Promise<JsonObject>, private readonly receipts?: SecurityReceipts) {
+    private readonly health: () => Promise<JsonObject>, private readonly receipts?: SecurityReceipts, logCleanup?: (code: string) => void) {
     this.writes = new MaintenanceCoordinator({ onMaintenance: () => server.enterMaintenance() });
     if (receipts?.stats().maintenanceRequired) this.writes.failClosed();
+    this.cleanupSchedule = new CleanupSchedule(() => this.collect(), logCleanup);
   }
+  startCleanup(): void { this.cleanupSchedule.start(); }
+  private collect(signal?: AbortSignal): Promise<JsonObject> { return this.write(async () => ({ ...(await this.server.collectGarbage()) }), signal); }
   async dispatch(request: AdminRequest, signal: AbortSignal): Promise<JsonObject> {
     const input = request.input;
     if (!this.receipts && ['users.setEnabled', 'users.resetPassword', 'keys.register', 'keys.revoke', 'security.status', 'acl.replace'].includes(request.command)) throw new AdminError('ADMIN_UNKNOWN_COMMAND');
     switch (request.command) {
       case 'health': case 'status': fields(input, []); return this.health();
       case 'maintenance.status': fields(input, []); return { ...this.writes.stats() };
+      case 'cleanup.run': fields(input, []); return this.collect(signal);
+      case 'cleanup.status': {
+        fields(input, []); const collector = this.server.cleanupStatus();
+        return { schedule: { ...this.cleanupSchedule.stats() }, collector: { running: collector.running, last: collector.last ? { ...collector.last } : null } };
+      }
       case 'security.status': fields(input, []); return { ...this.receipts!.stats() };
       case 'acl.replace': {
         const data = fields(input, ['userId', 'rules'], ['expectedAclVersion']), userId = id(data.userId);
@@ -140,7 +150,7 @@ export class MaintenanceOperations {
       default: throw new AdminError('ADMIN_UNKNOWN_COMMAND');
     }
   }
-  private write(action: () => Promise<JsonObject>, signal: AbortSignal): Promise<JsonObject> {
+  private write(action: () => Promise<JsonObject>, signal?: AbortSignal): Promise<JsonObject> {
     return this.writes.submit({ execute: async () => {
       try { return await action(); }
       catch (error) {
@@ -148,7 +158,7 @@ export class MaintenanceOperations {
         if (error instanceof PasswordError && error.code === 'KDF_BUSY') throw new MaintenanceRefusal('SERVER_BUSY');
         throw error;
       }
-    } }, { signal });
+    } }, signal ? { signal } : {});
   }
   private secure(change: SecurityChange, fence: () => WriteFence, action: () => Promise<JsonObject>, signal: AbortSignal): Promise<JsonObject> {
     if (!this.receipts) return Promise.reject(new AdminError('ADMIN_UNKNOWN_COMMAND'));
@@ -156,5 +166,5 @@ export class MaintenanceOperations {
     return this.writes.submit({ fence, execute: async () => { operationId = await this.receipts!.begin(change); return action(); },
       record: async () => { if (!operationId) throw new AdminError('RECEIPT_BAD_STATE'); await this.receipts!.complete(operationId); } }, { signal });
   }
-  close(): Promise<void> { return this.writes.close(); }
+  close(): Promise<void> { this.cleanupSchedule.stop(); return Promise.all([this.writes.close(), this.cleanupSchedule.close()]).then(() => undefined); }
 }

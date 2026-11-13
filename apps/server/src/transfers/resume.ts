@@ -50,6 +50,7 @@ export class ResumeCoordinator {
     if (!isDeepStrictEqual(actor, job.actor)) throw new DatabaseError('AUTH_REQUIRED');
   }
   owns(transferId: string): boolean { return this.jobs.has(transferId); }
+  ownedIds(): string[] { return [...this.jobs.keys()]; }
   stats() { return { active: this.running, queued: this.queue.length, pending: this.jobs.size, failures: this.failures.size }; }
 
   async request(peer: TransferPeer, frame: Frame, metadata: ResumeRequestMetadata): Promise<void> {

@@ -82,6 +82,9 @@ export interface TaskRecoveryPage { tasks: TaskRecoveryRecord[]; nextCursor: str
 export interface TaskHistoryPruned {
   tasks: number; resumeOperations: number; receipts: number; commitIntents: number; retentionMs: number;
 }
+export interface TaskMaintenancePage {
+  examined: number; expired: number; records: TaskRecoveryRecord[]; pruned: TaskHistoryPruned; nextCursor: string | null;
+}
 export interface InspectionInput { cursor?: string; limit?: number }
 export interface TaskInspection {
   transferId: string; userId: string; direction: 'upload' | 'download'; state: TaskSnapshot['state'];
@@ -142,6 +145,8 @@ export interface DbCommands {
   'files.retirementComplete': { input: FileRetirementEvidence; output: { file: FileInspection; releasedBytes: string } };
   /** Explicit retirement debts only; UNAVAILABLE alone never authorizes deletion. */
   'files.retirementDebts': { input: InspectionInput; output: FileInspectionPage };
+  /** Internal recurring collector; its cursor outlives the ten-minute interval. */
+  'files.retirementBatch': { input: InspectionInput; output: FileInspectionPage };
   'tasks.beginUpload': { input: TaskActor & { clientOperationId: string; dirId: string; name: string; size: string; sha256: string; resumable?: boolean }; output: TaskBeginResult };
   'tasks.beginDownload': { input: TaskActor & { clientOperationId: string; fileId: string; resumable?: boolean }; output: TaskBeginResult };
   'tasks.get': { input: TaskIdentity & { transferId: string }; output: TaskSnapshot };
@@ -182,6 +187,8 @@ export interface DbCommands {
   'tasks.inspect': { input: InspectionInput; output: TaskInspectionPage };
   /** Internal maintenance only; never clears physical cleanup debt or changes file accounting. */
   'tasks.pruneHistory': { input: { limit?: number; protectedTransferIds?: string[] }; output: TaskHistoryPruned };
+  /** Internal collector: one shared budget for expiry, terminal cleanup debt and eligible history. */
+  'tasks.maintenanceBatch': { input: { cursor?: string; limit?: number; protectedTransferIds?: string[] }; output: TaskMaintenancePage };
   'tasks.usage': { input: { userId: string }; output: TaskUsage };
   close: { input: Record<string, never>; output: null };
 }

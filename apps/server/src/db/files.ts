@@ -79,14 +79,14 @@ export class FileStore {
     }).immediate();
   }
 
-  inspect(input: unknown, debts = false): FileInspectionPage {
+  inspect(input: unknown, debts = false, sweep = false): FileInspectionPage {
     const data = object(input, [], ['cursor', 'limit']), limit = integer(data.limit ?? (debts ? 100 : 10), 1, debts ? 100 : 10);
-    const scope = debts ? 'retirement-debts' : 'files', position = this.cursors.decode(data.cursor, scope);
+    const scope = sweep ? 'retirement-sweep' : debts ? 'retirement-debts' : 'files', position = this.cursors.decode(data.cursor, scope);
     return this.db.transaction(() => {
       const rows = this.db.prepare(debts
         ? `${select} WHERE r.completed_at_ms IS NULL AND r.file_id IS NOT NULL AND (r.requested_at_ms,r.file_id)>(?,?) ORDER BY r.requested_at_ms,r.file_id LIMIT ?`
         : `${select} WHERE (f.committed_at_ms,f.id)>(?,?) ORDER BY f.committed_at_ms,f.id LIMIT ?`)
-        .all(position.time, position.id, limit + 1) as FileRow[];
+        .all(position.time, position.id, limit + Number(!sweep)) as FileRow[];
       const files: FileInspection[] = []; let last: FileRow | undefined;
       for (const row of rows.slice(0, limit)) {
         const item = inspection(row);
@@ -95,7 +95,7 @@ export class FileStore {
         files.push(item); last = row;
       }
       if (!files.length && rows.length) throw new DatabaseError('METADATA_TOO_LARGE');
-      return { files, nextCursor: last && files.length < rows.length
+      return { files, nextCursor: last && (sweep ? files.length === limit : files.length < rows.length)
         ? this.cursors.encode(scope, { time: debts ? last.requested_at_ms! : last.committed_at_ms, id: last.id }) : null };
     })();
   }

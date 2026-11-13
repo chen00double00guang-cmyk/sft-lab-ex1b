@@ -430,6 +430,8 @@ for (const action of ['revoke', 'expire'] as const) {
         const Database = (await import('better-sqlite3')).default;
         const raw = new Database(join(f.dataDir, 'metadata/metadata.db'));
         try { raw.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(begun.task.transferId); } finally { raw.close(); }
+        const collected = await f.server.collectGarbage(); assert.equal(collected.expiredTasks, 1); assert.equal(collected.deferredTasks, 1);
+        assert.deepEqual(await fs.readFile(join(f.dataDir, 'staging', `${begun.task.transferId}.part`)), f.content.subarray(0, 32771));
       }
       proceed.resolve(); await until(() => f.server.stats().transfers?.pending === 0);
       assert.equal(f.server.stats().transfers?.activeTasks, 0); assert.equal(f.server.stats().transfers?.reservedBytes, 0);

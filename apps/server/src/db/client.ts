@@ -15,7 +15,7 @@ export interface DbCallOptions {
 }
 const criticalCommands = new Set<DbCommand>(['users.setEnabled', 'users.setPassword', 'keys.revoke', 'acl.replace', 'tasks.cancel', 'tasks.terminate',
   'tasks.recoveryFail', 'tasks.pauseBegin', 'tasks.suspend', 'tasks.resetCommit', 'tasks.expireUnfinished', 'tasks.cleanupComplete',
-  'files.retire', 'files.retirementComplete', 'tasks.pruneHistory', 'close']);
+  'files.retire', 'files.retirementComplete', 'tasks.pruneHistory', 'tasks.maintenanceBatch', 'close']);
 
 /** Only this transport crosses the main-thread/database-Worker boundary. */
 export class DatabaseClient {

@@ -6,13 +6,17 @@ import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/dom
 import { createErrorMetadata, createSuccessMetadata, type ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
 import { EMPTY_SHA256, normalizeName, parseResumeRequestMetadata, type DownloadTaskSnapshot, type ResumeRequestMetadata, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import { CatalogStore } from './catalog.js';
-import { DatabaseError, type CatalogActor, type TaskIdentity, type ResumeEvidence, type ResumeLookupResult, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskHistoryPruned, type TaskInspection, type TaskInspectionPage, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
+import { DatabaseError, type CatalogActor, type TaskIdentity, type ResumeEvidence, type ResumeLookupResult, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskHistoryPruned, type TaskInspection, type TaskInspectionPage, type TaskMaintenancePage, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
 import { identifier, integer, object as strictObject } from './validation.js';
 import { InspectionCursor } from './inspection-cursor.js';
 
 const TERMINAL = ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'];
 const DAY = 86_400_000;
 const terminalSql = "'COMPLETED','FAILED','CANCELLED','EXPIRED'";
+const historySql = `t.state IN (${terminalSql}) AND t.cleanup_pending=0 AND t.storage_charge_bytes=0
+  AND t.reservation<>'HELD' AND t.connection_id IS NULL AND t.updated_at_ms<=? AND t.expires_at_ms<=?
+  AND NOT EXISTS(SELECT 1 FROM name_reservations n WHERE n.transfer_id=t.id)
+  AND NOT EXISTS(SELECT 1 FROM transfer_reset_intents r WHERE r.transfer_id=t.id)`;
 type Actor = TaskIdentity & { aclVersion: number; quotaBytes: number };
 type TaskRow = {
   id: string; user_id: string; client_operation_id: string; direction: 'upload' | 'download';
@@ -812,28 +816,61 @@ export class TaskStore {
       const now = integer(Date.now(), 0, Number.MAX_SAFE_INTEGER), retentionMs = 7 * DAY;
       // Expiry alone is insufficient: preserve seven full days after the last
       // terminal transition even if an old/corrupt deadline was shortened.
-      const rows = this.db.prepare(`SELECT t.id,t.user_id FROM transfers t WHERE state IN (${terminalSql})
-        AND cleanup_pending=0 AND storage_charge_bytes=0 AND reservation<>'HELD' AND connection_id IS NULL
-        AND updated_at_ms<=? AND expires_at_ms<=?
-        AND NOT EXISTS(SELECT 1 FROM name_reservations n WHERE n.transfer_id=t.id)
-        AND NOT EXISTS(SELECT 1 FROM transfer_reset_intents r WHERE r.transfer_id=t.id)
+      const rows = this.db.prepare(`SELECT t.id,t.user_id FROM transfers t WHERE ${historySql}
         ${ids.length ? `AND t.id NOT IN (${ids.map(() => '?').join(',')})` : ''}
         ORDER BY expires_at_ms,id LIMIT ?`).all(now - retentionMs, now, ...ids, limit) as { id: string; user_id: string }[];
-      const result: TaskHistoryPruned = { tasks: 0, resumeOperations: 0, receipts: 0, commitIntents: 0, retentionMs };
+      return this.pruneRows(rows);
+    }).immediate();
+  }
+
+  private pruneRows(rows: readonly { id: string; user_id: string }[]): TaskHistoryPruned {
+    const result: TaskHistoryPruned = { tasks: 0, resumeOperations: 0, receipts: 0, commitIntents: 0, retentionMs: 7 * DAY };
+    for (const row of rows) {
+      result.resumeOperations += this.db.prepare('DELETE FROM transfer_resume_operations WHERE transfer_id=?').run(row.id).changes;
+      result.receipts += this.db.prepare('DELETE FROM download_receipts WHERE transfer_id=?').run(row.id).changes;
+      result.commitIntents += this.db.prepare('DELETE FROM upload_commit_intents WHERE transfer_id=?').run(row.id).changes;
+      if (this.db.prepare('DELETE FROM transfers WHERE id=?').run(row.id).changes !== 1) throw new DatabaseError('DB_CORRUPT');
+      this.audit('TASK_HISTORY_PRUNED', row.user_id, 'OK'); result.tasks++;
+    }
+    return result;
+  }
+
+  private recoveryRecord(row: TaskRow): TaskRecoveryRecord {
+    return { task: snapshot(row), userId: row.user_id, connectionId: row.connection_id, expectedAuthVersion: row.auth_version,
+      cleanupPending: row.cleanup_pending === 1, storageChargeBytes: String(row.storage_charge_bytes), commitIntent: this.intent(row.id),
+      resumable: row.resume_enabled === 1, resetIntent: this.resetIntent(row.id) };
+  }
+
+  maintenanceBatch(input: unknown): TaskMaintenancePage {
+    const data = object(input, [], ['cursor', 'limit', 'protectedTransferIds']), limit = integer(data.limit === undefined ? 100 : data.limit, 1, 100);
+    const protectedIds = data.protectedTransferIds === undefined ? [] : data.protectedTransferIds;
+    if (!Array.isArray(protectedIds) || protectedIds.length > 256) throw new DatabaseError('DB_BAD_REQUEST');
+    const ids = protectedIds.map(identifier); if (new Set(ids).size !== ids.length) throw new DatabaseError('DB_BAD_REQUEST');
+    const position = data.cursor === undefined ? { time: 0, id: '' } : this.decodeCursor(data.cursor, 'maintenance', null);
+    return this.db.transaction(() => {
+      const now = integer(Date.now(), 0, Number.MAX_SAFE_INTEGER);
+      const rows = this.db.prepare(`SELECT t.* FROM transfers t WHERE
+        ((t.state NOT IN (${terminalSql}) AND t.expires_at_ms<=?) OR (t.state IN (${terminalSql}) AND t.cleanup_pending=1)
+        OR (${historySql} ${ids.length ? `AND t.id NOT IN (${ids.map(() => '?').join(',')})` : ''}))
+        AND (t.created_at_ms,t.id)>(?,?) ORDER BY t.created_at_ms,t.id LIMIT ?`)
+        .all(now, now - 7 * DAY, now, ...ids, position.time, position.id, limit) as TaskRow[];
+      const records: TaskRecoveryRecord[] = [], prune: TaskRow[] = []; let expired = 0;
       for (const row of rows) {
-        result.resumeOperations += this.db.prepare('DELETE FROM transfer_resume_operations WHERE transfer_id=?').run(row.id).changes;
-        result.receipts += this.db.prepare('DELETE FROM download_receipts WHERE transfer_id=?').run(row.id).changes;
-        result.commitIntents += this.db.prepare('DELETE FROM upload_commit_intents WHERE transfer_id=?').run(row.id).changes;
-        if (this.db.prepare('DELETE FROM transfers WHERE id=?').run(row.id).changes !== 1) throw new DatabaseError('DB_CORRUPT');
-        this.audit('TASK_HISTORY_PRUNED', row.user_id, 'OK'); result.tasks++;
+        if (!TERMINAL.includes(row.state)) {
+          this.terminateRow(row, 'EXPIRED', failure('TASK_EXPIRED', '未完成任务已过期，请重新创建任务。')); expired++;
+          records.push(this.recoveryRecord(this.get(row.id)));
+        } else if (row.cleanup_pending === 1) records.push(this.recoveryRecord(row));
+        else prune.push(row);
       }
-      return result;
+      const last = rows.at(-1);
+      return { examined: rows.length, expired, records, pruned: this.pruneRows(prune),
+        nextCursor: last && rows.length === limit ? this.encodeCursor('maintenance', null, { time: last.created_at_ms, id: last.id }) : null };
     }).immediate();
   }
 
   private encodeCursor(scope: string, actor: Actor | null, position: Position): string {
     const payload = Buffer.from(JSON.stringify({ scope, userId: actor?.userId ?? null, authVersion: actor?.expectedAuthVersion ?? null,
-      aclVersion: actor?.aclVersion ?? null, expiresAt: scope === 'recovery' && actor === null ? null : Date.now() + 300_000, position }));
+      aclVersion: actor?.aclVersion ?? null, expiresAt: ['recovery', 'maintenance'].includes(scope) && actor === null ? null : Date.now() + 300_000, position }));
     const mac = createHmac('sha256', this.cursorKey).update(payload).digest();
     return Buffer.concat([mac, payload]).toString('base64url');
   }
@@ -848,7 +885,7 @@ export class TaskStore {
     const data = object(decoded, ['scope', 'userId', 'authVersion', 'aclVersion', 'expiresAt', 'position']);
     if (data.scope !== scope || data.userId !== (actor?.userId ?? null)) throw new DatabaseError('CURSOR_INVALID');
     if (data.authVersion !== (actor?.expectedAuthVersion ?? null) || data.aclVersion !== (actor?.aclVersion ?? null)) throw new DatabaseError('CURSOR_EXPIRED');
-    if (scope === 'recovery' && actor === null) {
+    if (['recovery', 'maintenance'].includes(scope) && actor === null) {
       if (data.expiresAt !== null) throw new DatabaseError('CURSOR_INVALID');
     } else if (typeof data.expiresAt !== 'number' || !Number.isSafeInteger(data.expiresAt) || data.expiresAt <= Date.now()) throw new DatabaseError('CURSOR_EXPIRED');
     const position = object(data.position, ['time', 'id']);
@@ -875,9 +912,7 @@ export class TaskStore {
     let last: TaskRow | undefined;
     for (const row of rows) {
       if (tasks.length >= limit) break;
-      const item = recovery ? { task: snapshot(row), userId: row.user_id, connectionId: row.connection_id, expectedAuthVersion: row.auth_version,
-        cleanupPending: row.cleanup_pending === 1, storageChargeBytes: String(row.storage_charge_bytes), commitIntent: this.intent(row.id),
-        resumable: row.resume_enabled === 1, resetIntent: this.resetIntent(row.id) } : snapshot(row);
+      const item = recovery ? this.recoveryRecord(row) : snapshot(row);
       const wire = { ...createSuccessMetadata(), tasks: [...tasks, item], nextCursor: 'A'.repeat(2048) };
       if (Buffer.byteLength(JSON.stringify(wire)) + 6 * 512 > 16 * 1024) {
         if (!tasks.length) throw new DatabaseError('METADATA_TOO_LARGE');

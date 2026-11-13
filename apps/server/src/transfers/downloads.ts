@@ -597,6 +597,7 @@ export class DownloadCoordinator {
     await this.revoke(value => value.actor.userId === userId && value.actor.authKeyId === keyId, 'CREDENTIAL_REVOKED');
   }
   async revokeUser(userId: string): Promise<void> { await this.revoke(value => value.actor.userId === userId, 'AUTH_REQUIRED'); }
+  ownedIds(): string[] { return [...this.downloads.keys()]; }
   fenceAccess(userId: string, denied: (task: TaskSnapshot) => boolean): () => Promise<void> {
     const running = new Set([...this.downloads.values()].filter(value => value.actor.userId === userId && !terminal(value.task) && denied(value.task)));
     for (const value of running) { value.accessFenced = true; value.accessFenceCode ??= 'ACCESS_DENIED'; this.bandwidth?.park(value.creditId); }

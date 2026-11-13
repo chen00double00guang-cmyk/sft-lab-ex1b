@@ -33,6 +33,10 @@ interface Upload {
   intent: UploadCommitIntent | null; disconnect(): void;
 }
 interface RetiredUpload { connectionId: string; userId: string; expectedAuthVersion: number; leaseEpoch: string; offset: number; limit: number; expiresAt: number }
+export interface GarbageCollection {
+  examined: number; expiredTasks: number; historyPruned: number; cleanupAttempts: number; deferredTasks: number; cleanupFailures: number;
+  retirementAttempts: number; retiredFiles: number; pendingFiles: number; retiredBytes: string; durationMs: number;
+}
 /** One owner for leases, disk lifetime, publication and bounded upload credit. */
 export class TransferCoordinator {
   private readonly uploads = new Map<string, Upload>();
@@ -51,6 +55,9 @@ export class TransferCoordinator {
   private maintenance: Promise<void> | null = null;
   private closing = false;
   private cleanupCursor: string | undefined;
+  private retirementCursor: string | undefined;
+  private collecting: Promise<GarbageCollection> | null = null;
+  private lastCollection: GarbageCollection | null = null;
   private closePromise: Promise<void> | null = null;
   private drainPromise: Promise<void> | null = null;
   private readonly checkpointLatency = new LatencySamples();
@@ -209,6 +216,73 @@ export class TransferCoordinator {
     const completed = await this.db.call('files.retirementComplete', { fileId, objectId: file.objectId,
       version: file.version, size: file.size, sha256: file.sha256 }, { beforeDispatch: () => this.retirementSafe(fileId) });
     return { ...completed, invalidatedDownloads: requested.invalidatedDownloads, state: 'RETIRED' as const, cleanupErrorCode: null };
+  }
+  cleanupStatus() { return { running: this.collecting !== null, last: this.lastCollection ? { ...this.lastCollection } : null }; }
+  collectGarbage(): Promise<GarbageCollection> {
+    if (this.collecting) return Promise.reject(new DatabaseError('CLEANUP_BUSY'));
+    const job = this.collectGarbageOnce(); this.collecting = job;
+    void job.finally(() => { if (this.collecting === job) this.collecting = null; }).catch(() => {});
+    return job;
+  }
+  private collectionSafe(): void {
+    if (this.closing) throw new DatabaseError('SERVICE_MAINTENANCE');
+    this.files.assertCloseSafe(); this.hashes.assertCloseSafe();
+  }
+  private protectedTasks(): string[] {
+    return [...new Set([...this.uploads.keys(), ...this.preparingUploads, ...this.cleanups.keys(), ...this.downloads.ownedIds(), ...this.resumes.ownedIds()])];
+  }
+  private async collectGarbageOnce(): Promise<GarbageCollection> {
+    this.collectionSafe(); const started = performance.now();
+    const report: GarbageCollection = { examined: 0, expiredTasks: 0, historyPruned: 0, cleanupAttempts: 0, deferredTasks: 0, cleanupFailures: 0,
+      retirementAttempts: 0, retiredFiles: 0, pendingFiles: 0, retiredBytes: '0', durationMs: 0 };
+    const tasks = async (limit: number) => {
+      this.collectionSafe();
+      const input = { limit, protectedTransferIds: this.protectedTasks(), ...(this.cleanupCursor ? { cursor: this.cleanupCursor } : {}) };
+      const page = await this.db.call('tasks.maintenanceBatch', input, { beforeDispatch: () => {
+        this.collectionSafe(); input.protectedTransferIds = this.protectedTasks();
+      } });
+      this.cleanupCursor = page.nextCursor ?? undefined; report.examined += page.examined; report.expiredTasks += page.expired; report.historyPruned += page.pruned.tasks;
+      for (const record of page.records) {
+        this.collectionSafe(); const task = record.task, upload = this.uploads.get(task.transferId);
+        if (upload) {
+          if (task.state === 'EXPIRED' && !terminal(upload.task)) { this.remember(upload, task); await this.fail(upload, 'TASK_EXPIRED'); }
+          else report.deferredTasks++;
+          continue;
+        }
+        if (task.direction === 'download') { if (task.state === 'EXPIRED') this.downloads.expire(task); continue; }
+        if (!record.cleanupPending) continue;
+        if (this.preparingUploads.has(task.transferId) || this.resumes.owns(task.transferId) || this.cleanups.has(task.transferId)) { report.deferredTasks++; continue; }
+        if (task.state === 'COMPLETED' && task.file) {
+          const file = await this.db.call('files.get', { fileId: task.file.fileId }, { beforeDispatch: () => this.collectionSafe() });
+          // A source link covered by explicit retirement must use the same strict
+          // inode/link proof as its object, never generic staging cleanup first.
+          if (file.retirement?.completedAtMs === null) { report.deferredTasks++; continue; }
+        }
+        report.cleanupAttempts++;
+        try { await this.cleanup(task, record.commitIntent); }
+        catch (error) {
+          if (!(error instanceof StorageError) || error.code === 'STORAGE_CLOSE_UNCERTAIN') throw error;
+          report.cleanupFailures++; this.log('TRANSFER_CLEANUP_PENDING', error.code);
+        }
+      }
+    };
+    // Reserve half the first page for each family, then lend unused file slots
+    // back to the next task page. Cursors advance past ordinary deletion faults.
+    await tasks(50); this.collectionSafe();
+    const files = await this.db.call('files.retirementBatch', { limit: 100 - report.examined,
+      ...(this.retirementCursor ? { cursor: this.retirementCursor } : {}) }, { beforeDispatch: () => this.collectionSafe() });
+    this.retirementCursor = files.nextCursor ?? undefined; report.examined += files.files.length;
+    for (const item of files.files) {
+      this.collectionSafe(); report.retirementAttempts++;
+      const barrier = this.access.fenceFile(item.file.fileId), drain = this.fenceFile(item.file.fileId);
+      await drain(); const result = await this.retireFile(item.file.fileId);
+      // Failure deliberately retains the barrier for the maintenance owner.
+      barrier.release();
+      if (result.state === 'RETIRED') { report.retiredFiles++; report.retiredBytes = String(BigInt(report.retiredBytes) + BigInt(result.releasedBytes)); }
+      else report.pendingFiles++;
+    }
+    if (report.examined < 100 && this.cleanupCursor) await tasks(100 - report.examined);
+    this.collectionSafe(); report.durationMs = Math.round(performance.now() - started); this.lastCollection = { ...report }; return report;
   }
   private async handleRequest(peer: TransferPeer, frame: Frame): Promise<void> {
     if (frame.header.type === MessageType.PAUSE || frame.header.type === MessageType.RESUME) {
@@ -621,7 +695,7 @@ export class TransferCoordinator {
     }
 
     upload.terminalDecision ??= this.db.call('tasks.terminate', { transferId: upload.task.transferId, connectionId: upload.actor.connectionId,
-      leaseEpoch: upload.actor.leaseEpoch, state: code === 'CREDENTIAL_REVOKED' ? 'CANCELLED' : 'FAILED', error: transferError(code) });
+      leaseEpoch: upload.actor.leaseEpoch, state: code === 'TASK_EXPIRED' ? 'EXPIRED' : code === 'CREDENTIAL_REVOKED' ? 'CANCELLED' : 'FAILED', error: transferError(code) });
     upload.stopping = true; upload.controller.abort();
     try { upload.task = await upload.terminalDecision; await this.notify(upload); }
     catch (error) {
@@ -755,14 +829,6 @@ export class TransferCoordinator {
     if (this.checking || this.closing) return;
     this.checking = true;
     try {
-      // Disconnected AWAITING_RECEIPT tasks have no in-memory owner. Expire a bounded
-      // batch transactionally so they cannot hold unfinished-task slots indefinitely.
-      const expired = await this.db.call('tasks.expireUnfinished', { limit: 20 });
-      for (const task of expired.tasks) {
-        const upload = this.uploads.get(task.transferId);
-        if (upload) { this.remember(upload, task); await this.fail(upload, 'TASK_EXPIRED'); }
-        else this.downloads.expire(task);
-      }
       for (const [id, value] of this.retired) if (value.expiresAt < performance.now()) this.retired.delete(id);
       for (const upload of this.uploads.values()) {
         if (upload.stopping) continue;
@@ -776,19 +842,10 @@ export class TransferCoordinator {
           continue;
         }
         if (terminal(task)) { await this.fail(upload, task.error?.code ?? 'AUTH_REQUIRED'); continue; }
+        if (task.expiresAtMs !== null && task.expiresAtMs <= Date.now()) { await this.fail(upload, 'TASK_EXPIRED'); continue; }
         if (!upload.publishing && performance.now() - upload.lastProgressAt > 120_000) await this.fail(upload, 'TRANSFER_TIMEOUT');
       }
       await this.downloads.check();
-      // Retry cleanup debt in a bounded persisted scan, including idle PAUSED tasks.
-      const page = await this.db.call('tasks.recovery', { limit: 20, ...(this.cleanupCursor ? { cursor: this.cleanupCursor } : {}) });
-      this.cleanupCursor = page.nextCursor ?? undefined;
-      for (const record of page.tasks) {
-        if (terminal(record.task) && record.cleanupPending && !this.uploads.has(record.task.transferId)
-          && !this.preparingUploads.has(record.task.transferId) && !this.resumes.owns(record.task.transferId)) {
-          try { await this.cleanup(record.task, record.commitIntent); }
-          catch (error) { this.log('TRANSFER_CLEANUP_FAILED', codeOf(error)); }
-        }
-      }
     } finally { this.checking = false; }
   }
   /** Stop admissions and fence every runtime before waiting for request handlers. */
@@ -799,6 +856,7 @@ export class TransferCoordinator {
       const downloads = this.downloads.drain();
       await this.resumes.close();
       await this.maintenance;
+      await this.collecting?.catch(() => {});
       await Promise.allSettled([...this.pending]);
       await uploads;
       await Promise.allSettled([...this.uploads.values()].map(upload => this.fail(upload, 'SERVER_SHUTDOWN')));

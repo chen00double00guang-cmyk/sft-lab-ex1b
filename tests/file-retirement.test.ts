@@ -252,6 +252,13 @@ test('file inspection and explicit-debt scans page independently through availab
     cursor = page.nextCursor ?? undefined;
   } while (cursor);
   assert.equal(debtIds.size, 21);
+  const sweepIds = new Set<string>(); cursor = undefined;
+  do {
+    const page: FileInspectionPage = await f.db.call('files.retirementBatch', { limit: 7, ...(cursor ? { cursor } : {}) });
+    for (const item of page.files) { assert(!sweepIds.has(item.file.fileId)); sweepIds.add(item.file.fileId); }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  assert.deepEqual(sweepIds, debtIds);
   observed.inspection = { cleanTerminalTasks: 24, allFiles: seen.size, explicitDebts: debtIds.size, publicLimit: 10,
     debtPageLimitTested: 7, maximumInternalLimit: 100, envelopeBytes: 16384, ordinaryUnavailableExcluded: true };
 });
@@ -268,6 +275,16 @@ test('inspection inputs reject extra fields and unbounded limits; signed mainten
   assert.deepEqual(cursors.decode(value, 'files'), position); assert.throws(() => cursors.decode(value, 'tasks'), { code: 'CURSOR_INVALID' });
   t.mock.method(Date, 'now', () => now + 300_001); assert.throws(() => cursors.decode(value, 'files'), { code: 'CURSOR_EXPIRED' });
   observed.cursor = { expiresAfterMs: 300000, boundScope: true, tamperAndRestartRefused: true };
+});
+
+test('recurring retirement cursors survive a ten-minute interval while public inspection retains its five-minute expiry', t => {
+  const cursors = new InspectionCursor(), now = Date.now(), position = { time: now, id: randomUUID() };
+  const internal = cursors.encode('retirement-sweep', position), publicCursor = cursors.encode('retirement-debts', position);
+  t.mock.method(Date, 'now', () => now + 660001);
+  assert.deepEqual(cursors.decode(internal, 'retirement-sweep'), position);
+  assert.throws(() => cursors.decode(publicCursor, 'retirement-debts'), { code: 'CURSOR_EXPIRED' });
+  assert.throws(() => cursors.decode(internal, 'retirement-debts'), { code: 'CURSOR_INVALID' });
+  assert.throws(() => new InspectionCursor().decode(internal, 'retirement-sweep'), { code: 'CURSOR_INVALID' });
 });
 
 test('schema 7 migration keeps committed WAL rows in one verified private backup and preserves catalog and quotas', async t => {

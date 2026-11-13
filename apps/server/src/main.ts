@@ -36,7 +36,8 @@ async function runService(configFile: string): Promise<void> {
     },
     log: entry => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`) });
   const health = new RuntimeHealth(database, config.dataDir, service);
-  const operations = new MaintenanceOperations(database, service, () => health.sample(), receipts);
+  const operations = new MaintenanceOperations(database, service, () => health.sample(), receipts,
+    code => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), event: 'CLEANUP_FAILED', code })}\n`));
   let stopping = false;
   const shutdown = new ShutdownDeadline(() => {
     writeSync(2, `${JSON.stringify({ event: 'SHUTDOWN_DEADLINE', code: 'RECOVERY_REQUIRED', timeoutMs: 20000 })}\n`); process.exit(1);
@@ -56,6 +57,7 @@ async function runService(configFile: string): Promise<void> {
   process.on('SIGINT', signal); process.on('SIGTERM', signal);
   try {
     const address = await service.start();
+    if (service.stats().ready) operations.startCleanup();
     process.stdout.write(`${JSON.stringify({ event: service.stats().ready ? 'SERVER_LISTENING' : 'SERVER_MAINTENANCE', stage: 'G5-admin', ...address })}\n`);
   } catch (error) {
     const wasStopping = stopping;

@@ -119,7 +119,7 @@ async function fixture(t: TestContext) {
     await Promise.all(downloadControllers.map(value => value.close()));
     await Promise.all(engines.map(value => value.close())); await index.close(); await server.stop(); await hashes.close(); await db.close(); });
   await login();
-  return { directory, dataDir, db, hashes, user, root, session, identity, scope, connection, controls, controller, downloadController, downloadInput, seedFile, input, login, reopen, task,
+  return { directory, dataDir, db, server, hashes, user, root, session, identity, scope, connection, controls, controller, downloadController, downloadInput, seedFile, input, login, reopen, task,
     get index() { return index; }, get openCalls() { return openCalls; } };
 }
 async function paused(f: Awaited<ReturnType<typeof fixture>>, content = Buffer.alloc(524411, 0x61)) {
@@ -281,9 +281,12 @@ for (const fault of ['revoke', 'expire'] as const) {
     const failed = original.controller.snapshot()[0]!;
     assert.equal(failed.phase, 'FAILED'); assert.equal(failed.canRecover, false);
     assert.throws(() => original.controller.command({ action: 'recover', operationId: selected.operationId }), { code: 'BAD_STATE' });
-    // The real one-second expiry sweep commits the tombstone independently of
-    // the ERROR response. Cleanup must subsequently query that terminal fact.
-    if (fault === 'expire') await until(async () => (await f.task(entry.binding!.transferId)).state === 'EXPIRED');
+    // Trigger the same bounded collector used by the formal ten-minute schedule.
+    // The ERROR alone must not be mistaken for a persisted terminal tombstone.
+    if (fault === 'expire') {
+      assert.equal((await f.server.collectGarbage()).expiredTasks, 1);
+      assert.equal((await f.task(entry.binding.transferId)).state, 'EXPIRED');
+    }
     const neighbor = join(selected.selection.destinationPath, '..', 'preserved-neighbor.bin'); await fs.writeFile(neighbor, 'keep neighbor');
     original.controller.command({ action: 'cancel', operationId: selected.operationId });
     await until(async () => (await f.index.list(f.identity())).length === 0);

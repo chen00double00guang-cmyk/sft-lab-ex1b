@@ -330,6 +330,11 @@ export class SftServer {
     if (!this.transfers || this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');
     return this.transfers.retireFile(fileId);
   }
+  cleanupStatus() { return this.transfers?.cleanupStatus() ?? { running: false, last: null }; }
+  async collectGarbage() {
+    if (!this.transfers || this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');
+    return this.transfers.collectGarbage();
+  }
   async createDirectory(input: { parentId: string | null; name: string }): Promise<CatalogDirectory> {
     if (!this.access || this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');
     const value = await this.options.database.call('directories.create', input); this.access.register(value); return value;

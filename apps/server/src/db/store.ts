@@ -316,6 +316,7 @@ export class MetadataStore {
       case 'files.retire': return this.files.retire(input);
       case 'files.retirementComplete': return this.files.complete(input);
       case 'files.retirementDebts': return this.files.inspect(input, true);
+      case 'files.retirementBatch': return this.files.inspect(input, true, true);
       case 'tasks.beginUpload': return this.tasks.begin(input, 'upload');
       case 'tasks.beginDownload': return this.tasks.begin(input, 'download');
       case 'tasks.get': return this.tasks.read(input);
@@ -342,6 +343,7 @@ export class MetadataStore {
       case 'tasks.recovery': return this.tasks.recovery(input);
       case 'tasks.inspect': return this.tasks.inspect(input);
       case 'tasks.pruneHistory': return this.tasks.pruneHistory(input);
+      case 'tasks.maintenanceBatch': return this.tasks.maintenanceBatch(input);
       case 'tasks.usage': return this.tasks.usage(input);
       case 'close': object(input, []); this.close(); return null;
       default: throw new DatabaseError('DB_BAD_REQUEST');

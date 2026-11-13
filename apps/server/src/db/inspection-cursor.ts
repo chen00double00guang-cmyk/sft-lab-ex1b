@@ -2,14 +2,14 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { DatabaseError } from './types.js';
 import { identifier, integer, object } from './validation.js';
 
-type Scope = 'tasks' | 'files' | 'retirement-debts';
+type Scope = 'tasks' | 'files' | 'retirement-debts' | 'retirement-sweep';
 interface Position { time: number; id: string }
 
 /** Read-only maintenance pages have no authority to mutate or recover a lease. */
 export class InspectionCursor {
   private readonly key = randomBytes(32);
   encode(scope: Scope, position: Position): string {
-    const payload = Buffer.from(JSON.stringify({ scope, expiresAt: Date.now() + 300_000, position }));
+    const payload = Buffer.from(JSON.stringify({ scope, expiresAt: scope === 'retirement-sweep' ? null : Date.now() + 300_000, position }));
     return Buffer.concat([createHmac('sha256', this.key).update(payload).digest(), payload]).toString('base64url');
   }
   decode(value: unknown, scope: Scope): Position {
@@ -24,7 +24,8 @@ export class InspectionCursor {
     } catch { throw new DatabaseError('CURSOR_INVALID'); }
     const data = object(decoded, ['scope', 'expiresAt', 'position']);
     if (data.scope !== scope) throw new DatabaseError('CURSOR_INVALID');
-    if (typeof data.expiresAt !== 'number' || !Number.isSafeInteger(data.expiresAt) || data.expiresAt <= Date.now()) throw new DatabaseError('CURSOR_EXPIRED');
+    if (scope === 'retirement-sweep') { if (data.expiresAt !== null) throw new DatabaseError('CURSOR_INVALID'); }
+    else if (typeof data.expiresAt !== 'number' || !Number.isSafeInteger(data.expiresAt) || data.expiresAt <= Date.now()) throw new DatabaseError('CURSOR_EXPIRED');
     const position = object(data.position, ['time', 'id']);
     return { time: integer(position.time, 0, Number.MAX_SAFE_INTEGER), id: identifier(position.id) };
   }
