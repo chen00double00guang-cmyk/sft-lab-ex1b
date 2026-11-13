@@ -35,6 +35,8 @@ export interface ServerOptions {
   /** Staged until the aggregate bandwidth measurement gate passes. */
   enableBandwidth?: boolean;
   log?: (entry: { event: string; code: string; connectionId?: string }) => void;
+  /** Trusted startup owner: local maintenance must be available before public admission. */
+  beforeListen?: () => Promise<void>;
 }
 
 const publicErrors: Record<string, string> = {
@@ -91,6 +93,8 @@ export class SftServer {
       enableResume: this.options.enableResume === true,
       enableBandwidth: this.options.enableBandwidth === true,
       log: (event, code) => this.log(event, code) });
+    if (this.stopping) throw new Error('Server startup cancelled');
+    await this.options.beforeListen?.();
     if (this.stopping) throw new Error('Server startup cancelled');
     await new Promise<void>((resolve, reject) => {
       const error = (failure: Error): void => { this.server.off('listening', listening); reject(failure); };
@@ -279,6 +283,7 @@ export class SftServer {
     await this.transfers.setBandwidth(userId, rates);
   }
   bandwidthSnapshot(userId: string) { return this.transfers?.bandwidthSnapshot(userId) ?? null; }
+  operationalStats() { return { database: this.options.database.stats(), kdf: this.passwords.getStats(), transfers: this.transfers?.operationalStats() ?? null }; }
 
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;

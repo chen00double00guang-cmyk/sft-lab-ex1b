@@ -130,6 +130,23 @@ export class MetadataStore {
         const counts = this.db.prepare('SELECT (SELECT COUNT(*) FROM users) AS users,(SELECT COUNT(*) FROM audit_events) AS auditEvents').get() as { users: number; auditEvents: number };
         return { schemaVersion: 7, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
       }
+      case 'maintenance.inspect': {
+        object(input, []);
+        const tasks = this.db.prepare(`SELECT
+          COALESCE(SUM(state IN ('PREPARING','READY','TRANSFERRING','VERIFYING','COMMITTING','PAUSING','AWAITING_RECEIPT')),0) AS active,
+          COALESCE(SUM(state='PAUSED'),0) AS paused, COALESCE(SUM(state='INTERRUPTED'),0) AS interrupted,
+          COALESCE(SUM(state NOT IN ('COMPLETED','FAILED','CANCELLED','EXPIRED')),0) AS unfinished,
+          COALESCE(SUM(cleanup_pending=1),0) AS cleanup FROM transfers`).get() as Record<string, number>;
+        const storage = this.db.prepare(`SELECT
+          (SELECT COALESCE(SUM(CAST(size AS INTEGER)),0) FROM files WHERE status<>'RETIRED') AS committedBytes,
+          (SELECT COALESCE(SUM(expected_size),0) FROM transfers WHERE direction='upload' AND reservation='HELD') AS reservedBytes,
+          (SELECT COALESCE(SUM(storage_charge_bytes),0) FROM transfers WHERE cleanup_pending=1 AND reservation='RELEASED') AS cleanupBytes,
+          (SELECT COALESCE(SUM(expected_size-durable_offset),0) FROM transfers WHERE direction='upload' AND reservation='HELD') AS remainingBytes`).get() as Record<string, number>;
+        const files = this.db.prepare(`SELECT COALESCE(SUM(status='AVAILABLE'),0) AS available,
+          COALESCE(SUM(status='UNAVAILABLE'),0) AS unavailable, COALESCE(SUM(status='RETIRED'),0) AS retired FROM files`).get() as Record<string, number>;
+        if ([...Object.values(tasks), ...Object.values(storage), ...Object.values(files)].some(value => !Number.isSafeInteger(value) || value < 0)) throw new DatabaseError('DB_CORRUPT');
+        return { tasks, storage, files };
+      }
       case 'users.create': {
         const data = object(input, ['username', 'credential'], ['quotaBytes', 'uploadBps', 'downloadBps']);
         const name = username(data.username, true);

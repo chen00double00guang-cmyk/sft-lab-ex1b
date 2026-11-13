@@ -66,6 +66,13 @@ test('server schema rejects unknown fields, non-loopback hosts, invalid ports, v
   const { certFile: _unused, ...missing } = server;
   await assert.rejects(loadServerConfig(await config(JSON.stringify(missing))), { code: 'CONFIG_INVALID' });
 });
+test('maintenance socket paths stay bounded and container configuration cannot relocate the private endpoint', async () => {
+  const path = '/private/tmp/sft-config-test/admin.sock';
+  assert.equal((await loadServerConfig(await config(JSON.stringify({ ...server, adminSocketFile: path })))).adminSocketFile, path);
+  await assert.rejects(loadServerConfig(await config(JSON.stringify({ ...server, adminSocketFile: '/tmp/' + 'x'.repeat(100) }))), { code: 'CONFIG_INVALID' });
+  await assert.rejects(loadServerConfig(await config(JSON.stringify({ ...server, host: '0.0.0.0', listenScope: 'container', adminSocketFile: path }))), { code: 'CONFIG_INVALID' });
+  assert.equal((await loadServerConfig(await config(JSON.stringify({ ...server, host: '0.0.0.0', listenScope: 'container', adminSocketFile: '/run/app/admin.sock' })))).adminSocketFile, '/run/app/admin.sock');
+});
 
 test('client schema requires a UUID, bounded display name, loopback endpoint, CRL and localhost servername', async () => {
   for (const patch of [

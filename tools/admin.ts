@@ -3,6 +3,8 @@ import { open } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callAdmin } from '../apps/server/src/admin/client.js';
+import { adminSocketPath } from '../apps/server/src/admin/location.js';
+import { loadServerConfig } from '../packages/config/src/config.js';
 import { AdminError, ADMIN_MAX_BYTES } from '../apps/server/src/admin/protocol.js';
 import { parseStrictJson } from '../packages/protocol/src/strict-json.js';
 import type { JsonObject } from '../packages/protocol/src/types.js';
@@ -23,10 +25,12 @@ async function privateInput(path: string): Promise<JsonObject> {
   } finally { bytes?.fill(0); await file.close(); }
 }
 export async function adminCli(args: string[]): Promise<void> {
-  if ((args.length !== 3 && args.length !== 5) || args[0] !== '--socket' || !isAbsolute(args[1] ?? '')
+  if ((args.length !== 3 && args.length !== 5) || !['--socket', '--config'].includes(args[0] ?? '')
     || args.length === 5 && args[3] !== '--input-file') throw new AdminError('ADMIN_USAGE');
+  if (!args[1] || args[0] === '--socket' && !isAbsolute(args[1])) throw new AdminError('ADMIN_USAGE');
   const input = args[4] ? await privateInput(resolve(args[4])) : {};
-  const result = await callAdmin(args[1]!, args[2]!, input);
+  const socket = args[0] === '--socket' ? args[1] : await adminSocketPath(await loadServerConfig(resolve(args[1])));
+  const result = await callAdmin(socket, args[2]!, input);
   process.stdout.write(`${JSON.stringify(result)}\n`);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -14,6 +14,7 @@ import { StartupRecovery } from './recovery.js';
 import { ResumeCoordinator } from './resume.js';
 import { TransferBandwidth } from './bandwidth.js';
 import type { UserRates } from '../../../../packages/domain/src/bandwidth.js';
+import { LatencySamples } from '../metrics.js';
 import { bytes, codeOf, disconnectCode, interruption, uncertain, idOf, leaseKey, terminal, transferError, type TransferPeer } from './common.js';
 export type { TransferPeer } from './common.js';
 export { transferError } from './common.js';
@@ -48,6 +49,8 @@ export class TransferCoordinator {
   private cleanupCursor: string | undefined;
   private closePromise: Promise<void> | null = null;
   private drainPromise: Promise<void> | null = null;
+  private readonly checkpointLatency = new LatencySamples();
+  private recoveryResult: { finishedAt: string; durationMs: number; examined: number; status: string } | null = null;
   private constructor(private readonly db: DatabaseClient, private readonly files: ServerFiles,
     private readonly dataDir: string, private readonly hashes: HashPool,
     private readonly log: (event: string, code: string) => void, private readonly enableResume: boolean, enableBandwidth: boolean) {
@@ -60,6 +63,7 @@ export class TransferCoordinator {
       else this.downloads.scheduleFailed(id, error);
     }) : null;
     this.downloads = new DownloadCoordinator({ database: db, files, hashes, credit: this.credit, log, enableResume,
+      checkpointObserved: ms => this.checkpointLatency.observe(ms),
       ...(this.bandwidth ? { bandwidth: this.bandwidth } : {}) });
     this.resumes = new ResumeCoordinator(db, files, hashes, {
       handoff: (actor, task) => this.handoff(actor, task),
@@ -98,6 +102,8 @@ export class TransferCoordinator {
     if (!this.bandwidth || this.closing) throw new DatabaseError('SERVICE_MAINTENANCE');
     await this.bandwidth.setRates(userId, rates);
   }
+  operationalStats() { return { hashes: this.hashes.stats(), checkpoint: this.checkpointLatency.snapshot(),
+    recovery: this.recoveryResult, users: this.bandwidth?.throughput() ?? [] }; }
   bandwidthSnapshot(userId: string) { return this.bandwidth?.snapshot(userId) ?? null; }
   private kickAll(): void {
     if (this.closing) return;
@@ -330,6 +336,7 @@ export class TransferCoordinator {
       released: null, terminalDecision: null, announced: false, drainingOffset: null, intent: null,
       disconnect: () => { void this.fail(current, disconnectCode(peer)).catch(error => this.log('TRANSFER_FAILED', codeOf(error))); } };
     current.writer = new UploadWriter(file, Number(task.size), {
+      checkpointObserved: ms => this.checkpointLatency.observe(ms),
       ...(initial ? { initial: { durableOffset: offset, durablePrefixSha256: initial.sha256, hash: initial.hash } } : {}),
       checkpoint: async point => {
         this.remember(current, await this.db.call('tasks.checkpoint', { ...current.actor, durableOffset: String(point.durableOffset), durablePrefixSha256: point.durablePrefixSha256 }));
@@ -591,12 +598,14 @@ export class TransferCoordinator {
   }
 
   private async recover(): Promise<void> {
+    const started = performance.now(); let examined = 0;
     const recovery = new StartupRecovery(this.db, this.files, this.hashes);
     await recovery.expire();
     let cursor: string | undefined;
     do {
       const page = await this.db.call('tasks.recovery', { ...(cursor ? { cursor } : {}), limit: 20 });
       for (const record of page.tasks) {
+        examined++;
         if (!terminal(record.task)) await recovery.checkExpiry(record);
         if (record.resumable && ['PREPARING', 'READY', 'TRANSFERRING', 'PAUSING', 'PAUSED', 'INTERRUPTED'].includes(record.task.state)) {
           const failed = await recovery.retain(record);
@@ -605,6 +614,7 @@ export class TransferCoordinator {
       }
       cursor = page.nextCursor ?? undefined;
     } while (cursor);
+    this.recoveryResult = { finishedAt: new Date().toISOString(), durationMs: Math.round(performance.now() - started), examined, status: 'completed' };
   }
   private async recoverTask(record: TaskRecoveryRecord): Promise<void> {
     let task = record.task;

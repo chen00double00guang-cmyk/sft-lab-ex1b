@@ -276,7 +276,14 @@ for (const otherCredential of ['password', 'other-key'] as const) {
       } catch (error) { t.diagnostic(JSON.stringify({ uploads: [ua.snapshot(), ub.snapshot()], downloads: [ha.snapshot(), hb.snapshot()], server: f.server.stats(), logs: f.logs })); throw error; }
       assert.equal(f.server.stats().transfers?.activeTasks, 4);
       const ids = [ua.snapshot().transferId!, ha.snapshot().transferId!], allIds = [...ids, ub.snapshot().transferId!, hb.snapshot().transferId!];
-      const simultaneous = await Promise.all(allIds.map(transferId => f.db.call('tasks.get', { userId: f.user.userId, expectedAuthVersion: 1, transferId })));
+      const readPersisted = () => Promise.all(allIds.map(transferId => f.db.call('tasks.get', { userId: f.user.userId, expectedAuthVersion: 1, transferId })));
+      let simultaneous = await readPersisted();
+      // A download's local checkpoint precedes its CHECKPOINT message and the
+      // server transaction. Observe that durable boundary before revoking it.
+      await until(async () => {
+        simultaneous = await readPersisted();
+        return simultaneous.every(task => task.state === 'TRANSFERRING' && BigInt(task.durableOffset) > 0n);
+      });
       assert(simultaneous.every(task => task.state === 'TRANSFERRING' && BigInt(task.durableOffset) > 0n));
       await f.server.auth.revokeKey(f.user.userId, f.key.keyId); await failed;
       assert.equal(ea.stats().active, 0); assert.equal(f.server.stats().transfers?.activeTasks, 2); assert.equal(b.snapshot().state, 'authenticated');

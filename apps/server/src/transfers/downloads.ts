@@ -33,6 +33,7 @@ export interface DownloadCoordinatorOptions {
   database: DatabaseClient; files: ServerFiles; hashes: HashPool; credit: CreditLedger;
   enableResume?: boolean; log?(event: string, code: string): void;
   bandwidth?: TransferBandwidth;
+  checkpointObserved?(durationMs: number): void;
 }
 function downloadTask(task: TaskSnapshot): DownloadTaskSnapshot {
   if (task.direction !== 'download') throw new DatabaseError('BAD_STATE');
@@ -58,6 +59,7 @@ export class DownloadCoordinator {
   private readonly chunkBytes: number;
   private readonly enableResume: boolean;
   private readonly bandwidth: TransferBandwidth | undefined;
+  private readonly checkpointObserved: ((durationMs: number) => void) | undefined;
   private closing = false;
   private checking = false;
   private closePromise: Promise<void> | null = null;
@@ -66,6 +68,7 @@ export class DownloadCoordinator {
     this.chunkBytes = Math.min(64 * 1024, this.db.resources.maxPayloadBytes);
     this.credit = options.credit; this.log = options.log ?? (() => {});
     this.bandwidth = options.bandwidth;
+    this.checkpointObserved = options.checkpointObserved;
   }
   owns(transferId: string): boolean {
     return this.downloads.has(transferId) || [...this.retired.values()].some(value => value.actor.transferId === transferId);
@@ -215,7 +218,9 @@ export class DownloadCoordinator {
     const job = this.enqueue(value, async () => {
       await point.written;
       if ((value.stopping && !value.pausing) || terminal(value.task)) return;
-      this.remember(value, await this.db.call('tasks.checkpoint', { ...value.actor, durableOffset: String(offset), durablePrefixSha256: hash }));
+      const started = performance.now();
+      try { this.remember(value, await this.db.call('tasks.checkpoint', { ...value.actor, durableOffset: String(offset), durablePrefixSha256: hash })); }
+      finally { try { this.checkpointObserved?.(performance.now() - started); } catch { /* Metrics never alter persistence. */ } }
       if (value.admitted) this.credit.release(value.creditId, offset - value.durable);
       value.durable = offset; value.lastProgressAt = performance.now();
       this.releaseAcknowledged(value);
@@ -314,7 +319,7 @@ export class DownloadCoordinator {
           value.points.set(value.sent, point);
           point.written = value.peer.wire.event(MessageType.DATA, { leaseEpoch: value.actor.leaseEpoch },
             { transferId: bytes(value.task.transferId), offset: BigInt(offset), payload: buffer });
-          await point.written; value.lastProgressAt = performance.now();
+          await point.written; this.bandwidth?.sent(value.creditId, count); value.lastProgressAt = performance.now();
         } finally { buffer.fill(0); }
         if (oneChunk) break;
       }

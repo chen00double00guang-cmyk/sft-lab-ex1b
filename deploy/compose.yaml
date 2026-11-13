@@ -30,7 +30,7 @@ services:
     restart: "on-failure:5"
     stop_grace_period: 30s
     healthcheck:
-      # TLS + protocol HELLO only. G5 admin/DB/storage health is not implemented.
+      # Private maintenance channel probes the event loop, DB and storage.
       test: [CMD, node, dist/tools/container-health.js]
       interval: 30s
       timeout: 7s

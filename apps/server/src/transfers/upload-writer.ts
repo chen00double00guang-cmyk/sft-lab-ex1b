@@ -15,6 +15,7 @@ export interface UploadWriterOptions {
   /** Runs only after both file and metadata durability, and may issue fresh credit. */
   committed?(point: DurablePoint): Promise<void>;
   failed?(error: Error): void;
+  checkpointObserved?(durationMs: number): void;
   checkpointMs?: number;
 }
 
@@ -112,11 +113,16 @@ export class UploadWriter {
   private async sync(force = false): Promise<void> {
     this.clearTimer();
     if (!force && this.written === this.durable) return;
-    await this.file.sync();
-    if (this.fault) throw this.fault;
+    const started = performance.now();
     const point = { durableOffset: this.written, durablePrefixSha256: this.hash.copy().digest('hex') };
-    // Only a successful durable metadata transaction advances this writer's checkpoint.
-    await this.options.checkpoint(point);
+    try {
+      await this.file.sync();
+      if (this.fault) throw this.fault;
+      // Only a successful durable metadata transaction advances this writer's checkpoint.
+      await this.options.checkpoint(point);
+    } finally {
+      try { this.options.checkpointObserved?.(performance.now() - started); } catch { /* Metrics never alter persistence. */ }
+    }
     this.durable = point.durableOffset; this.prefix = point.durablePrefixSha256;
     if (this.fault) throw this.fault;
     await this.options.committed?.(point);

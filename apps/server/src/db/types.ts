@@ -85,9 +85,15 @@ export interface TaskUsage {
   /** Conservative unwritten upper bound: uncheckpointed disk tails may also be counted by statfs. */
   serviceRemainingBytes: string;
 }
+export interface MaintenanceInspection {
+  tasks: { active: number; paused: number; interrupted: number; unfinished: number; cleanup: number };
+  storage: { committedBytes: number; reservedBytes: number; cleanupBytes: number; remainingBytes: number };
+  files: { available: number; unavailable: number; retired: number };
+}
 
 export interface DbCommands {
   health: { input: Record<string, never>; output: { schemaVersion: number; journalMode: string; synchronous: number; integrity: string; users: number; auditEvents: number } };
+  'maintenance.inspect': { input: Record<string, never>; output: MaintenanceInspection };
   'users.create': { input: { username: string; credential: PasswordCredential; quotaBytes?: number; uploadBps?: number; downloadBps?: number }; output: PublicUser };
   'users.get': { input: { userId: string }; output: PublicUser | null };
   'users.setPassword': { input: { userId: string; credential: PasswordCredential }; output: PublicUser };

@@ -13,6 +13,8 @@ export class TransferBandwidth {
   private changeCount = 0;
   private closed = false;
   private maintenance = false;
+  private readonly owners = new Map<string, string>();
+  private readonly meters = new Map<string, { upload: number; download: number; slots: { second: number; upload: number; download: number }[] }>();
   constructor(private readonly db: DatabaseClient, private readonly wake: () => void, onError: (error: unknown, id: string) => void) {
     this.scheduler = new FairScheduler(onError);
   }
@@ -33,8 +35,16 @@ export class TransferBandwidth {
     }
     await pending;
   }
-  attach(id: string, userId: string, direction: TransferDirection): void { this.budget.attach(id, userId, direction); }
-  detach(id: string): void { this.scheduler.cancel(id); this.budget.detach(id); this.wake(); }
+  attach(id: string, userId: string, direction: TransferDirection): void {
+    this.budget.attach(id, userId, direction); this.owners.set(id, userId);
+    if (!this.meters.has(userId)) {
+      if (this.meters.size >= 256) {
+        const active = new Set(this.owners.values()); for (const owner of this.meters.keys()) if (!active.has(owner)) { this.meters.delete(owner); break; }
+      }
+      this.meters.set(userId, { upload: 0, download: 0, slots: [] });
+    }
+  }
+  detach(id: string): void { this.scheduler.cancel(id); this.budget.detach(id); this.owners.delete(id); this.wake(); }
   allowed(userId: string): boolean { return !this.closed && !this.maintenance && !this.blocked.has(userId); }
   schedule(userId: string, id: string, work: () => Promise<number | null>): void {
     if (this.allowed(userId)) this.scheduler.schedule(userId, id, work);
@@ -42,7 +52,28 @@ export class TransferBandwidth {
   take(id: string, bytes: number): boolean { const taken = this.budget.take(id, bytes); if (taken) this.wake(); return taken; }
   park(id: string): void { this.scheduler.cancel(id); if (this.budget.withdraw(id)) this.wake(); }
   delay(id: string, bytes: number): number | null { return this.budget.delay(id, bytes); }
-  consume(id: string, bytes: number): void { this.budget.consumeUpload(id, bytes); this.wake(); }
+  consume(id: string, bytes: number): void { this.budget.consumeUpload(id, bytes); this.record(id, 'upload', bytes); this.wake(); }
+  sent(id: string, bytes: number): void { this.record(id, 'download', bytes); }
+  private record(id: string, direction: TransferDirection, bytes: number): void {
+    const owner = this.owners.get(id), meter = owner ? this.meters.get(owner) : undefined; if (!meter) return;
+    const second = Math.floor(performance.now() / 1000); let slot = meter.slots.at(-1);
+    if (!slot || slot.second !== second) {
+      if (meter.slots.length === 10) meter.slots.shift(); slot = { second, upload: 0, download: 0 }; meter.slots.push(slot);
+    }
+    meter[direction] += bytes; slot[direction] += bytes;
+  }
+  throughput() {
+    const second = Math.floor(performance.now() / 1000), active = new Set(this.owners.values());
+    for (const userId of this.meters.keys()) if (!this.budget.hasUser(userId)) this.meters.delete(userId);
+    const ids = [...this.meters.keys()].filter(userId => active.has(userId));
+    for (const userId of [...this.meters.keys()].reverse()) if (ids.length < 32 && !active.has(userId)) ids.push(userId);
+    return ids.map(userId => {
+      const meter = this.meters.get(userId)!, recent = meter.slots.filter(value => value.second > second - 10), budget = this.budget.snapshot(userId);
+      return { userId, tasks: budget.tasks, uploadLimit: budget.uploadBps, downloadLimit: budget.downloadBps,
+        uploadBytes: meter.upload, downloadBytes: meter.download, windowSeconds: 10,
+        uploadBps: recent.reduce((sum, value) => sum + value.upload, 0) / 10, downloadBps: recent.reduce((sum, value) => sum + value.download, 0) / 10 };
+    });
+  }
   setRates(userId: string, rates: UserRates): Promise<void> {
     const limits = { uploadBps: rates.uploadBps, downloadBps: rates.downloadBps };
     bandwidthCapacity(limits.uploadBps); bandwidthCapacity(limits.downloadBps);

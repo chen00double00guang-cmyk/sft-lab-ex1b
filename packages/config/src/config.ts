@@ -13,6 +13,7 @@ export interface ServerConfig {
   readonly dataDir: string;
   readonly certFile: string;
   readonly keyFile: string;
+  readonly adminSocketFile?: string;
   readonly resources?: Readonly<ResourceLimits>;
 }
 
@@ -90,8 +91,11 @@ function absolutePath(configFile: string, value: unknown): string {
 /** Trusted process input only: do not expose filesystem paths to a renderer. */
 export async function loadServerConfig(filename: string): Promise<ServerConfig> {
   const input = await readConfig(filename);
-  fields(input, ['schemaVersion', 'host', 'port', 'dataDir', 'certFile', 'keyFile'], ['listenScope', 'resources']);
+  fields(input, ['schemaVersion', 'host', 'port', 'dataDir', 'certFile', 'keyFile'], ['listenScope', 'resources', 'adminSocketFile']);
   validateServerListener(input.host, input.listenScope);
+  const adminSocketFile = input.adminSocketFile === undefined ? undefined : absolutePath(filename, input.adminSocketFile);
+  if (adminSocketFile !== undefined && (Buffer.byteLength(adminSocketFile) > 100
+    || input.listenScope === 'container' && adminSocketFile !== '/run/app/admin.sock')) throw new ConfigError('CONFIG_INVALID');
   let resources: Readonly<ResourceLimits> | undefined;
   if (Object.hasOwn(input, 'resources')) {
     try { resources = resolveResources(input.resources); } catch { throw new ConfigError('CONFIG_INVALID'); }
@@ -99,6 +103,7 @@ export async function loadServerConfig(filename: string): Promise<ServerConfig> 
   return Object.freeze({ schemaVersion: 1, host: input.host as ServerConfig['host'], port: port(input.port),
     ...(input.listenScope === 'container' ? { listenScope: 'container' as const } : {}),
     ...(resources ? { resources } : {}),
+    ...(adminSocketFile ? { adminSocketFile } : {}),
     dataDir: absolutePath(filename, input.dataDir), certFile: absolutePath(filename, input.certFile), keyFile: absolutePath(filename, input.keyFile) });
 }
 

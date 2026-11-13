@@ -58,11 +58,11 @@ await fs.writeFile(join(root, `${prefix}-source.json`), `${JSON.stringify(before
 const guiPath = stage === 'e02' ? 'docs/验收证据/G4-E02-原生图形并行.json' : 'docs/验收证据/G4-E01D4-原生图形续传.json';
 const keyGuiPath = 'docs/验收证据/G4-E03D-原生公钥业务.json';
 const bandwidthPath = 'docs/验收证据/G4-E04-用户聚合带宽.json';
-let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', keyAgentOutput = '', keyEntrypointOutput = '', guiContent = null, keyGuiContent = null, bandwidthContent = null, bandwidthRaw = null, bandwidthEntrypointOutput = '';
+let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', keyAgentOutput = '', keyEntrypointOutput = '', guiContent = null, keyGuiContent = null, bandwidthContent = null, bandwidthRaw = null, bandwidthEntrypointOutput = '', adminEntrypointOutput = '';
 try {
   if (['e01d4', 'e02'].includes(stage)) guiContent = await fs.readFile(join(root, guiPath));
-  if (['e03d', 'e04'].includes(stage)) keyGuiContent = await fs.readFile(join(root, keyGuiPath));
-  if (stage === 'e04') { bandwidthContent = await fs.readFile(join(root, bandwidthPath)); bandwidthRaw = await fs.readFile(join(root, JSON.parse(bandwidthContent).input.path)); }
+  if (['e03d', 'e04', 'g5a2'].includes(stage)) keyGuiContent = await fs.readFile(join(root, keyGuiPath));
+  if (['e04', 'g5a2'].includes(stage)) { bandwidthContent = await fs.readFile(join(root, bandwidthPath)); bandwidthRaw = await fs.readFile(join(root, JSON.parse(bandwidthContent).input.path)); }
   for (const name of ['typecheck', 'lint', 'build']) {
     if (!(await run(name, 'npm', ['run', name])).ok) { passed = false; break; }
   }
@@ -73,28 +73,32 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
+  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
   }
-  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
+  if (passed && ['e01d4', 'e02', 'e03a', 'e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2'].includes(stage)) {
     passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
     if (passed) {
       const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
       passed = entrypoint.ok; entrypointOutput = entrypoint.output;
     }
   }
-  if (passed && ['e03c2b', 'e03d', 'e04'].includes(stage)) {
+  if (passed && ['e03c2b', 'e03d', 'e04', 'g5a2'].includes(stage)) {
     const keyAgent = await run('key-utility-agent', process.execPath, ['--import', 'tsx', 'tools/verify-key-agent.ts']);
     passed = keyAgent.ok; keyAgentOutput = keyAgent.output;
   }
-  if (passed && ['e03d', 'e04'].includes(stage)) {
+  if (passed && ['e03d', 'e04', 'g5a2'].includes(stage)) {
     const entrypoint = await run('key-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-key-agent.ts', '--production-server']);
     passed = entrypoint.ok; keyEntrypointOutput = entrypoint.output;
   }
-  if (passed && stage === 'e04') {
+  if (passed && ['e04', 'g5a2'].includes(stage)) {
     const entrypoint = await run('bandwidth-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-bandwidth-entrypoint.ts']);
     passed = entrypoint.ok; bandwidthEntrypointOutput = entrypoint.output;
+  }
+  if (passed && stage === 'g5a2') {
+    const entrypoint = await run('admin-production-entrypoint', process.execPath, ['--import', 'tsx', 'tools/verify-admin-entrypoint.ts']);
+    passed = entrypoint.ok; adminEntrypointOutput = entrypoint.output;
   }
 } catch (error) {
   passed = false; process.stderr.write(`${error.code ?? 'VERIFICATION_FAILED'}\n`);
@@ -173,7 +177,7 @@ if (stage === 'e01d3') {
     || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
 }
-if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
+if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2'].includes(stage)) {
   const scenarios = ['key-login-upload', 'cross-connection-refused', 'key-revocation-isolation', 'active-revocation-password',
     'active-revocation-other-key', 'publication-before-commit', 'publication-after-commit', 'publication-audit-failure',
     'resume-preparation-revoked', 'real-auth-deadline-expiry'];
@@ -205,7 +209,7 @@ if (['e03b', 'e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
     || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed') passed = false;
 }
-if (['e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
+if (['e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2'].includes(stage)) {
   const scenarios = ['real-worker-signature', 'real-unlock-event-loop', 'late-unlock-generation', 'real-worker-tls-bidirectional'];
   const find = scenario => keySignerEvidence.find(value => value.scenario === scenario);
   const signature = find('real-worker-signature'), timers = find('real-unlock-event-loop'), late = find('late-unlock-generation'), tls = find('real-worker-tls-bidirectional');
@@ -218,7 +222,7 @@ if (['e03c1', 'e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
     || tls.upload.independentSha256 !== tls.download.independentSha256 || tls.download.receiptAcknowledged !== true
     || tls.staleCallbackRefused !== true || tls.sameKeyFreshUnlockLoggedIn !== true || tls.workersFinally !== 0) passed = false;
 }
-if (['e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
+if (['e03c2a', 'e03c2b', 'e03d', 'e04', 'g5a2'].includes(stage)) {
   const scenarios = ['controller-tls-login-logout', 'late-controller-unlock', 'late-controller-other-user', 'logout-during-signature', 'controller-reconnect'];
   const find = scenario => desktopKeyEvidence.find(value => value.scenario === scenario);
   const login = find('controller-tls-login-logout'), late = find('late-controller-unlock'), other = find('late-controller-other-user'),
@@ -232,7 +236,7 @@ if (['e03c2a', 'e03c2b', 'e03d', 'e04'].includes(stage)) {
     || reconnect?.oldConnectionId === reconnect?.newConnectionId || reconnect?.oldGrantRefused !== true
     || reconnect?.requiredExplicitFreshUnlockAndLogin !== true || reconnect?.autoAuthenticated !== false || reconnect?.freshLoginAuthenticated !== true) passed = false;
 }
-if (['e03c2b', 'e03d', 'e04'].includes(stage)) {
+if (['e03c2b', 'e03d', 'e04', 'g5a2'].includes(stage)) {
   const value = keyAgentEvidence[0];
   if (keyAgentEvidence.length !== 1 || value?.status !== 'passed' || value?.sameConnectionAuthenticated !== true
     || value?.callerBytesClearedBeforeReply !== true || value?.publicStatusesExcludeSecretsAndPaths !== true
@@ -243,7 +247,7 @@ if (['e03c2b', 'e03d', 'e04'].includes(stage)) {
     || value?.statusMessagesChecked < 20 || !value?.agentNodeVersion || value?.agentNodeVersion !== value?.nodeVersion
     || new Set([value?.normalAgentPid, value?.crashedAgentPid, value?.restartedAgentPid]).size !== 3) passed = false;
 }
-if (['e03d', 'e04'].includes(stage)) {
+if (['e03d', 'e04', 'g5a2'].includes(stage)) {
   try {
     const gui = JSON.parse(keyGuiContent), afterGui = await fs.readFile(join(root, keyGuiPath));
     desktopKeyGuiEvidence = { path: keyGuiPath, sha256: sha(keyGuiContent), digestUnchangedDuringRun: sha(keyGuiContent) === sha(afterGui),
@@ -278,7 +282,7 @@ if (['e03d', 'e04'].includes(stage)) {
 const bandwidthEvidence = [...testOutput.matchAll(/^# BANDWIDTH_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const bandwidthEntrypointEvidence = [...bandwidthEntrypointOutput.matchAll(/^BANDWIDTH_ENTRYPOINT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 let bandwidthMeasurementEvidence = null;
-if (stage === 'e04') {
+if (['e04', 'g5a2'].includes(stage)) {
   try {
     const value = JSON.parse(bandwidthContent), raw = JSON.parse(bandwidthRaw);
     const unchanged = sha(bandwidthContent) === sha(await fs.readFile(join(root, bandwidthPath)))
@@ -311,13 +315,34 @@ if (stage === 'e04') {
         || item.independentSha256 !== entrypoint.independentSha256 || item.direction === 'download' && item.receiptAcknowledged !== true)) passed = false;
   } catch { passed = false; }
 }
-const evidence = { schemaVersion: 14, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+const adminHealthEvidence = [...testOutput.matchAll(/^# ADMIN_HEALTH_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const adminEntrypointEvidence = [...adminEntrypointOutput.matchAll(/^ADMIN_ENTRYPOINT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+if (stage === 'g5a2') {
+  const live = adminHealthEvidence[0], value = adminEntrypointEvidence[0];
+  if (adminHealthEvidence.length !== 1 || live?.healthy !== true || live?.tasks !== 4 || live?.directionsMeasured !== 2
+    || live?.activeFinally !== 0 || live?.checkpoint.count < 1 || live?.recovery.status !== 'completed'
+    || adminEntrypointEvidence.length !== 1 || value?.status !== 'passed' || value?.productionEntrypoint !== true || value?.actualCli !== true
+    || value?.socketMode !== '0600' || value?.allProcessExitsConfirmed !== true || value?.health.healthy !== true
+    || value?.active.tasks !== 4 || value?.active.connections !== 2 || value?.active.sample.healthy !== true
+    || value?.normalStop.exitCode !== 0 || value?.normalStop.durationMs >= 20000 || value?.normalStop.goawayAcknowledgments !== 2 || value?.normalStop.socketRemoved !== true
+    || value?.stalledDrain.controlledFaultInjection !== true || value?.stalledDrain.productionWatchdogUnchanged !== true
+    || value?.stalledDrain.deadlineMs !== 20000 || value?.stalledDrain.durationMs < 19900 || value?.stalledDrain.durationMs >= 22000
+    || value?.stalledDrain.exit.code !== 1 || value?.stalledDrain.exit.signal !== null || value?.stalledDrain.noFakeStopped !== true
+    || value?.rejectedDrain.exitCode !== 1 || value?.rejectedDrain.durationMs >= 20000 || value?.rejectedDrain.noFakeStopped !== true
+    || value?.recovery.databaseIntegrity !== 'ok' || value?.recovery.tasks.length !== 8
+    || value?.recovery.tasks.some(task => task.state !== 'INTERRUPTED' || Number(task.durableOffset) <= 0 || Number(task.durableOffset) >= value.recovery.completedSeedBytes)
+    || !/^[a-f0-9]{64}$/.test(value?.recovery.completedSeedSha256)) passed = false;
+}
+const evidence = { schemaVersion: 15, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
   desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence, keyAuthEvidence, keySignerEvidence, desktopKeyEvidence, keyAgentEvidence,
   desktopKeyGuiEvidence, keyEntrypointEvidence, bandwidthEvidence, bandwidthMeasurementEvidence, bandwidthEntrypointEvidence,
-  scope: stage === 'e04'
+  adminHealthEvidence, adminEntrypointEvidence,
+  scope: stage === 'g5a2'
+    ? 'Frozen G5-A2 regression retaining all E04 tests, native records and production entrypoints. Actual built service and local CLI verify private health, startup order, four live TLS tasks, normal GOAWAY/stop, real 20-second process deadline under isolated injected drain stall, explicit abnormal exit on rejected drain, and normal restart with eight real durable interrupted tasks and intact seed content. Health fault probes and maximum envelope bounds are tested. Mutating maintenance, backup/restore, final container, two-hour runtime, report/MP4/ZIP remain unfinished.'
+    : stage === 'e04'
     ? 'Frozen E04 regression with default production user bandwidth enabled. Separately hashed 32-second four-connection/eight-task TLS DATA measurement, per-task progress/fairness and eight independent disk/receipt completions are checked against the retained raw samples. New actual built --config service at 64 KiB/s confirms aggregate upload/download limits across two connections and all exits. Existing password/resume/parallel, E03 TLS/Worker/controller/native evidence, utility-Agent, production key entrypoint, platform/SQLite/Electron checks are retained. G5 maintenance, two-hour mixed runtime and final MP4/report/ZIP delivery remain unfinished.'
     : stage === 'e03d'
     ? 'Frozen E03 regression retaining the ten TLS security/revocation scenarios, four real-Worker scenarios and five controller lifecycle scenarios. Separately hashed native dialog/GUI evidence covers public-key bidirectional transfer, reload/logout, real Agent SIGKILL, fresh explicit authorization and revoked-key refusal; that native run used the staged switch. New actual built server --config and default utility-Agent runs use no capability switch and confirm fd3-only passphrase supply, normal logout, crash/recreation refusal and all process exits. Existing password/resume/parallel/platform/SQLite/Electron checks are retained. Native rejection wording is fixed and build-checked. E04 and G5 remain unfinished; no final video or delivery is claimed.'
