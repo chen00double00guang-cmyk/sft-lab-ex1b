@@ -51,3 +51,10 @@ node --import tsx tools/g3-container-acceptance.ts
 本次镜像为 `sha256:82e90c19d95946c44de74df969c1bea08db5f87a9621419776a4492e05d198c1`。构建前后对 57 个构建与宿主验收输入逐文件记录内容摘要、大小和权限，清单保持一致；清单合并摘要为 `d276bf9ee2b91b9919b46bb3ce3272fc0048e12c2edaa650e23243d3a1c1f5c3`。`.runtime/container/build-source.json` 与当前验收 JSON 中的 `deployment.sourceCapture` 保存同一份镜像关联清单，验收结束后再次核对源文件仍一致。
 
 上一镜像的通过记录保存在 `docs/验收证据/G3-业务容器-历史-2026-11-12T060009-408Z.json`；当前结果以 `G3-业务容器.json` 为准。`sft-lab_data` 与 `sft-lab_secrets` 继续保留。后续源码变更需要重建并重新验收，不沿用旧镜像结果宣称通过。
+
+
+## 2026-11-14 候选镜像更新
+
+新候选`sha256:f86fdc59d759ff017e756718a74a94eb65cdcc8af637d5f8600b7503f44fe61b`已实际重建，包含G5维护health、独立安全账本、/backups及恢复CLI。上文“仅TLS/HELLO健康”是旧镜像的历史限制；当前探针经私有维护socket真实采样DB、存储、队列与资源。四个独立命名卷为data/security/backups/secrets，秘密卷在业务服务中只读。
+
+当前基本抽查再次完成8388625字节macOS→Linux上传、容器独立读回、重启后下载与回执、隔离配置和正常停机，证据`../docs/验收证据/G3-业务容器.json`；上轮证据已单独留档。镜像构建输入98文件已逐文件复核；Linux Node24.22.3、UID10001。该基本抽查不等同最终G5-E全部P0/P1、独立安全/备份卷恢复及故障验收。不要用旧镜像或旧阶段结果代替候选验收。

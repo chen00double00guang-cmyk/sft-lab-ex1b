@@ -64,7 +64,7 @@ async function main(): Promise<void> {
     assert.equal(inspect.HostConfig.LogConfig.Config['max-size'], '10m'); assert.equal(inspect.HostConfig.LogConfig.Config['max-file'], '5');
     const mounts = inspect.Mounts.map((value: { Type: string; Destination: string; RW: boolean }) => ({ type: value.Type, destination: value.Destination, writable: value.RW }));
     assert.deepEqual(mounts.sort((a: { destination: string }, b: { destination: string }) => a.destination.localeCompare(b.destination)),
-      [{ type: 'volume', destination: '/data', writable: true }, { type: 'volume', destination: '/run/secrets/sft', writable: false },
+      [{ type: 'volume', destination: '/backups', writable: true }, { type: 'volume', destination: '/data', writable: true }, { type: 'volume', destination: '/run/secrets/sft', writable: false },
         { type: 'volume', destination: '/security', writable: true }]);
     phases.deployment = { imageId: inspect.Image, image: inspect.Config.Image, uid: inspect.Config.User,
       sourceCapture: capturedSources?.imageId === inspect.Image ? capturedSources : null,
