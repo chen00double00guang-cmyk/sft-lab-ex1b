@@ -341,6 +341,7 @@ export class MetadataStore {
       case 'tasks.cleanupComplete': return this.tasks.cleanupComplete(input);
       case 'tasks.recovery': return this.tasks.recovery(input);
       case 'tasks.inspect': return this.tasks.inspect(input);
+      case 'tasks.pruneHistory': return this.tasks.pruneHistory(input);
       case 'tasks.usage': return this.tasks.usage(input);
       case 'close': object(input, []); this.close(); return null;
       default: throw new DatabaseError('DB_BAD_REQUEST');

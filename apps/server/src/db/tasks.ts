@@ -6,7 +6,7 @@ import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/dom
 import { createErrorMetadata, createSuccessMetadata, type ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
 import { EMPTY_SHA256, normalizeName, parseResumeRequestMetadata, type DownloadTaskSnapshot, type ResumeRequestMetadata, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import { CatalogStore } from './catalog.js';
-import { DatabaseError, type CatalogActor, type TaskIdentity, type ResumeEvidence, type ResumeLookupResult, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskInspection, type TaskInspectionPage, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
+import { DatabaseError, type CatalogActor, type TaskIdentity, type ResumeEvidence, type ResumeLookupResult, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskHistoryPruned, type TaskInspection, type TaskInspectionPage, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
 import { identifier, integer, object as strictObject } from './validation.js';
 import { InspectionCursor } from './inspection-cursor.js';
 
@@ -800,6 +800,35 @@ export class TaskStore {
       return { tasks, nextCursor: last && rows.length > limit
         ? this.inspectionCursors.encode('tasks', { time: last.created_at_ms, id: last.id }) : null };
     })();
+  }
+
+  pruneHistory(input: unknown): TaskHistoryPruned {
+    const data = object(input, [], ['limit', 'protectedTransferIds']), limit = integer(data.limit === undefined ? 100 : data.limit, 1, 100);
+    const protectedIds = data.protectedTransferIds === undefined ? [] : data.protectedTransferIds;
+    if (!Array.isArray(protectedIds) || protectedIds.length > 128) throw new DatabaseError('DB_BAD_REQUEST');
+    const ids = protectedIds.map(identifier);
+    if (new Set(ids).size !== ids.length) throw new DatabaseError('DB_BAD_REQUEST');
+    return this.db.transaction(() => {
+      const now = integer(Date.now(), 0, Number.MAX_SAFE_INTEGER), retentionMs = 7 * DAY;
+      // Expiry alone is insufficient: preserve seven full days after the last
+      // terminal transition even if an old/corrupt deadline was shortened.
+      const rows = this.db.prepare(`SELECT t.id,t.user_id FROM transfers t WHERE state IN (${terminalSql})
+        AND cleanup_pending=0 AND storage_charge_bytes=0 AND reservation<>'HELD' AND connection_id IS NULL
+        AND updated_at_ms<=? AND expires_at_ms<=?
+        AND NOT EXISTS(SELECT 1 FROM name_reservations n WHERE n.transfer_id=t.id)
+        AND NOT EXISTS(SELECT 1 FROM transfer_reset_intents r WHERE r.transfer_id=t.id)
+        ${ids.length ? `AND t.id NOT IN (${ids.map(() => '?').join(',')})` : ''}
+        ORDER BY expires_at_ms,id LIMIT ?`).all(now - retentionMs, now, ...ids, limit) as { id: string; user_id: string }[];
+      const result: TaskHistoryPruned = { tasks: 0, resumeOperations: 0, receipts: 0, commitIntents: 0, retentionMs };
+      for (const row of rows) {
+        result.resumeOperations += this.db.prepare('DELETE FROM transfer_resume_operations WHERE transfer_id=?').run(row.id).changes;
+        result.receipts += this.db.prepare('DELETE FROM download_receipts WHERE transfer_id=?').run(row.id).changes;
+        result.commitIntents += this.db.prepare('DELETE FROM upload_commit_intents WHERE transfer_id=?').run(row.id).changes;
+        if (this.db.prepare('DELETE FROM transfers WHERE id=?').run(row.id).changes !== 1) throw new DatabaseError('DB_CORRUPT');
+        this.audit('TASK_HISTORY_PRUNED', row.user_id, 'OK'); result.tasks++;
+      }
+      return result;
+    }).immediate();
   }
 
   private encodeCursor(scope: string, actor: Actor | null, position: Position): string {

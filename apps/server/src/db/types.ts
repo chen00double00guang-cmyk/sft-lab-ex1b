@@ -79,6 +79,9 @@ export interface TaskRecoveryRecord {
   storageChargeBytes: string; commitIntent: UploadCommitIntent | null; resumable: boolean; resetIntent: TaskResetIntent | null;
 }
 export interface TaskRecoveryPage { tasks: TaskRecoveryRecord[]; nextCursor: string | null }
+export interface TaskHistoryPruned {
+  tasks: number; resumeOperations: number; receipts: number; commitIntents: number; retentionMs: number;
+}
 export interface InspectionInput { cursor?: string; limit?: number }
 export interface TaskInspection {
   transferId: string; userId: string; direction: 'upload' | 'download'; state: TaskSnapshot['state'];
@@ -177,6 +180,8 @@ export interface DbCommands {
   'tasks.cleanupComplete': { input: { transferId: string }; output: { releasedBytes: string } };
   'tasks.recovery': { input: { cursor?: string; limit?: number }; output: TaskRecoveryPage };
   'tasks.inspect': { input: InspectionInput; output: TaskInspectionPage };
+  /** Internal maintenance only; never clears physical cleanup debt or changes file accounting. */
+  'tasks.pruneHistory': { input: { limit?: number; protectedTransferIds?: string[] }; output: TaskHistoryPruned };
   'tasks.usage': { input: { userId: string }; output: TaskUsage };
   close: { input: Record<string, never>; output: null };
 }
