@@ -43,8 +43,7 @@ export class DesktopDownloadController {
   private readonly cleanup: typeof LocalDownload.cleanupTerminal;
   private readonly now: () => number;
   private readonly background = new Set<Promise<unknown>>();
-  private active: Record | null = null;
-  private work: Promise<void> | null = null;
+  private readonly active = new Map<Record, Promise<void>>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private generation = 0;
   private ready = false;
@@ -58,6 +57,8 @@ export class DesktopDownloadController {
   available(): boolean { return this.ready && !this.closing && !this.draining && !!this.options.identity(); }
   code(): string | null { return this.recoveryCode; }
   snapshot(): DownloadTaskView[] { return [...this.records.values()].reverse().map(record => ({ ...structuredClone(record.view), speedBytesPerSecond: this.speed(record),
+    canRecover: record.view.canRecover && !this.active.has(record), canRetry: record.view.canRetry && !this.active.has(record),
+    canCancel: record.view.canCancel && !(record.settled && this.active.has(record)),
     canPause: record.persistent && this.current(record) && !this.draining && !record.settled && !record.cancelled
       && !!record.handle && record.view.phase === "TRANSFERRING" })); }
   private current(record: Record): boolean {
@@ -93,7 +94,7 @@ export class DesktopDownloadController {
     this.ready = false; this.recoveryCode = null; this.notify();
     try {
       // Old-session finalization must finish before reading locators for a new login.
-      await this.work; await Promise.allSettled([...this.background]);
+      await Promise.all([...this.active.values()]); await Promise.allSettled([...this.background]);
       if (generation !== this.generation || this.closing) return;
       const entries = await this.options.index.list(identity);
       if (generation !== this.generation || !sameSelectionScope(scope, this.options.scope())) return;
@@ -141,7 +142,7 @@ export class DesktopDownloadController {
     if (this.records.has(entry.operationId)) throw failure("TRANSFER_DUPLICATE");
     if (this.queue.length >= 20) throw failure("TRANSFER_QUEUE_FULL");
     while (this.records.size >= 100) {
-      const oldest = [...this.records.values()].find(record => record.settled && terminal(record.view.phase)
+      const oldest = [...this.records.values()].find(record => record.settled && !this.active.has(record) && terminal(record.view.phase)
         && !record.view.canRecover && !record.view.cleanupPending);
       if (!oldest) throw failure("TASK_INDEX_FULL");
       this.records.delete(oldest.entry.operationId);
@@ -150,11 +151,13 @@ export class DesktopDownloadController {
     this.notify(); this.pump();
   }
   private pump(): void {
-    if (this.closing || this.draining || this.active || !this.queue.length) return;
-    const record = this.queue.shift()!;
-    if (!this.current(record) || record.cancelled) { this.pump(); return; }
-    this.active = record;
-    this.work = this.run(record).finally(() => { if (this.active === record) { this.active = null; this.work = null; this.pump(); } });
+    if ([...this.active.keys()].some(record => record.generation !== this.generation)) return;
+    while (!this.closing && !this.draining && this.active.size < 2 && this.queue.length) {
+      const record = this.queue.shift()!;
+      if (!this.current(record) || record.cancelled) continue;
+      const work = this.run(record).finally(() => { if (this.active.get(record) === work) this.active.delete(record); this.pump(); });
+      this.active.set(record, work);
+    }
   }
   private async run(record: Record): Promise<void> {
     try {
@@ -264,7 +267,7 @@ export class DesktopDownloadController {
       })); return;
     }
     if (command.action === "recover") {
-      if (!record.settled || !record.view.canRecover || !record.entry.binding && !(record.persistent && record.entry.state === "STAGED")) throw failure("BAD_STATE");
+      if (!record.settled || this.active.has(record) || !record.view.canRecover || !record.entry.binding && !(record.persistent && record.entry.state === "STAGED")) throw failure("BAD_STATE");
       if (record.view.refreshing) throw failure("BUSY");
       const identity = this.options.identity();
       if (!identity || !sameDownloadIdentity(record.entry, identity)) throw failure("DOWNLOAD_SCOPE");
@@ -276,7 +279,7 @@ export class DesktopDownloadController {
       this.queue.push(record); this.notify(); this.pump(); return;
     }
     if (command.action === "cleanup") {
-      if (!record.settled || !record.view.cleanupPending || record.view.refreshing) throw failure("BAD_STATE");
+      if (!record.settled || this.active.has(record) || !record.view.cleanupPending || record.view.refreshing) throw failure("BAD_STATE");
       record.view.refreshing = true; this.notify();
       const pending = (async () => {
         try {
@@ -291,6 +294,7 @@ export class DesktopDownloadController {
     }
     if (command.action === "cancel") {
       if (record.cancelled || record.view.localCommitted || record.view.phase === "COMPLETED") return;
+      if (record.settled && this.active.has(record)) throw failure("BUSY");
       if (record.settled) {
         if (!record.persistent || !record.staged || !this.options.engine.cancelStoredDownload) return;
         record.cancelled = true; record.view.phase = "CANCELLING"; record.view.canCancel = false;
@@ -301,7 +305,7 @@ export class DesktopDownloadController {
       if (record.handle) this.track(record.handle.cancel().then(value => this.progress(value)).catch(error => {
         if (this.current(record)) { record.view.commandCode = safeCode(error); this.notify(); }
       }));
-      else if (this.active !== record) {
+      else if (!this.active.has(record)) {
         const index = this.queue.indexOf(record); if (index >= 0) this.queue.splice(index, 1);
         if (record.recovery && record.persistent && this.options.engine.cancelStoredDownload) {
           this.track(this.cancelStored(record)); return;
@@ -353,7 +357,7 @@ export class DesktopDownloadController {
     }
   }
   async pause(operationId: string): Promise<DownloadTaskView> {
-    const record = this.records.get(operationId), work = this.work;
+    const record = this.records.get(operationId), work = record ? this.active.get(record) : undefined;
     if (!record || !this.current(record) || !record.persistent || !record.handle || record.settled || record.cancelled) throw failure("BAD_STATE");
     const progress = await record.handle.pause(); this.applyProgress(record, progress); await work;
     record.view.canCancel = record.persistent && record.view.canRecover && !record.view.localCommitted && !record.view.cleanupPending; this.notify();
@@ -375,10 +379,14 @@ export class DesktopDownloadController {
       record.view.phase = record.recovery ? "RECOVERY_REQUIRED" : "CANCELLED";
       record.view.code = "TRANSFER_CANCELLED"; record.view.canRecover = record.recovery;
     }
-    const record = this.active, work = this.work; if (record) this.saveActive(record);
-    await work; await record?.saving; await Promise.allSettled([...this.background]);
-    if (record?.view.commandCode) throw failure(record.view.commandCode);
-    if (record && !["PAUSED", "COMPLETED", "LOCAL_COMMITTED", "CANCELLED"].includes(record.view.phase)) throw failure(record.view.code ?? "SAVE_UNCONFIRMED");
+    const running = [...this.active]; for (const [record] of running) this.saveActive(record);
+    const outcomes = await Promise.allSettled(running.map(([, work]) => work));
+    await Promise.allSettled([...running.map(([record]) => record.saving), ...this.background]);
+    for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
+    for (const [record] of running) {
+      if (record.view.commandCode) throw failure(record.view.commandCode);
+      if (!["PAUSED", "COMPLETED", "LOCAL_COMMITTED", "CANCELLED"].includes(record.view.phase)) throw failure(record.view.code ?? "SAVE_UNCONFIRMED");
+    }
   }
   reset(preserve = false): void {
     this.generation++; this.ready = false; this.recoveryCode = null; this.draining = false;
@@ -390,6 +398,6 @@ export class DesktopDownloadController {
   }
   async close(preserve = false): Promise<void> {
     this.closing = true; this.reset(preserve); if (this.timer) clearTimeout(this.timer); this.timer = null;
-    await this.work; await Promise.allSettled([...this.background]);
+    await Promise.all([...this.active.values()]); await Promise.allSettled([...this.background]);
   }
 }

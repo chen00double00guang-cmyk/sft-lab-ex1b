@@ -146,14 +146,35 @@ test('an index failure rejects background work without issuing BEGIN; unsafe sco
   assert.equal(f.controller.snapshot()[0]?.phase, 'FAILED'); assert.equal(f.controller.snapshot()[0]?.code, 'TASK_INDEX_UNAVAILABLE');
 });
 
-test('download queue has one active and twenty waiting; cancelling staged preparation never begins a transfer', async t => {
+test('download queue has two active and twenty waiting; cancelling staged preparation never begins a transfer', async t => {
   const f = fixture(t); await f.controller.restore(); const stage = deferred<void>(); f.index.stageGate = stage.promise;
-  for (let n = 10; n <= 30; n++) f.controller.accept(input(n));
-  assert.throws(() => f.controller.accept(input(31)), { code: 'TRANSFER_QUEUE_FULL' });
-  f.controller.command({ operationId: id(11), action: 'cancel' });
-  assert.equal(f.controller.snapshot().find(row => row.operationId === id(11))?.phase, 'CANCELLED');
-  f.controller.command({ operationId: id(10), action: 'cancel' }); f.controller.reset(); stage.resolve(); await tick();
-  assert.equal(f.jobs.length, 0); assert.equal(f.index.entries.size, 0);
+  try {
+    for (let n = 10; n <= 31; n++) f.controller.accept(input(n));
+    assert.equal(f.controller.snapshot().filter(row => row.phase === 'PREPARING').length, 2);
+    assert.equal(f.controller.snapshot().filter(row => row.phase === 'QUEUED').length, 20);
+    assert.throws(() => f.controller.accept(input(32)), { code: 'TRANSFER_QUEUE_FULL' });
+    f.controller.command({ operationId: id(12), action: 'cancel' });
+    assert.equal(f.controller.snapshot().find(row => row.operationId === id(12))?.phase, 'CANCELLED');
+    f.controller.command({ operationId: id(10), action: 'cancel' }); f.controller.reset(); stage.resolve(); await tick();
+    assert.equal(f.jobs.length, 0); assert.equal(f.index.entries.size, 0);
+  } finally { f.controller.reset(); stage.resolve(); await tick(); }
+});
+
+test('two downloads have independent checkpoints and cancelling one admits a queued peer', async t => {
+  const f = fixture(t); await f.controller.restore();
+  for (let n = 10; n <= 12; n++) f.controller.accept(input(n));
+  await tick(); assert.equal(f.jobs.length, 2);
+  const [first, second] = f.jobs;
+  first!.publish({ receivedBytes: 60, durableOffset: 40 }); second!.publish({ receivedBytes: 30, durableOffset: 20 });
+  f.controller.command({ operationId: id(10), action: 'cancel' }); await tick();
+  assert.equal(f.jobs.length, 3); assert.equal(second!.settled, false);
+  second!.publish({ receivedBytes: 80, durableOffset: 70 });
+  const rows = f.controller.snapshot();
+  assert.equal(rows.find(row => row.operationId === id(10))?.phase, 'CANCELLED');
+  assert.equal(rows.find(row => row.operationId === id(11))?.durableBytes, '70');
+  assert.equal(rows.find(row => row.operationId === id(12))?.durableBytes, '0');
+  second!.finish(true, true); f.jobs[2]!.finish(true, true); await tick();
+  assert.deepEqual(f.controller.snapshot().map(row => row.phase).sort(), ['CANCELLED', 'COMPLETED', 'COMPLETED']);
 });
 
 test('download durable progress, save status and recent speed are independent of received bytes', async t => {

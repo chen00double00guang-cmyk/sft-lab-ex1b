@@ -55,9 +55,10 @@ await fs.mkdir(join(root, '.runtime'), { recursive: true, mode: 0o700 });
 await fs.mkdir(join(root, 'docs/验收证据'), { recursive: true });
 const before = await snapshot();
 await fs.writeFile(join(root, `${prefix}-source.json`), `${JSON.stringify(before, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+const guiPath = stage === 'e02' ? 'docs/验收证据/G4-E02-原生图形并行.json' : 'docs/验收证据/G4-E01D4-原生图形续传.json';
 let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', guiContent = null;
 try {
-  if (stage === 'e01d4') guiContent = await fs.readFile(join(root, 'docs/验收证据/G4-E01D4-原生图形续传.json'));
+  if (['e01d4', 'e02'].includes(stage)) guiContent = await fs.readFile(join(root, guiPath));
   for (const name of ['typecheck', 'lint', 'build']) {
     if (!(await run(name, 'npm', ['run', name])).ok) { passed = false; break; }
   }
@@ -68,11 +69,11 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && ['e01d3', 'e01d4'].includes(stage)) {
+  if (passed && ['e01d3', 'e01d4', 'e02'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
   }
-  if (passed && stage === 'e01d4') {
+  if (passed && ['e01d4', 'e02'].includes(stage)) {
     passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
     if (passed) {
       const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
@@ -95,7 +96,8 @@ const desktopDownloadEvidence = [...testOutput.matchAll(/^# DESKTOP_DOWNLOAD_IND
 const desktopProcessEvidence = [...testOutput.matchAll(/^# DESKTOP_PROCESS_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const desktopInstanceEvidence = [...instanceOutput.matchAll(/^DESKTOP_INSTANCE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const productionEntrypointEvidence = [...entrypointOutput.matchAll(/^RESUME_ENTRYPOINT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
-let desktopGuiEvidence = null;
+const desktopParallelEvidence = [...testOutput.matchAll(/^# DESKTOP_PARALLEL_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+let desktopGuiEvidence = null, desktopParallelGuiEvidence = null;
 if (stage === 'e01d4') {
   try {
     const gui = JSON.parse(guiContent), afterGui = await fs.readFile(join(root, 'docs/验收证据/G4-E01D4-原生图形续传.json'));
@@ -108,6 +110,27 @@ if (stage === 'e01d4') {
       || gui.activeAgentCrash.activeSnapshot.state !== 'TRANSFERRING' || !gui.activeAgentCrash.oldExitConfirmed
       || gui.idleAgentCrash.activeCrashAcceptance !== false || gui.changedSourceCancellation.newDataBytes !== 0
       || gui.changedSourceCancellation.finalState !== 'CANCELLED' || gui.applications.some(value => !value.exited || value.exitCode !== 0)
+      || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
+      || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed'
+      || productionEntrypointEvidence[0]?.p0NegotiatedResume !== false || productionEntrypointEvidence[0]?.p1NegotiatedResume !== true
+      || productionEntrypointEvidence[0]?.desktopSmoke.resumeNegotiated !== true) passed = false;
+  } catch { passed = false; }
+}
+if (stage === 'e02') {
+  try {
+    const gui = JSON.parse(guiContent), afterGui = await fs.readFile(join(root, guiPath));
+    desktopParallelGuiEvidence = { path: guiPath, sha256: sha(guiContent), digestUnchangedDuringRun: sha(guiContent) === sha(afterGui),
+      userId: gui.userId, connectionId: gui.connectionId, simultaneous: gui.simultaneous, cancellation: gui.cancellation, completed: gui.completed };
+    if (gui.status !== 'passed' || !desktopParallelGuiEvidence.digestUnchangedDuringRun || gui.simultaneous.tasks.length !== 4
+      || gui.simultaneous.tasks.filter(value => value.direction === 'upload').length !== 2
+      || gui.simultaneous.tasks.some(value => value.state !== 'TRANSFERRING' || value.durableBytes <= 0 || value.durableBytes >= value.totalBytes)
+      || gui.cancellation.state !== 'CANCELLED' || gui.cancellation.peers.length !== 3
+      || gui.cancellation.peers.some(value => value.state !== 'TRANSFERRING') || gui.completed.length !== 3
+      || gui.completed.some(value => value.state !== 'COMPLETED' || value.dataBytes !== value.totalBytes
+        || !/^[a-f0-9]{64}$/.test(value.independentSha256)) || gui.applications.some(value => !value.exited || value.exitCode !== 0)
+      || desktopParallelEvidence.length !== 2 || new Set(desktopParallelEvidence.map(value => value.cancelled.direction)).size !== 2
+      || desktopParallelEvidence.some(value => value.simultaneous.tasks.length !== 4 || value.simultaneous.tasks.some(task => task.durableBytes <= 0)
+        || value.completed.length !== 3 || value.completed.some(task => task.state !== 'COMPLETED' || task.dataBytes !== task.totalBytes))
       || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
       || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed'
       || productionEntrypointEvidence[0]?.p0NegotiatedResume !== false || productionEntrypointEvidence[0]?.p1NegotiatedResume !== true
@@ -129,12 +152,14 @@ if (stage === 'e01d3') {
     || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
 }
-const evidence = { schemaVersion: 7, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+const evidence = { schemaVersion: 8, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
-  desktopGuiEvidence, productionEntrypointEvidence,
-  scope: stage === 'e01d4'
+  desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence,
+  scope: stage === 'e02'
+    ? 'Frozen regression of two executors per desktop direction, independent cancellation/pause/finalization and four-task checkpoint exit. Real TLS evidence shares one user/session/TransferClient/HashPool/TaskIndex. Native four-task GUI record is separately hashed. Platform, SQLite, Electron lifecycle, production entrypoints and E01 regressions run against this frozen source. E03/E04 and G5 remain unfinished.'
+    : stage === 'e01d4'
     ? 'Frozen full regression, platform/SQLite/Electron checks, actual single-instance/Agent lifecycle, and actual production server --config plus default desktop Agent negotiation and transfer. Native GUI records are separately hashed and cover nonzero bidirectional resume, active download Agent SIGKILL, native source grants, save-and-quit, reload and four refusal cases. Production resume is enabled; E02/E03/E04 and G5 remain separate unfinished gates.'
     : stage === 'e01d3'
     ? 'Frozen regression of persistent desktop controllers, original-operation discovery, initialization intent, cancellation, checkpoint shutdown and real TLS resume. Six SIGKILL boundaries use separate Node business processes with the desktop controllers; actual Electron tests cover single-instance exclusion and idle utility-Agent SIGKILL/restart. Active Electron GUI business resume remains D4; production resume stays disabled.'

@@ -359,12 +359,14 @@ test('upload exit drain pauses active DATA and stops queued sources before openi
   const controller = f.controller(value => {
     if (value.phase === 'TRANSFERRING' && value.sentBytes >= 65542 && !saving) saving = controller.quiesce();
   });
-  await controller.restore(); const first = await f.input(Buffer.alloc(2097275, 0x51)), second = await f.input(Buffer.alloc(20, 0x52));
-  controller.accept(first); controller.accept(second); await until(() => !!saving); await saving!;
-  assert.equal(f.openCalls, 1); assert.equal(controller.snapshot().find(row => row.operationId === first.operationId)?.phase, 'PAUSED');
-  assert.equal(controller.snapshot().find(row => row.operationId === second.operationId)?.phase, 'CANCELLED');
-  const entry = (await f.index.listUploads(f.identity()))[0]!; assert.equal(entry.serverTask?.state, 'PAUSED');
-  assert.throws(() => controller.accept(second), { code: 'UPLOAD_UNAVAILABLE' });
+  await controller.restore(); const first = await f.input(Buffer.alloc(2097275, 0x51)), second = await f.input(Buffer.alloc(2097275, 0x52)),
+    queued = await f.input(Buffer.alloc(20, 0x53));
+  controller.accept(first); controller.accept(second); controller.accept(queued); await until(() => !!saving); await saving!;
+  assert.equal(f.openCalls, 2); assert.equal(controller.snapshot().find(row => row.operationId === first.operationId)?.phase, 'PAUSED');
+  assert(['PAUSED', 'CANCELLED'].includes(controller.snapshot().find(row => row.operationId === second.operationId)!.phase));
+  assert.equal(controller.snapshot().find(row => row.operationId === queued.operationId)?.phase, 'CANCELLED');
+  const entries = await f.index.listUploads(f.identity()); assert(entries.length >= 1 && entries.every(entry => entry.serverTask?.state === 'PAUSED'));
+  assert.throws(() => controller.accept(queued), { code: 'UPLOAD_UNAVAILABLE' });
 });
 
 test('download exit drain saves the real accepted checkpoint and retains its restart locator', { timeout: 20000 }, async t => {

@@ -31,7 +31,7 @@ const terminal = (phase: string): boolean => ["COMPLETED", "CANCELLED", "FAILED"
 const stopped = (phase: UploadTaskView["phase"]): boolean => terminal(phase) || ["PAUSED", "INTERRUPTED", "RECOVERY_REQUIRED"].includes(phase);
 function failure(code: string): Error & { code: string } { return Object.assign(new Error(code), { code }); }
 
-/** One active upload and twenty waiting; persistent resume requires a fresh native source grant. */
+/** Two uploads share the session's four transfer slots; resume requires a fresh native source grant. */
 export class DesktopUploadController {
   private readonly records = new Map<string, UploadRecord>();
   private readonly queue: UploadRecord[] = [];
@@ -40,8 +40,7 @@ export class DesktopUploadController {
   private readonly background = new Set<Promise<unknown>>();
   private readonly openSource: typeof SourceFile.open;
   private readonly now: () => number;
-  private active: UploadRecord | null = null;
-  private work: Promise<void> | null = null;
+  private readonly active = new Map<UploadRecord, Promise<void>>();
   private generation = 0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private closing = false;
@@ -58,11 +57,11 @@ export class DesktopUploadController {
   snapshot(): UploadTaskView[] { return [...this.records.values()].map(record => this.project(record)).reverse(); }
   private project(record: UploadRecord): UploadTaskView {
     const enabled = this.options.resumeEnabled?.() === true && this.current(record) && !this.draining;
-    const canResume = enabled && this.ready && record.persistent && record.staged && record.settled && !record.cancelled
+    const canResume = enabled && this.ready && record.persistent && record.staged && record.settled && !record.cancelled && !this.active.has(record)
       && !terminal(record.remoteTask?.state ?? record.entry?.serverTask?.state ?? "STAGED");
     return { ...record.view, speedBytesPerSecond: this.speed(record),
       canPause: enabled && !record.settled && !record.cancelled && !!record.handle && record.view.phase === "TRANSFERRING",
-      canResume, canCancel: canResume || record.view.canCancel };
+      canResume, canCancel: !(record.settled && this.active.has(record)) && (canResume || record.view.canCancel) };
   }
   available(): boolean { return !this.closing && !this.draining && (!this.options.resumeEnabled?.() || this.ready && !!this.options.index); }
   code(): string | null { return this.recoveryCode; }
@@ -72,7 +71,7 @@ export class DesktopUploadController {
     this.ready = false; this.recoveryCode = null;
     const current = (): boolean => !this.closing && generation === this.generation && sameSelectionScope(scope, this.options.scope());
     try {
-      await this.work; await Promise.allSettled([...this.background]); if (!current()) return;
+      await Promise.all([...this.active.values()]); await Promise.allSettled([...this.background]); if (!current()) return;
       const entries = await this.options.index.listUploads(identity);
       const tasks = this.options.resumeEnabled?.() && this.engine.listTasks ? await this.engine.listTasks() : [];
       if (!current()) return;
@@ -130,7 +129,7 @@ export class DesktopUploadController {
     if (persistent && (!identity || !this.options.index || !this.ready)) throw failure(this.recoveryCode ?? "TASK_INDEX_UNAVAILABLE");
     if (this.queue.length >= 20) throw failure("TRANSFER_QUEUE_FULL");
     while (this.records.size >= 100) {
-      const oldest = [...this.records.values()].find(record => terminal(record.view.phase));
+      const oldest = [...this.records.values()].find(record => record.settled && !this.active.has(record) && terminal(record.view.phase));
       if (!oldest) throw failure("TRANSFER_QUEUE_FULL");
       this.records.delete(oldest.input.operationId);
     }
@@ -152,7 +151,7 @@ export class DesktopUploadController {
     if (this.draining || !this.options.resumeEnabled?.() || !this.engine.resumeUpload || !this.options.index) throw failure("RESUME_DISABLED");
     if (!this.ready) throw failure(this.recoveryCode ?? "TASK_INDEX_UNAVAILABLE");
     const record = this.records.get(input?.operationId), identity = this.options.identity?.();
-    if (!record || !this.current(record) || !record.entry || !record.staged || !record.settled
+    if (!record || !this.current(record) || !record.entry || !record.staged || !record.settled || this.active.has(record)
       || terminal(record.remoteTask?.state ?? record.entry.serverTask?.state ?? "STAGED")) throw failure("BAD_STATE");
     if (!identity || !sameDownloadIdentity(record.entry, identity) || !sameSelectionScope(input.scope, this.options.scope())) throw failure("SELECTION_SCOPE");
     if (input.dirId !== record.entry.request.dirId || input.name !== record.entry.request.name || String(input.size) !== record.entry.request.size
@@ -164,20 +163,21 @@ export class DesktopUploadController {
     this.queue.push(record); this.notify(); this.pump();
   }
   async pause(operationId: string): Promise<UploadTaskView> {
-    const record = this.records.get(operationId), work = this.work;
+    const record = this.records.get(operationId), work = record ? this.active.get(record) : undefined;
     if (!record || !this.current(record) || !record.persistent || !record.handle || record.settled || record.cancelled) throw failure("BAD_STATE");
     const progress = await record.handle.pause(); this.applyProgress(record, progress); await work;
     record.view.canCancel = record.persistent && !terminal(record.view.phase); this.notify();
     return this.project(record);
   }
   private pump(): void {
-    if (this.closing || this.draining || this.active || !this.queue.length) return;
-    const record = this.queue.shift()!;
-    if (!this.current(record) || record.cancelled) { this.pump(); return; }
-    this.active = record;
-    this.work = this.run(record).finally(() => {
-      if (this.active === record) { this.active = null; this.work = null; this.pump(); }
-    });
+    // No new identity may open a source until every old execution has drained.
+    if ([...this.active.keys()].some(record => record.generation !== this.generation)) return;
+    while (!this.closing && !this.draining && this.active.size < 2 && this.queue.length) {
+      const record = this.queue.shift()!;
+      if (!this.current(record) || record.cancelled) continue;
+      const work = this.run(record).finally(() => { if (this.active.get(record) === work) this.active.delete(record); this.pump(); });
+      this.active.set(record, work);
+    }
   }
   private async run(record: UploadRecord): Promise<void> {
     let source: SourceFile | undefined;
@@ -292,7 +292,8 @@ export class DesktopUploadController {
     }
     if (command.action === "cancel") {
       if (record.cancelled) return;
-      if (record.persistent && record.staged && (record.settled || this.active !== record)) {
+      if (record.settled && this.active.has(record)) throw failure("BUSY");
+      if (record.persistent && record.staged && (record.settled || !this.active.has(record))) {
         if (terminal(record.remoteTask?.state ?? record.entry?.serverTask?.state ?? "STAGED")) return;
         if (!this.engine.cancelStoredTask || !this.options.index) throw failure("RESUME_UNAVAILABLE");
         const index = this.queue.indexOf(record); if (index >= 0) this.queue.splice(index, 1);
@@ -307,7 +308,7 @@ export class DesktopUploadController {
         void record.handle.cancel().then(value => this.progress(value)).catch(error => {
           if (this.current(record)) { record.view.commandCode = safeCode(error); this.notify(); }
         });
-      } else if (this.active !== record) {
+      } else if (!this.active.has(record)) {
         const index = this.queue.indexOf(record); if (index >= 0) this.queue.splice(index, 1);
         record.view.phase = "CANCELLED"; record.view.code = "TRANSFER_CANCELLED"; record.input.path = ""; this.notify();
       }
@@ -359,15 +360,19 @@ export class DesktopUploadController {
       record.cancelled = true; record.settled = true; record.input.path = "";
       record.view.phase = "CANCELLED"; record.view.code = "TRANSFER_CANCELLED"; record.view.canCancel = false;
     }
-    const record = this.active, work = this.work;
-    if (record) {
+    const running = [...this.active], cancellations: Promise<unknown>[] = [];
+    for (const [record] of running) {
       if (!record.handle) record.cancelled = true;
-      else if (record.handle.snapshot().phase === "HASHING") await record.handle.cancel();
+      else if (record.handle.snapshot().phase === "HASHING") cancellations.push(record.handle.cancel());
       else this.saveActive(record);
     }
-    await work; await record?.saving; await Promise.allSettled([...this.background]);
-    if (record?.view.commandCode) throw failure(record.view.commandCode);
-    if (record && !["PAUSED", "COMPLETED", "CANCELLED"].includes(record.view.phase)) throw failure(record.view.code ?? "SAVE_UNCONFIRMED");
+    const outcomes = await Promise.allSettled([...running.map(([, work]) => work), ...cancellations]);
+    await Promise.allSettled([...running.map(([record]) => record.saving), ...this.background]);
+    for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
+    for (const [record] of running) {
+      if (record.view.commandCode) throw failure(record.view.commandCode);
+      if (!["PAUSED", "COMPLETED", "CANCELLED"].includes(record.view.phase)) throw failure(record.view.code ?? "SAVE_UNCONFIRMED");
+    }
   }
   reset(preserve = false): void {
     this.generation += 1; this.ready = false; this.recoveryCode = null; this.draining = false;
@@ -377,7 +382,7 @@ export class DesktopUploadController {
         const pending = record.handle.cancel(); this.background.add(pending);
         void pending.finally(() => this.background.delete(pending)).catch(() => undefined);
       }
-      if (record !== this.active) record.input.path = "";
+      if (!this.active.has(record)) record.input.path = "";
     }
     this.queue.length = 0; this.records.clear(); this.notify();
   }
@@ -385,8 +390,8 @@ export class DesktopUploadController {
     if (this.closePromise) return this.closePromise;
     this.closing = true; this.reset(preserve); if (this.timer) clearTimeout(this.timer); this.timer = null;
     this.closePromise = (async () => {
-      try { if (preserve) await this.work; await this.engine.close(); }
-      finally { try { await this.work; await Promise.allSettled([...this.background]); } finally { await this.hashPool.close(); } }
+      try { if (preserve) await Promise.all([...this.active.values()]); await this.engine.close(); }
+      finally { try { await Promise.all([...this.active.values()]); await Promise.allSettled([...this.background]); } finally { await this.hashPool.close(); } }
     })();
     return this.closePromise;
   }

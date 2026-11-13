@@ -167,16 +167,51 @@ test('admission returns synchronously while opening and hashing remain pending; 
   assert.equal(source.details.closes, 1); assert.equal(f.controller.snapshot()[0]?.phase, 'COMPLETED');
 });
 
-test('desktop queue admits only one active plus twenty waiting and does not open queued files', async t => {
+test('desktop queue admits two active plus twenty waiting and does not open queued files', async t => {
   const f = fixture(t), pending = deferred<SourceFile>(); f.setOpen(() => pending.promise);
-  for (let n = 10; n <= 30; n++) f.controller.accept(input(n));
-  assert.equal(f.opens.length, 1); assert.equal(f.controller.snapshot().filter(row => row.phase === 'QUEUED').length, 20);
-  assert.throws(() => f.controller.accept(input(31)), { code: 'TRANSFER_QUEUE_FULL' });
-  f.controller.command({ operationId: id(11), action: 'cancel' });
-  assert.equal(f.controller.snapshot().find(row => row.operationId === id(11))?.phase, 'CANCELLED');
-  f.controller.accept(input(31)); assert.equal(f.opens.length, 1);
-  f.controller.reset(); pending.resolve(fakeSource().source); await tick();
-  assert.equal(f.jobs.length, 0); assert.deepEqual(f.controller.snapshot(), []);
+  try {
+    for (let n = 10; n <= 31; n++) f.controller.accept(input(n));
+    assert.equal(f.opens.length, 2); assert.equal(f.controller.snapshot().filter(row => row.phase === 'QUEUED').length, 20);
+    assert.throws(() => f.controller.accept(input(32)), { code: 'TRANSFER_QUEUE_FULL' });
+    f.controller.command({ operationId: id(12), action: 'cancel' });
+    assert.equal(f.controller.snapshot().find(row => row.operationId === id(12))?.phase, 'CANCELLED');
+    f.controller.accept(input(32)); assert.equal(f.opens.length, 2);
+    f.controller.reset(); pending.resolve(fakeSource().source); await tick();
+    assert.equal(f.jobs.length, 0); assert.deepEqual(f.controller.snapshot(), []);
+  } finally { f.controller.reset(); pending.resolve(fakeSource().source); await tick(); }
+});
+
+test('two uploads keep independent progress and cancelling either frees only its own slot', async t => {
+  const f = fixture(t);
+  for (let n = 10; n <= 12; n++) f.controller.accept(input(n));
+  await tick(); assert.equal(f.jobs.length, 2);
+  const [first, second] = f.jobs;
+  first!.publish({ transferId: id(800), phase: 'TRANSFERRING', sentBytes: 60, durableOffset: 40 });
+  second!.publish({ transferId: id(801), phase: 'TRANSFERRING', sentBytes: 30, durableOffset: 20 });
+  f.controller.command({ operationId: id(10), action: 'cancel' }); await tick();
+  assert.equal(f.jobs.length, 3); assert.equal(first!.cancelled, 1); assert.equal(second!.cancelled, 0);
+  second!.publish({ sentBytes: 80, durableOffset: 70 });
+  const rows = f.controller.snapshot();
+  assert.equal(rows.find(row => row.operationId === id(10))?.phase, 'CANCELLED');
+  assert.equal(rows.find(row => row.operationId === id(11))?.durableBytes, '70');
+  assert.equal(rows.find(row => row.operationId === id(12))?.durableBytes, '0');
+  await second!.finish('COMPLETED'); await f.jobs[2]!.finish('COMPLETED');
+});
+
+test('a new identity waits for both old opening uploads to release their sources', async t => {
+  const f = fixture(t), gates = [deferred<SourceFile>(), deferred<SourceFile>()], sources = [fakeSource(), fakeSource()];
+  try {
+    let next = 0; f.setOpen(() => gates[next++]!.promise);
+    f.controller.accept(input(10)); f.controller.accept(input(11)); assert.equal(f.opens.length, 2);
+    f.controller.reset(); const nextScope = { ...scope, connectionId: id(77), userId: id(78) }; f.setScope(nextScope);
+    f.setOpen(async () => fakeSource().source); f.controller.accept({ ...input(12), scope: nextScope });
+    assert.equal(f.opens.length, 2);
+    gates[0]!.resolve(sources[0]!.source); await tick(); assert.equal(f.opens.length, 2);
+    gates[1]!.resolve(sources[1]!.source); await tick();
+    assert.equal(f.opens.length, 3); assert.equal(f.jobs.length, 1);
+    assert.equal(f.jobs[0]!.value.clientOperationId, id(12));
+    assert(sources.every(source => source.details.closes === 1));
+  } finally { gates.forEach((gate, i) => gate.resolve(sources[i]!.source)); await tick(); }
 });
 
 test('invalid scope, changed file size, and rejected engine admission never transfer source ownership', async t => {
