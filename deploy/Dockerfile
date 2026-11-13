@@ -6,7 +6,7 @@ COPY package.json package-lock.json .npmrc ./
 RUN npm ci --ignore-scripts --cache /tmp/npm-cache && rm -rf /tmp/npm-cache
 COPY apps/server/ apps/server/
 COPY packages/ packages/
-COPY tools/build-container.mjs tools/container-health.ts tools/container-native-check.mjs tools/
+COPY tools/build-container.mjs tools/container-health.ts tools/container-native-check.mjs tools/admin.ts tools/
 RUN node tools/container-native-check.mjs > native-build.json
 RUN node tools/build-container.mjs && npm prune --omit=dev --ignore-scripts
 RUN node --input-type=module -e 'import Database from "better-sqlite3"; const db=new Database(":memory:"); if(db.pragma("integrity_check",{simple:true})!=="ok") process.exit(1); db.close();'
