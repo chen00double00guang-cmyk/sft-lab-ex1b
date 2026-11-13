@@ -39,7 +39,8 @@ export class TransferBandwidth {
   schedule(userId: string, id: string, work: () => Promise<number | null>): void {
     if (this.allowed(userId)) this.scheduler.schedule(userId, id, work);
   }
-  take(id: string, bytes: number): boolean { return this.budget.take(id, bytes); }
+  take(id: string, bytes: number): boolean { const taken = this.budget.take(id, bytes); if (taken) this.wake(); return taken; }
+  park(id: string): void { this.scheduler.cancel(id); if (this.budget.withdraw(id)) this.wake(); }
   delay(id: string, bytes: number): number | null { return this.budget.delay(id, bytes); }
   consume(id: string, bytes: number): void { this.budget.consumeUpload(id, bytes); this.wake(); }
   setRates(userId: string, rates: UserRates): Promise<void> {

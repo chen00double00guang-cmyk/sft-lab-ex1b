@@ -3,12 +3,32 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import Database from 'better-sqlite3';
+import type { DbCommand, DbCommands, TaskLeaseActor } from '../apps/server/src/db/types.js';
 import { createBandwidthFixture, fileSha256 } from './helpers/bandwidth-fixture.js';
 
 async function until(probe: () => boolean, timeout = 5000): Promise<void> {
   const deadline = performance.now() + timeout;
   while (!probe()) { assert(performance.now() < deadline, 'BANDWIDTH_TEST_DEADLINE'); await delay(5); }
 }
+test('global budget wakeups cannot announce upload credit before the BEGIN response', { timeout: 15000 }, async t => {
+  const f = await createBandwidthFixture({ rates: [4 * 1024 ** 2, 4 * 1024 ** 2] }); t.after(() => f.close());
+  const alice = await f.connect(), bob = await f.connect(1), call = f.db.call.bind(f.db);
+  let entered = false, release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  f.db.call = async <K extends Exclude<DbCommand, 'close'>>(command: K, input: DbCommands[K]['input']): Promise<DbCommands[K]['output']> => {
+    const result = await call(command, input);
+    if (command === 'tasks.start' && (input as TaskLeaseActor).userId === alice.user.userId) { entered = true; await gate; }
+    return result;
+  };
+  const pending = await f.upload(alice); void pending.done.catch(() => {});
+  try {
+    await until(() => entered);
+    const other = await f.upload(bob); await other.done;
+    assert.equal(alice.session.snapshot().state, 'authenticated'); assert.equal(pending.snapshot().sentBytes, 0);
+    assert.equal(f.snapshot().traffic.filter(value => value.userId === alice.user.userId).length, 0);
+    release(); assert.equal((await pending.done).state, 'COMPLETED');
+  } finally { release(); f.db.call = call; }
+});
 test('minimum-rate shared upload credit makes progress across two connections, pause/resume keeps the bucket', { timeout: 25000 }, async t => {
   const f = await createBandwidthFixture({ rates: [65536], bytes: 196731 }); t.after(() => f.close());
   const first = await f.connect(), second = await f.connect(), a = await f.upload(first), b = await f.upload(second);

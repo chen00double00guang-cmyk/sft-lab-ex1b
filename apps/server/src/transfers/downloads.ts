@@ -267,10 +267,10 @@ export class DownloadCoordinator {
   }
   private async pumpScheduled(value: Download): Promise<number | null> {
     if (this.closing || value.pumping || value.stopping || value.pausing || this.downloads.get(value.task.transferId) !== value
-      || !value.responseReady || !value.windowSeen || value.task.state !== 'TRANSFERRING' || !this.bandwidth!.allowed(value.actor.userId)) return null;
+      || !value.responseReady || !value.windowSeen || value.task.state !== 'TRANSFERRING' || !this.bandwidth!.allowed(value.actor.userId)) { this.bandwidth!.park(value.creditId); return null; }
     if (value.sent < Number(value.task.size)) {
       const count = Math.min(this.chunkBytes, Number(value.task.size) - value.sent);
-      if (value.sent + count > value.limit || !value.admitted || this.credit.available(value.creditId) < count) return null;
+      if (value.sent + count > value.limit || !value.admitted || this.credit.available(value.creditId) < count) { this.bandwidth!.park(value.creditId); return null; }
       if (!this.bandwidth!.take(value.creditId, count)) return this.bandwidth!.delay(value.creditId, count);
     }
     value.pumping = this.track(this.pump(value, true).finally(() => {
@@ -383,7 +383,7 @@ export class DownloadCoordinator {
     if (value.stopping || value.task.state === 'AWAITING_RECEIPT') throw new DatabaseError('BAD_STATE');
     if (metadata.phase === 'request') {
       if (!value.pausePromise) {
-        value.pausing = true; value.pauseDeadline = performance.now() + 120_000;
+        value.pausing = true; value.pauseDeadline = performance.now() + 120_000; this.bandwidth?.park(value.creditId);
         const begun = this.enqueue(value, async () => { this.remember(value, await this.db.call('tasks.pauseBegin', value.actor)); });
         value.pausePromise = (async () => {
           await begun;
@@ -456,6 +456,7 @@ export class DownloadCoordinator {
   }
   private interrupt(value: Download, code: string): void {
     value.stopping = true; value.pausing = true; value.controller.abort();
+    this.bandwidth?.park(value.creditId);
     value.interrupting ??= this.track((async () => {
       // The pump/prepare caller must return before this outer owner joins it.
       await Promise.resolve();

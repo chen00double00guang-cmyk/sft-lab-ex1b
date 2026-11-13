@@ -89,3 +89,16 @@ test('invalid consumption, missing ownership and partial overspend cannot corrup
   assert.throws(() => f.budget.consumeUpload(a, 1), { code: 'BANDWIDTH_INVALID' }); assert.throws(() => f.budget.consumeUpload(d, 1), { code: 'BANDWIDTH_INVALID' });
   assert.throws(() => f.budget.take(randomUUID(), 1), { code: 'BANDWIDTH_UNKNOWN' }); assert.equal(f.budget.snapshot(f.user).pendingUpload, 0);
 });
+
+test('a ready task keeps its turn across token timers and faster peer callbacks', () => {
+  const f = fixture(MIN_BANDWIDTH), fast = f.attach('download'), slow = f.attach('download');
+  assert(f.budget.take(fast, block)); assert.equal(f.budget.take(slow, block), false);
+  for (let turn = 0; turn < 10; turn++) assert.equal(f.budget.take(fast, block), false);
+  f.advance(1000); assert.equal(f.budget.take(fast, block), false); assert.equal(f.budget.delay(fast, block), null);
+  assert(f.budget.take(slow, block)); f.advance(1000); assert(f.budget.take(fast, block));
+});
+test('a task that loses flow permission withdraws its turn without blocking eligible peers', () => {
+  const f = fixture(MIN_BANDWIDTH), a = f.attach('upload'), b = f.attach('upload');
+  assert(f.budget.take(a, block)); f.budget.consumeUpload(a, block); assert.equal(f.budget.take(a, block), false); assert.equal(f.budget.take(b, block), false);
+  f.budget.withdraw(a); f.advance(1000); assert(f.budget.take(b, block));
+});

@@ -40,8 +40,8 @@ class ByteBucket {
     this.rate = rate; this.capacity = capacity; this.tokens = Math.min(this.tokens, capacity);
   }
 }
-interface UserBudget { upload: ByteBucket; download: ByteBucket; pendingUpload: number; references: number }
-interface TaskBudget { userId: string; direction: TransferDirection; pending: number }
+interface UserBudget { upload: ByteBucket; download: ByteBucket; pendingUpload: number; references: number; uploadWaiters: string[]; downloadWaiters: string[] }
+interface TaskBudget { userId: string; direction: TransferDirection; pending: number; waiting: boolean }
 
 /** One service-wide owner, shared by every connection and lease. No per-connection refill. */
 export class UserBandwidth {
@@ -62,14 +62,15 @@ export class UserBandwidth {
       }
     }
     if (this.users.size >= 4096) throw new BandwidthError('BANDWIDTH_LIMIT');
-    this.users.set(userId, { upload: new ByteBucket(rates.uploadBps, this.now), download: new ByteBucket(rates.downloadBps, this.now), pendingUpload: 0, references: 0 });
+    this.users.set(userId, { upload: new ByteBucket(rates.uploadBps, this.now), download: new ByteBucket(rates.downloadBps, this.now),
+      pendingUpload: 0, references: 0, uploadWaiters: [], downloadWaiters: [] });
   }
   attach(taskId: string, userId: string, direction: TransferDirection): void {
     this.identifier(taskId); this.identifier(userId);
     if (!['upload', 'download'].includes(direction) || this.tasks.has(taskId)) throw new BandwidthError('BANDWIDTH_INVALID');
     const user = this.user(userId);
     if (this.tasks.size >= 32) throw new BandwidthError('BANDWIDTH_LIMIT');
-    this.tasks.set(taskId, { userId, direction, pending: 0 }); user.references++;
+    this.tasks.set(taskId, { userId, direction, pending: 0, waiting: false }); user.references++;
   }
   private identifier(value: string): void {
     if (typeof value !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)
@@ -81,8 +82,14 @@ export class UserBandwidth {
   /** A complete next frame, never fractions that can deadlock several small windows. */
   take(taskId: string, bytes: number): boolean {
     this.count(bytes); const task = this.task(taskId), user = this.user(task.userId), bucket = user[task.direction];
+    const waiters = task.direction === 'upload' ? user.uploadWaiters : user.downloadWaiters;
+    if (!task.waiting) { task.waiting = true; waiters.push(taskId); }
+    // Ready tasks retain their turn across token timers and unrelated I/O wakeups.
+    // A fast callback cannot repeatedly overtake an older ready task.
+    if (waiters[0] !== taskId) return false;
     if (task.direction === 'upload' && user.pendingUpload + bytes > bucket.capacity) return false;
     if (!bucket.take(bytes)) return false;
+    waiters.shift(); task.waiting = false;
     if (task.direction === 'upload') { task.pending += bytes; user.pendingUpload += bytes; }
     return true;
   }
@@ -95,12 +102,21 @@ export class UserBandwidth {
   /** null means existing credit must be consumed/revoked, so a token timer cannot help. */
   delay(taskId: string, bytes: number): number | null {
     this.count(bytes); const task = this.task(taskId), user = this.user(task.userId), bucket = user[task.direction];
+    const waiters = task.direction === 'upload' ? user.uploadWaiters : user.downloadWaiters;
+    if (task.waiting && waiters[0] !== taskId) return null;
     if (task.direction === 'upload' && user.pendingUpload + bytes > bucket.capacity) return null;
     return bucket.delay(bytes);
+  }
+  /** A flow-controlled, paused or stopped task must not hold a ready task's turn. */
+  withdraw(taskId: string): boolean {
+    const task = this.tasks.get(taskId); if (!task?.waiting) return false;
+    const user = this.user(task.userId), waiters = task.direction === 'upload' ? user.uploadWaiters : user.downloadWaiters;
+    waiters.splice(waiters.indexOf(taskId), 1); task.waiting = false; return true;
   }
   /** Revoke a lease's unused permission without refunding its charged tokens. */
   detach(taskId: string): void {
     const task = this.tasks.get(taskId); if (!task) return;
+    this.withdraw(taskId);
     const user = this.user(task.userId); user.pendingUpload -= task.pending; user.references--; this.tasks.delete(taskId);
   }
   snapshot(userId: string) {

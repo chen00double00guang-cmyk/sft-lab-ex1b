@@ -400,7 +400,8 @@ export class TransferCoordinator {
   }
 
   private async grant(upload: Upload): Promise<void> {
-    if (this.closing || upload.stopping || upload.pausing || !upload.admitted || this.uploads.get(upload.task.transferId) !== upload || upload.writer.snapshot().sealed) return;
+    if (this.closing || upload.stopping || upload.pausing || !upload.admitted || !upload.announced
+      || this.uploads.get(upload.task.transferId) !== upload || upload.writer.snapshot().sealed) return;
     if (this.bandwidth) {
       this.bandwidth.schedule(upload.actor.userId, upload.creditId, async () => this.grantQuantum(upload)); return;
     }
@@ -411,10 +412,10 @@ export class TransferCoordinator {
     await upload.peer.wire.event(MessageType.WINDOW, { leaseEpoch: upload.actor.leaseEpoch, sendLimit: String(upload.limit) }, { transferId: bytes(upload.task.transferId) });
   }
   private async grantQuantum(upload: Upload): Promise<number | null> {
-    if (this.closing || upload.stopping || upload.pausing || !upload.admitted || this.uploads.get(upload.task.transferId) !== upload
-      || upload.writer.snapshot().sealed || !this.bandwidth!.allowed(upload.actor.userId)) return null;
+    if (this.closing || upload.stopping || upload.pausing || !upload.admitted || !upload.announced || this.uploads.get(upload.task.transferId) !== upload
+      || upload.writer.snapshot().sealed || !this.bandwidth!.allowed(upload.actor.userId)) { this.bandwidth!.park(upload.creditId); return null; }
     const count = Math.min(this.db.resources.maxPayloadBytes, 64 * 1024, Number(upload.task.size) - upload.limit);
-    if (count === 0 || this.credit.available(upload.creditId) < count) return null;
+    if (count === 0 || this.credit.available(upload.creditId) < count) { this.bandwidth!.park(upload.creditId); return null; }
     try {
       this.owned(upload, upload.peer, upload.actor.leaseEpoch);
       if (!this.bandwidth!.take(upload.creditId, count)) return this.bandwidth!.delay(upload.creditId, count);
@@ -444,6 +445,7 @@ export class TransferCoordinator {
         // Fence in this turn before SQLite or disk can yield. Previously accepted
         // DATA still drains through the writer; no new credit or FINISH can enter.
         upload.pausing = true;
+        this.bandwidth?.park(upload.creditId);
         const begun = this.db.call('tasks.pauseBegin', upload.actor), written = upload.writer.pause();
         void written.catch(() => {});
         upload.pausePromise = this.finishUploadPause(upload, begun, written);
@@ -506,6 +508,7 @@ export class TransferCoordinator {
     }
   }
   private async fail(upload: Upload, code: string, retire = true): Promise<void> {
+    this.bandwidth?.park(upload.creditId);
     if (upload.resumable && !upload.publishing && !upload.terminalDecision && !terminal(upload.task)
       && (interruption(code) || uncertain(code))) {
       upload.interrupted = true; upload.pausing = true;
