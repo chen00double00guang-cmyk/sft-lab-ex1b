@@ -55,7 +55,15 @@ export class DesktopUploadController {
     this.now = options.now ?? performance.now.bind(performance);
     this.engine = options.createEngine(progress => this.progress(progress));
   }
-  snapshot(): UploadTaskView[] { return [...this.records.values()].map(record => ({ ...record.view, speedBytesPerSecond: this.speed(record) })).reverse(); }
+  snapshot(): UploadTaskView[] { return [...this.records.values()].map(record => this.project(record)).reverse(); }
+  private project(record: UploadRecord): UploadTaskView {
+    const enabled = this.options.resumeEnabled?.() === true && this.current(record) && !this.draining;
+    const canResume = enabled && this.ready && record.persistent && record.staged && record.settled && !record.cancelled
+      && !terminal(record.remoteTask?.state ?? record.entry?.serverTask?.state ?? "STAGED");
+    return { ...record.view, speedBytesPerSecond: this.speed(record),
+      canPause: enabled && !record.settled && !record.cancelled && !!record.handle && record.view.phase === "TRANSFERRING",
+      canResume, canCancel: canResume || record.view.canCancel };
+  }
   available(): boolean { return !this.closing && !this.draining && (!this.options.resumeEnabled?.() || this.ready && !!this.options.index); }
   code(): string | null { return this.recoveryCode; }
   async restore(): Promise<void> {
@@ -136,11 +144,13 @@ export class DesktopUploadController {
         operationId: input.operationId, transferId: null, direction: "upload", name: input.name, dirId: input.dirId,
         phase: "QUEUED", sizeBytes: String(input.size), durableBytes: "0", sentBytes: "0", speedBytesPerSecond: 0,
         code: null, commandCode: null, canCancel: true, canRefresh: false, refreshing: false,
+        canPause: false, canResume: false,
       } };
   }
   /** The caller supplies a newly consumed native grant; the stored hint never opens a path. */
   resume(input: AuthorizedUpload): void {
     if (this.draining || !this.options.resumeEnabled?.() || !this.engine.resumeUpload || !this.options.index) throw failure("RESUME_DISABLED");
+    if (!this.ready) throw failure(this.recoveryCode ?? "TASK_INDEX_UNAVAILABLE");
     const record = this.records.get(input?.operationId), identity = this.options.identity?.();
     if (!record || !this.current(record) || !record.entry || !record.staged || !record.settled
       || terminal(record.remoteTask?.state ?? record.entry.serverTask?.state ?? "STAGED")) throw failure("BAD_STATE");
@@ -158,7 +168,7 @@ export class DesktopUploadController {
     if (!record || !this.current(record) || !record.persistent || !record.handle || record.settled || record.cancelled) throw failure("BAD_STATE");
     const progress = await record.handle.pause(); this.applyProgress(record, progress); await work;
     record.view.canCancel = record.persistent && !terminal(record.view.phase); this.notify();
-    return { ...record.view };
+    return this.project(record);
   }
   private pump(): void {
     if (this.closing || this.draining || this.active || !this.queue.length) return;
@@ -252,8 +262,11 @@ export class DesktopUploadController {
     if (now - last.at < 200 && record.samples.length > 1) record.samples[record.samples.length - 1] = { at: now, bytes: progress.sentBytes };
     else record.samples.push({ at: now, bytes: progress.sentBytes });
     while (record.samples.length > 27 || (record.samples.length > 2 && record.samples[1]!.at <= now - 5000)) record.samples.shift();
-    record.view = { ...record.view, transferId: progress.transferId, phase: progress.phase,
-      sizeBytes: String(progress.size), sentBytes: String(progress.sentBytes), durableBytes: String(progress.durableOffset),
+    // Source validation can fail before the new handle acquires a lease. Keep
+    // the original task's last confirmed checkpoint visible in that case.
+    const prior = record.recovery && !progress.task ? record.remoteTask ?? record.entry?.serverTask : null;
+    record.view = { ...record.view, transferId: progress.transferId ?? prior?.transferId ?? null, phase: progress.phase,
+      sizeBytes: String(progress.size), sentBytes: String(progress.sentBytes), durableBytes: prior?.durableOffset ?? String(progress.durableOffset),
       speedBytesPerSecond: 0, code: progress.code,
       canCancel: !stopped(progress.phase) && progress.phase !== "CANCELLING" && !record.cancelled,
       canRefresh: !!progress.transferId && progress.phase !== "CANCELLING" && !record.view.refreshing,
@@ -270,15 +283,24 @@ export class DesktopUploadController {
     if (this.draining) throw failure("APP_EXITING");
     const record = this.records.get(command.operationId);
     if (!record || !this.current(record)) throw failure("TASK_NOT_FOUND");
+    if (command.action === "pause") {
+      if (!this.project(record).canPause) throw failure("BAD_STATE");
+      const pending = this.pause(command.operationId).catch(error => {
+        if (this.current(record)) { record.view.commandCode = safeCode(error); this.notify(); }
+      });
+      this.background.add(pending); void pending.finally(() => this.background.delete(pending)).catch(() => undefined); return;
+    }
     if (command.action === "cancel") {
-      if (terminal(record.view.phase) || record.cancelled) return;
+      if (record.cancelled) return;
       if (record.persistent && record.staged && (record.settled || this.active !== record)) {
+        if (terminal(record.remoteTask?.state ?? record.entry?.serverTask?.state ?? "STAGED")) return;
         if (!this.engine.cancelStoredTask || !this.options.index) throw failure("RESUME_UNAVAILABLE");
         const index = this.queue.indexOf(record); if (index >= 0) this.queue.splice(index, 1);
         record.cancelled = true; record.view.phase = "CANCELLING"; record.view.canCancel = false; record.view.commandCode = null;
         const pending = this.cancelStored(record).finally(() => this.notify());
         this.background.add(pending); void pending.finally(() => this.background.delete(pending)).catch(() => undefined); this.notify(); return;
       }
+      if (terminal(record.view.phase)) return;
       record.cancelled = true; record.view.phase = "CANCELLING"; record.view.canCancel = false;
       record.view.canRefresh = false; record.view.commandCode = null; this.notify();
       if (record.handle) {

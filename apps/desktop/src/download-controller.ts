@@ -30,6 +30,11 @@ const invalidLocalEvidence = new Set(["LOCAL_CHANGED", "LOCAL_UNSAFE", "LOCAL_HA
   "LOCAL_RECOVERY_REQUIRED", "LOCAL_NOT_COMMITTED", "LOCAL_BAD_INPUT", "LOCAL_NOT_FOUND", "LOCAL_IO", "LOCAL_CONFLICT", "LOCAL_EXPIRED",
   "HASH_FILE_CHANGED", "HASH_MISMATCH"]);
 function failure(code: string): Error & { code: string } { return Object.assign(new Error(code), { code }); }
+const remoteStopped = (progress?: DownloadProgress): boolean => !!progress?.task
+  && ["FAILED", "CANCELLED", "EXPIRED"].includes(progress.task.state);
+// A validated expiry response closes resume immediately. Physical cleanup still
+// requires a bound terminal snapshot from status/cancellation and local checks.
+const recoveryBlocked = (progress?: DownloadProgress): boolean => remoteStopped(progress) || progress?.code === "TASK_EXPIRED";
 
 /** A bounded UI projection; the private index locates disk manifests but never proves publication. */
 export class DesktopDownloadController {
@@ -52,7 +57,9 @@ export class DesktopDownloadController {
   }
   available(): boolean { return this.ready && !this.closing && !this.draining && !!this.options.identity(); }
   code(): string | null { return this.recoveryCode; }
-  snapshot(): DownloadTaskView[] { return [...this.records.values()].reverse().map(record => ({ ...structuredClone(record.view), speedBytesPerSecond: this.speed(record) })); }
+  snapshot(): DownloadTaskView[] { return [...this.records.values()].reverse().map(record => ({ ...structuredClone(record.view), speedBytesPerSecond: this.speed(record),
+    canPause: record.persistent && this.current(record) && !this.draining && !record.settled && !record.cancelled
+      && !!record.handle && record.view.phase === "TRANSFERRING" })); }
   private current(record: Record): boolean {
     return !this.closing && record.generation === this.generation && this.records.get(record.entry.operationId) === record
       && sameSelectionScope(record.scope, this.options.scope());
@@ -77,6 +84,7 @@ export class DesktopDownloadController {
         durableBytes: "0", receivedBytes: "0", speedBytesPerSecond: 0, code: null, commandCode: null,
         canCancel: true, canRefresh: false, refreshing: false, localCommitted: false, receiptAcknowledged: false,
         canRecover: false, cleanupPending: false, canRetry: false,
+        canPause: false,
       } };
   }
   async restore(): Promise<void> {
@@ -111,7 +119,7 @@ export class DesktopDownloadController {
           if (record.view.localCommitted) record.view.durableBytes = record.view.receivedBytes = entry.file.size;
         } else {
           record.view.phase = entry.binding ? entry.state === "PAUSED" || entry.state === "INTERRUPTED" ? entry.state : "RECOVERY_REQUIRED" : "FAILED";
-          record.view.code = entry.code ?? "RECOVERY_REQUIRED";
+          record.view.code = entry.code ?? (entry.state === "PAUSED" ? null : "RECOVERY_REQUIRED");
           record.view.canRecover = !!entry.binding || record.persistent && entry.state === "STAGED";
           record.view.cleanupPending = !record.view.canRecover || entry.state === "FAILED";
         }
@@ -182,8 +190,9 @@ export class DesktopDownloadController {
       record.settled = true; record.view.canCancel = false;
       await this.finalize(record);
       record.view.canRecover = (!!record.entry.binding || record.persistent && record.entry.state === "STAGED") && !record.view.receiptAcknowledged
-        && (record.view.localCommitted || record.staged);
-      record.view.canCancel = record.persistent && record.view.canRecover && !record.view.localCommitted && !record.view.cleanupPending;
+        && (record.view.localCommitted || record.staged) && !recoveryBlocked(record.handle?.snapshot());
+      record.view.canCancel = record.persistent && record.staged && !record.view.localCommitted && !record.view.cleanupPending
+        && (record.view.canRecover || recoveryBlocked(record.handle?.snapshot()));
       record.view.canRefresh = !!record.handle && !!record.view.transferId && !record.view.canRecover;
       record.view.canRetry = !record.staged && !record.view.localCommitted && !record.view.cleanupPending
         && ["FAILED", "CANCELLED"].includes(record.view.phase);
@@ -193,15 +202,16 @@ export class DesktopDownloadController {
   private async finalize(record: Record): Promise<void> {
     if (!record.staged) return;
     const saved = record.view.localCommitted, acknowledged = record.view.receiptAcknowledged;
-    const retain = !!record.entry.binding && record.persistent && record.view.phase !== "CANCELLED";
-    record.entry.state = acknowledged ? "ACKNOWLEDGED" : saved ? "LOCAL_COMMITTED"
+    const cleanupStopped = record.cancelled && remoteStopped(record.handle?.snapshot()) && !saved;
+    const retain = !!record.entry.binding && record.persistent && record.view.phase !== "CANCELLED" && !cleanupStopped;
+    record.entry.state = acknowledged ? "ACKNOWLEDGED" : saved ? "LOCAL_COMMITTED" : cleanupStopped ? "FAILED"
       : record.persistent && ["STAGED", "INITIALIZING"].includes(record.entry.state) && record.view.phase !== "CANCELLED" ? record.entry.state : retain
       ? record.view.phase === "PAUSED" || record.view.phase === "INTERRUPTED" ? record.view.phase : "RECOVERY_REQUIRED"
       : record.view.phase === "CANCELLED" ? "CANCELLED" : record.recovery ? "RECOVERY_REQUIRED" : "FAILED";
     record.entry.code = record.view.code;
     try {
       await this.options.index.finish(record.entry.operationId, record.entry.state, record.entry.code);
-      if (saved && !acknowledged || record.recovery && !saved && record.view.phase !== "CANCELLED" || retain && !acknowledged
+      if (saved && !acknowledged || record.recovery && !saved && record.view.phase !== "CANCELLED" && !cleanupStopped || retain && !acknowledged
         || record.persistent && record.entry.state === "STAGED") return;
       if (record.entry.binding) await this.cleanup(record.entry.selection, record.entry.binding);
       await this.options.index.remove(record.entry.operationId); record.staged = false; record.view.cleanupPending = false;
@@ -229,9 +239,10 @@ export class DesktopDownloadController {
     const saved = progress.localCommitted || record.recovery && record.savedBeforeRecovery;
     // Receipt-only retries must not erase an earlier verified local save merely
     // because TASK_STATUS failed before the new handle could reopen its manifest.
-    const phase = record.recovery && (progress.phase === "FAILED" || progress.phase === "CANCELLED" && (!record.cancelled || saved))
+    const phase = record.recovery && !recoveryBlocked(progress) && (progress.phase === "FAILED" || progress.phase === "CANCELLED" && (!record.cancelled || saved))
       ? saved ? "LOCAL_COMMITTED" : "RECOVERY_REQUIRED" : progress.phase;
-    const recoverable = record.settled && !!record.entry.binding && !progress.receiptAcknowledged && (saved || record.staged);
+    const recoverable = record.settled && !!record.entry.binding && !progress.receiptAcknowledged && (saved || record.staged)
+      && !recoveryBlocked(progress);
     record.view = { ...record.view, transferId: progress.transferId, phase, sizeBytes: String(progress.size),
       durableBytes: saved ? String(progress.size) : String(progress.durableOffset),
       receivedBytes: saved ? String(progress.size) : String(progress.receivedBytes), code: progress.code,
@@ -246,6 +257,12 @@ export class DesktopDownloadController {
     if (this.draining) throw failure("APP_EXITING");
     const record = this.records.get(command.operationId);
     if (!record || !this.current(record)) throw failure("TASK_NOT_FOUND");
+    if (command.action === "pause") {
+      if (!record.persistent || record.settled || record.cancelled || !record.handle || record.view.phase !== "TRANSFERRING") throw failure("BAD_STATE");
+      this.track(this.pause(command.operationId).catch(error => {
+        if (this.current(record)) { record.view.commandCode = safeCode(error); this.notify(); }
+      })); return;
+    }
     if (command.action === "recover") {
       if (!record.settled || !record.view.canRecover || !record.entry.binding && !(record.persistent && record.entry.state === "STAGED")) throw failure("BAD_STATE");
       if (record.view.refreshing) throw failure("BUSY");
@@ -329,9 +346,9 @@ export class DesktopDownloadController {
     } catch (error) { record.view.phase = "RECOVERY_REQUIRED"; record.view.commandCode = safeCode(error); }
     finally {
       record.settled = true; record.cancelled = false;
-      record.view.canRecover = record.staged && !record.view.cleanupPending;
+      record.view.canRecover = record.staged && !record.view.cleanupPending && !recoveryBlocked(record.handle?.snapshot());
       record.view.canCancel = record.staged && !record.view.localCommitted && !record.view.cleanupPending;
-      record.view.canRetry = !record.staged && !record.view.localCommitted && !record.view.cleanupPending && record.view.phase === "CANCELLED";
+      record.view.canRetry = !record.staged && !record.view.localCommitted && !record.view.cleanupPending && ["FAILED", "CANCELLED"].includes(record.view.phase);
       this.notify();
     }
   }

@@ -354,6 +354,7 @@ export class DownloadManager {
     // A published file wins over cancellation. Otherwise confirm the remote
     // terminal state before removing an intact recoverable local checkpoint.
     const stored = job.local.snapshot();
+    job.received = job.written = job.durable = stored.durableOffset; this.publish(job);
     let local = stored;
     if (stored.state === 'COMMITTING') local = await job.local.cancel();
     if (!local.receipt) { await this.cancelRemote(job); local = await job.local.cancel(); }
@@ -405,7 +406,7 @@ export class DownloadManager {
     job.received = job.written = job.durable = local?.durableOffset ?? 0; this.publish(job);
     this.check(job);
     if (local?.state === 'COMMITTING' && job.task!.state !== 'AWAITING_RECEIPT') fail('DOWNLOAD_RECOVERY_REQUIRED');
-    if (terminal(job.task!)) fail('DOWNLOAD_RECOVERY_REQUIRED');
+    if (terminal(job.task!)) fail(job.task!.error?.code ?? 'DOWNLOAD_RECOVERY_REQUIRED');
     const metadata = { direction: 'download', resumeOperationId: job.resumeOperationId!, expectedLeaseEpoch: job.task!.leaseEpoch,
       clientOperationId: job.operationId, objectId: job.binding!.objectId, version: job.binding!.version,
       size: String(job.size), sha256: job.binding!.sha256, durableOffset: String(local?.durableOffset ?? 0),
@@ -429,7 +430,16 @@ export class DownloadManager {
         this.applyTask(job, task, true);
       } });
       if (!response) invalid('Missing download recovery response');
-      if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+      if (response.type === MessageType.ERROR) {
+        // Expiry can be committed while RESUME is being prepared. Its ERROR
+        // carries no snapshot: obtain the bound terminal facts before the UI
+        // may offer checkpoint cleanup. An unavailable status leaves recovery
+        // evidence intact and does not replace the original resume failure.
+        if (response.metadata.code === 'TASK_EXPIRED') {
+          try { await this.recoveryStatus(job); } catch { /* No inferred terminal state. */ }
+        }
+        throw new RemoteError(response.metadata);
+      }
       this.check(job);
       if (!job.lease) {
         if (job.task!.state === 'AWAITING_RECEIPT') {
@@ -708,7 +718,8 @@ export class DownloadManager {
     } else {
       const cancelled = !job.failure && ((job.task?.state === 'CANCELLED' && (!error || error.code === 'TRANSFER_CANCELLED'))
         || (!job.task && !job.remotePossible && job.cancelRequested));
-      job.code = cancelled ? 'TRANSFER_CANCELLED' : job.failure?.code ?? error?.code ?? job.task?.error?.code ?? 'DOWNLOAD_FAILED';
+      const stoppedCode = job.cancelOnly && job.task && ['FAILED', 'EXPIRED'].includes(job.task.state) ? job.task.error?.code : undefined;
+      job.code = cancelled ? 'TRANSFER_CANCELLED' : job.failure?.code ?? stoppedCode ?? error?.code ?? job.task?.error?.code ?? 'DOWNLOAD_FAILED';
       job.phase = cancelled ? 'CANCELLED' : job.channel.resume === true && interruption(job.code) ? 'INTERRUPTED' : 'FAILED';
       job.reject(new DownloadError(job.code));
     }

@@ -100,7 +100,8 @@ export class AgentSessionController {
       code: this.code ?? value.code, retry: { ...this.retry }, requiresLoginAgain: this.requiresLoginAgain,
       directory: structuredClone(this.directory), uploads: this.uploads?.snapshot() ?? [], uploadAvailable: this.uploads?.available() ?? false,
       downloads: this.downloads?.snapshot() ?? [], downloadAvailable: this.downloads?.available() ?? false,
-      downloadRecoveryCode: this.options.downloadIndexCode ?? this.downloads?.code() ?? null };
+      downloadRecoveryCode: this.options.downloadIndexCode ?? this.downloads?.code() ?? null,
+      uploadRecoveryCode: this.options.downloadIndexCode ?? this.uploads?.code() ?? null, resumeEnabled: this.resumeEnabled() };
   }
   private publish(): void { this.onState(this.snapshot()); }
   private publishTransfers(): void {
@@ -157,6 +158,11 @@ export class AgentSessionController {
     if (this.directory.state !== "ready" || entry?.kind !== "file" || !entry.actions.includes("READ")
       || JSON.stringify(entry.file) !== JSON.stringify(input.file)) throw failure("INVALID_DOWNLOAD");
     this.checkTransferQueue(); this.downloads.accept(input);
+  }
+  resumeUpload(input: AuthorizedUpload): void {
+    if (this.stoppingTransfers) throw failure("APP_EXITING");
+    if (!this.uploads) throw failure("UPLOAD_UNAVAILABLE");
+    this.checkTransferQueue(); this.uploads.resume(input);
   }
   downloadCommand(command: DownloadCommand): void {
     if (!this.downloads) throw failure("DOWNLOAD_UNAVAILABLE");

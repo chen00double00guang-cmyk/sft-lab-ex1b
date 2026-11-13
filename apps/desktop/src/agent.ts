@@ -18,6 +18,7 @@ try {
   downloadIndex = await DownloadTaskIndex.open(indexRoot);
 } catch (error) { downloadIndexCode = safeCode(error, "TASK_INDEX_UNAVAILABLE"); }
 const controller = new AgentSessionController(() => publishStatus(), { ...(downloadIndex ? { downloadIndex, uploadIndex: downloadIndex } : {}),
+  enableResume: true,
   ...(downloadIndexCode ? { downloadIndexCode } : {}) });
 
 function publishStatus(): void {
@@ -58,6 +59,7 @@ async function request(command: AgentRequest): Promise<void> {
         await controller.browseDirectory(command.command); break;
       }
       case "upload": controller.acceptUpload(command.upload); break;
+      case "resume-upload": controller.resumeUpload(command.upload); break;
       case "download": controller.acceptDownload(command.download); break;
       case "download-task": controller.downloadCommand(command.command); break;
       case "task": controller.taskCommand(command.command); break;

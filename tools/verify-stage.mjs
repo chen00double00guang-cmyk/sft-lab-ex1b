@@ -55,8 +55,9 @@ await fs.mkdir(join(root, '.runtime'), { recursive: true, mode: 0o700 });
 await fs.mkdir(join(root, 'docs/验收证据'), { recursive: true });
 const before = await snapshot();
 await fs.writeFile(join(root, `${prefix}-source.json`), `${JSON.stringify(before, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
-let passed = true, testOutput = '', instanceOutput = '';
+let passed = true, testOutput = '', instanceOutput = '', entrypointOutput = '', guiContent = null;
 try {
+  if (stage === 'e01d4') guiContent = await fs.readFile(join(root, 'docs/验收证据/G4-E01D4-原生图形续传.json'));
   for (const name of ['typecheck', 'lint', 'build']) {
     if (!(await run(name, 'npm', ['run', name])).ok) { passed = false; break; }
   }
@@ -67,9 +68,16 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && stage === 'e01d3') {
+  if (passed && ['e01d3', 'e01d4'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
+  }
+  if (passed && stage === 'e01d4') {
+    passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
+    if (passed) {
+      const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
+      passed = entrypoint.ok; entrypointOutput = entrypoint.output;
+    }
   }
 } catch (error) {
   passed = false; process.stderr.write(`${error.code ?? 'VERIFICATION_FAILED'}\n`);
@@ -86,6 +94,26 @@ const desktopUploadEvidence = [...testOutput.matchAll(/^# DESKTOP_UPLOAD_INDEX_E
 const desktopDownloadEvidence = [...testOutput.matchAll(/^# DESKTOP_DOWNLOAD_INDEX_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const desktopProcessEvidence = [...testOutput.matchAll(/^# DESKTOP_PROCESS_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const desktopInstanceEvidence = [...instanceOutput.matchAll(/^DESKTOP_INSTANCE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const productionEntrypointEvidence = [...entrypointOutput.matchAll(/^RESUME_ENTRYPOINT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+let desktopGuiEvidence = null;
+if (stage === 'e01d4') {
+  try {
+    const gui = JSON.parse(guiContent), afterGui = await fs.readFile(join(root, 'docs/验收证据/G4-E01D4-原生图形续传.json'));
+    desktopGuiEvidence = { path: 'docs/验收证据/G4-E01D4-原生图形续传.json', sha256: sha(guiContent),
+      digestUnchangedDuringRun: sha(guiContent) === sha(afterGui), transfers: gui.transfers };
+    if (gui.status !== 'passed' || !desktopGuiEvidence.digestUnchangedDuringRun || gui.transfers.length !== 2
+      || gui.transfers.some(value => value.state !== 'COMPLETED' || value.finalStartOffset <= 0
+        || value.finalEpochDataBytes !== value.totalBytes - value.finalStartOffset)
+      || gui.safety.length !== 4 || gui.safety.some(value => value.newDataBytes !== 0)
+      || gui.activeAgentCrash.activeSnapshot.state !== 'TRANSFERRING' || !gui.activeAgentCrash.oldExitConfirmed
+      || gui.idleAgentCrash.activeCrashAcceptance !== false || gui.changedSourceCancellation.newDataBytes !== 0
+      || gui.changedSourceCancellation.finalState !== 'CANCELLED' || gui.applications.some(value => !value.exited || value.exitCode !== 0)
+      || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
+      || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed'
+      || productionEntrypointEvidence[0]?.p0NegotiatedResume !== false || productionEntrypointEvidence[0]?.p1NegotiatedResume !== true
+      || productionEntrypointEvidence[0]?.desktopSmoke.resumeNegotiated !== true) passed = false;
+  } catch { passed = false; }
+}
 if (stage === 'e01c3' && networkEvidence.length !== 6) passed = false;
 if (stage === 'e01d1' && clientUploadEvidence.length !== 5) passed = false;
 if (stage === 'e01d2' && (clientDownloadEvidence.length !== 7 || clientDownloadEvidence.some(value =>
@@ -101,11 +129,14 @@ if (stage === 'e01d3') {
     || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
 }
-const evidence = { schemaVersion: 6, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+const evidence = { schemaVersion: 7, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
-  scope: stage === 'e01d3'
+  desktopGuiEvidence, productionEntrypointEvidence,
+  scope: stage === 'e01d4'
+    ? 'Frozen full regression, platform/SQLite/Electron checks, actual single-instance/Agent lifecycle, and actual production server --config plus default desktop Agent negotiation and transfer. Native GUI records are separately hashed and cover nonzero bidirectional resume, active download Agent SIGKILL, native source grants, save-and-quit, reload and four refusal cases. Production resume is enabled; E02/E03/E04 and G5 remain separate unfinished gates.'
+    : stage === 'e01d3'
     ? 'Frozen regression of persistent desktop controllers, original-operation discovery, initialization intent, cancellation, checkpoint shutdown and real TLS resume. Six SIGKILL boundaries use separate Node business processes with the desktop controllers; actual Electron tests cover single-instance exclusion and idle utility-Agent SIGKILL/restart. Active Electron GUI business resume remains D4; production resume stays disabled.'
     : stage === 'e01d2'
     ? 'Frozen regression of opt-in download pause, retained interruption, bounded data reset and receipt/publication recovery over real TLS, plus actual platform smoke. Persistent task discovery, Agent lifecycle and GUI resume acceptance remain D3/D4; production resume stays disabled.'

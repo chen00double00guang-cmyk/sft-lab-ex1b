@@ -33,6 +33,7 @@ import {
   validDirectoryId,
   validTaskCommand,
   validUploadInput,
+  validUploadResumeInput,
   validDownloadInput,
   validDownloadCommand,
   type ActionResult,
@@ -123,6 +124,7 @@ const shutdownResults = new Map<UtilityProcess, AgentShutdownResult>();
 let smokeCredentialsIssued = false;
 let smokeVerifiedReload = false;
 let smokeExpected: Extract<SmokeBootstrap, { phase: "verify" }> | null = null;
+let smokeResumeNegotiated = false;
 let smokeFixtureDirectory: string | null = null;
 let smokeDownloadPath: string | null = null;
 let smokeDownloadVerification: Promise<void> | null = null;
@@ -239,7 +241,7 @@ function selectionScope(): SelectionScope | null {
   return profileGrant && currentSession.state === "authenticated" && currentSession.user && currentSession.connectionId && agentRuntime.pid
     ? { profileId: profileGrant.profile.id, connectionId: currentSession.connectionId, userId: currentSession.user.userId, agentPid: agentRuntime.pid } : null;
 }
-async function grantSelectedPath(kind: FileSelection["kind"], selectedPath: string, scope: SelectionScope | null, file?: TransferFile): Promise<SelectionResult> {
+async function grantSelectedPath(kind: FileSelection["kind"], selectedPath: string, scope: SelectionScope | null, file?: TransferFile, uploadOperationId?: string): Promise<SelectionResult> {
   if (kind === "destination") {
     if (!file || !scope) return { status: "error", code: "UNAVAILABLE", message: "请先选择当前可读取的文件。" };
     try { await lstat(selectedPath); return { status: "error", code: "LOCAL_CONFLICT", message: "该位置已有同名文件，请另选名称或位置。" }; }
@@ -254,7 +256,8 @@ async function grantSelectedPath(kind: FileSelection["kind"], selectedPath: stri
   if (!sameSelectionScope(scope, selectionScope())) return { status: "error", code: "UNAVAILABLE", message: "账号或连接已变化，请重新选择文件。" };
   const selection = selections.add({ kind, name: path.basename(selectedPath), sizeBytes: kind === "source" ? info.size.toString() : null,
     selectedPath: kind === "source" ? canonical : path.join(canonical, path.basename(selectedPath)),
-    identity: { dev: info.dev.toString(), ino: info.ino.toString() }, scope, ...(file ? { file } : {}) });
+    identity: { dev: info.dev.toString(), ino: info.ino.toString() }, scope, ...(file ? { file } : {}),
+    ...(uploadOperationId ? { uploadOperationId } : {}) });
   return { status: "selected", selection };
 }
 
@@ -263,7 +266,7 @@ function visibleDownload(fileId: string): TransferFile | null {
   return currentSession.state === "authenticated" && currentSession.directory.state === "ready"
     && entry?.kind === "file" && entry.actions.includes("READ") ? structuredClone(entry.file) : null;
 }
-async function chooseFile(kind: FileSelection["kind"], file?: TransferFile): Promise<SelectionResult> {
+async function chooseFile(kind: FileSelection["kind"], file?: TransferFile, uploadOperationId?: string): Promise<SelectionResult> {
   if (!window || window.isDestroyed() || shuttingDown) {
     return { status: "error", code: "UNAVAILABLE", message: "窗口暂不可用，请重新打开应用。" };
   }
@@ -278,7 +281,7 @@ async function chooseFile(kind: FileSelection["kind"], file?: TransferFile): Pro
     let selectedPath: string;
     if (kind === "source") {
       const result = await dialog.showOpenDialog(window, {
-        title: "选择本地上传文件",
+        title: uploadOperationId ? "重新选择原上传文件 · 将核验完整内容" : "选择本地上传文件",
         buttonLabel: "选择文件",
         properties: ["openFile", "dontAddToRecent"],
       });
@@ -305,7 +308,7 @@ async function chooseFile(kind: FileSelection["kind"], file?: TransferFile): Pro
       }
     }
     if (shuttingDown || !window || window.isDestroyed()) return { status: "cancelled" };
-    return await grantSelectedPath(kind, selectedPath, scope, file);
+    return await grantSelectedPath(kind, selectedPath, scope, file, uploadOperationId);
   } catch {
     return {
       status: "error",
@@ -351,6 +354,7 @@ async function importProfile(): Promise<ProfileResult> {
 type Operation = { operation: "connect"; profile: ClientProfile } | { operation: "login"; username: string; password: string }
   | { operation: "logout" | "disconnect" } | { operation: "directory"; command: DirectoryCommand }
   | { operation: "upload"; upload: AuthorizedUpload } | { operation: "task"; command: TaskCommand }
+  | { operation: "resume-upload"; upload: AuthorizedUpload }
   | { operation: "download"; download: AuthorizedDownload } | { operation: "download-task"; command: DownloadCommand };
 
 function requestAgent(operation: Operation): Promise<ActionResult> {
@@ -574,6 +578,27 @@ function registerIpc(): void {
     if (!currentSession.uploads.some(task => task.operationId === command.operationId)) return actionError("TASK_NOT_FOUND");
     return requestAgent({ operation: "task", command });
   });
+  ipcMain.handle(IPC.selectUploadResume, async (event, ...args: unknown[]) => {
+    validateInvocation(event, args, 1); const operationId = args[0];
+    if (!validDirectoryId(operationId)) return actionError("INVALID_INPUT");
+    if (!selectionScope()) return actionError("AUTH_REQUIRED");
+    if (!currentSession.resumeEnabled || !currentSession.uploads.some(task => task.operationId === operationId && task.canResume)) return actionError("BAD_STATE");
+    return chooseFile("source", undefined, operationId);
+  });
+  ipcMain.handle(IPC.resumeUpload, async (event, ...args: unknown[]) => {
+    validateInvocation(event, args, 1); const input = args[0], scope = selectionScope();
+    if (!validUploadResumeInput(input)) return actionError("INVALID_UPLOAD");
+    if (!scope) return actionError("AUTH_REQUIRED");
+    if (dialogOpen || pendingRequests.size >= 4) return actionError("BUSY");
+    const task = currentSession.uploads.find(task => task.operationId === input.operationId);
+    if (!currentSession.resumeEnabled || !task?.canResume) return actionError("BAD_STATE");
+    try {
+      const grant = selections.consumeSource(input.selectionId, scope, input.operationId), bytes = BigInt(grant.selection.sizeBytes ?? "-1");
+      if (bytes < 0n || bytes > 2147483648n || String(bytes) !== task.sizeBytes) return actionError("SOURCE_CHANGED");
+      return await requestAgent({ operation: "resume-upload", upload: { operationId: input.operationId, dirId: task.dirId, name: task.name,
+        path: grant.selectedPath, identity: grant.identity, size: Number(bytes), scope } });
+    } catch (error) { return actionError(error); }
+  });
   ipcMain.handle(IPC.startDownload, async (event, ...args: unknown[]) => {
     validateInvocation(event, args, 1);
     const input = args[0], scope = selectionScope();
@@ -645,6 +670,7 @@ function registerIpc(): void {
       if (args[0] === "authenticated" && !smokeExpected && currentSession.state === "authenticated"
         && currentSession.connectionId && currentSession.user && agentRuntime.pid && (!directorySmoke || directorySmokeTracker.readyToReload)
         && (!uploadSmoke || uploadSmokeTracker.readyToReload) && (!downloadSmoke || downloadSmokeTracker.readyToReload)) {
+        smokeResumeNegotiated = currentSession.resumeEnabled;
         smokeExpected = { phase: "verify", flow: smokeFlow, agentPid: agentRuntime.pid, connectionId: currentSession.connectionId,
           userId: currentSession.user.userId, ...(uploadSmoke ? { uploadOperationId: uploadSmokeTracker.operationId! } : {}),
           ...(downloadSmoke ? { downloadOperationId: downloadSmokeTracker.operationId! } : {}) };
@@ -657,7 +683,7 @@ function registerIpc(): void {
         smokeReported = true;
         if (smokeTimer) clearTimeout(smokeTimer);
         process.stdout.write(`SFT_SMOKE ${JSON.stringify({ result: downloadSmoke ? "g2-download-saved-receipt-reload-logout" : uploadSmoke ? "g2-upload-completed-list-reload-logout" : directorySmoke ? "g2-directory-login-reload-logout" : "g1-login-reload-logout", rendererReady: true,
-          tlsVerified: true, passwordLogin: true, sessionSurvivedReload: true, loggedOut: true, agentPid: agentRuntime.pid, transfersStarted: uploadSmoke || downloadSmoke ? 1 : 0,
+          tlsVerified: true, passwordLogin: true, resumeNegotiated: smokeResumeNegotiated, sessionSurvivedReload: true, loggedOut: true, agentPid: agentRuntime.pid, transfersStarted: uploadSmoke || downloadSmoke ? 1 : 0,
           ...(uploadSmoke ? { uploadCompleted: true, ...uploadSmokeTracker.evidence() } : {}),
           ...(downloadSmoke ? { downloadCompleted: true, ...downloadSmokeTracker.evidence() } : {}),
           ...(directorySmoke ? { rootsListed: true, childEntered: true, returnedToRoot: true, refreshed: true,
@@ -855,17 +881,20 @@ async function shutdownAndQuit(): Promise<void> {
 }
 function hasActiveUploads(): boolean {
   return uploadAdmissions.size > 0 || downloadAdmissions.size > 0
-    || currentSession.uploads.some(task => !["COMPLETED", "FAILED", "CANCELLED"].includes(task.phase))
-    || currentSession.downloads.some(task => !["COMPLETED", "LOCAL_COMMITTED", "FAILED", "CANCELLED", "RECOVERY_REQUIRED"].includes(task.phase));
+    || currentSession.uploads.some(task => !["COMPLETED", "FAILED", "CANCELLED", "EXPIRED", "PAUSED", "INTERRUPTED", "RECOVERY_REQUIRED"].includes(task.phase))
+    || currentSession.downloads.some(task => !["COMPLETED", "LOCAL_COMMITTED", "FAILED", "CANCELLED", "RECOVERY_REQUIRED", "PAUSED", "INTERRUPTED"].includes(task.phase));
 }
 async function requestQuit(): Promise<void> {
   if (shuttingDown || quitPromptOpen) return;
   if (!hasActiveUploads() || smokeMode || !window || window.isDestroyed()) { await shutdownAndQuit(); return; }
   quitPromptOpen = true;
   try {
-    const result = await dialog.showMessageBox(window, { type: "question", title: "传输尚未完成", message: "退出会中断当前传输任务。",
-      detail: "当前阶段不支持断点续传，未完成任务需要从头重试。已完成的文件会保留。",
-      buttons: ["继续运行", "中断传输并退出"], defaultId: 0, cancelId: 0, noLink: true });
+    const resume = currentSession.resumeEnabled;
+    const result = await dialog.showMessageBox(window, { type: "question", title: "传输尚未完成",
+      message: resume ? "保存当前断点后退出？" : "退出会中断当前传输任务。",
+      detail: resume ? "最多等待 10 秒保存断点。下次连接并登录后可核验恢复；上传需要重新选择原文件。已完成的文件会保留。"
+        : "当前连接不支持断点续传，未完成任务需要从头重试。已完成的文件会保留。",
+      buttons: ["继续运行", resume ? "保存断点并退出" : "中断传输并退出"], defaultId: 0, cancelId: 0, noLink: true });
     if (result.response === 1) await shutdownAndQuit();
   } finally { quitPromptOpen = false; }
 }

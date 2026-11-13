@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import { IPC, actionError, validCredentials, validDirectoryCommand, validDirectoryId, validDownloadInput, validDownloadCommand, validUploadInput, validTaskCommand, type ActionResult, type DesktopApi, type FileSelection, type ProfileResult, type RuntimeSnapshot, type SelectionResult, type SmokeBootstrap, type UploadResult } from "./shared.js";
+import { IPC, actionError, validCredentials, validDirectoryCommand, validDirectoryId, validDownloadInput, validDownloadCommand, validUploadInput, validUploadResumeInput, validTaskCommand, type ActionResult, type DesktopApi, type FileSelection, type ProfileResult, type RuntimeSnapshot, type SelectionResult, type SmokeBootstrap, type UploadResult } from "./shared.js";
 
 const api: DesktopApi = {
   getSnapshot: () => ipcRenderer.invoke(IPC.snapshot) as Promise<RuntimeSnapshot>,
@@ -18,6 +18,10 @@ const api: DesktopApi = {
     : Promise.resolve(actionError("INVALID_UPLOAD")),
   taskCommand: command => validTaskCommand(command) ? ipcRenderer.invoke(IPC.taskCommand, command) as Promise<ActionResult>
     : Promise.resolve(actionError("INVALID_INPUT")),
+  selectUploadResume: operationId => validDirectoryId(operationId) ? ipcRenderer.invoke(IPC.selectUploadResume, operationId) as Promise<SelectionResult>
+    : Promise.resolve({ status: "error", code: "UNAVAILABLE", message: "请选择可恢复的上传任务。" }),
+  resumeUpload: input => validUploadResumeInput(input) ? ipcRenderer.invoke(IPC.resumeUpload, input) as Promise<ActionResult>
+    : Promise.resolve(actionError("INVALID_UPLOAD")),
   startDownload: input => validDownloadInput(input) ? ipcRenderer.invoke(IPC.startDownload, input) as Promise<UploadResult>
     : Promise.resolve(actionError("INVALID_DOWNLOAD")),
   downloadCommand: command => validDownloadCommand(command) ? ipcRenderer.invoke(IPC.downloadCommand, command) as Promise<ActionResult>

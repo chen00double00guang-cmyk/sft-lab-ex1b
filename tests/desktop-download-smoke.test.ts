@@ -15,7 +15,7 @@ function fixture(size = '100') {
     entries: [{ kind: 'file', file: { ...file }, actions: ['READ'] }] };
   const command = { selectionId: selection.selectionId, fileId: file.fileId };
   const row: DownloadTaskView = { operationId: id(9), transferId: id(10), direction: 'download', name: file.name,
-    file: { ...file }, canRetry: false,
+    file: { ...file }, canRetry: false, canPause: false,
     localName: selection.name, phase: 'TRANSFERRING', sizeBytes: size, durableBytes: '0', receivedBytes: '0', speedBytesPerSecond: 0,
     code: null, commandCode: null, canCancel: true, canRefresh: true, refreshing: false,
     localCommitted: false, receiptAcknowledged: false, canRecover: false, cleanupPending: false };

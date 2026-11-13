@@ -202,9 +202,13 @@ async function downloadAction(command: DownloadCommand): Promise<void> {
 function downloadPhase(task: DownloadTaskView): string {
   if (task.localCommitted) return task.receiptAcknowledged ? "已保存 · 回执已确认" : "已保存 · 回执待确认";
   return { QUEUED: "等待处理", PREPARING: "检查下载条件", TRANSFERRING: "下载中", VERIFYING: "校验内容",
-    PAUSING: "正在保存断点", PAUSED: "已暂停", INTERRUPTED: "连接中断 · 断点已保存",
+    PAUSING: "正在保存断点", PAUSED: "已暂停", INTERRUPTED: "连接中断 · 可核实恢复",
     COMMITTING: "保存文件", CANCELLING: "正在取消", LOCAL_COMMITTED: "本地已保存", COMPLETED: "下载成功",
     CANCELLED: "已取消", FAILED: "下载未完成", RECOVERY_REQUIRED: "待核实本地结果" }[task.phase];
+}
+function downloadProgressPending(task: DownloadTaskView): boolean {
+  return task.canRecover && !task.localCommitted && task.durableBytes === "0"
+    && ["PAUSED", "INTERRUPTED", "RECOVERY_REQUIRED"].includes(task.phase);
 }
 async function submitUpload(): Promise<void> {
   const api = window.sftDesktop, selection = source.value, dirId = directory.value?.dirId;
@@ -239,6 +243,30 @@ async function taskAction(command: TaskCommand): Promise<void> {
     if (result.status === "error" && state.value === "authenticated" && connectionId === session.value?.connectionId && userId === session.value?.user?.userId) { uploadMessage.value = result.message; uploadError.value = true; }
   } catch { if (state.value === "authenticated" && connectionId === session.value?.connectionId && userId === session.value?.user?.userId) { uploadMessage.value = "任务操作未完成，请刷新状态。"; uploadError.value = true; } }
   finally { taskBusy.value = taskBusy.value.filter(id => id !== command.operationId); }
+}
+async function resumeUpload(task: UploadTaskView): Promise<void> {
+  const api = window.sftDesktop;
+  if (!api || busy.value || !task.canResume || taskBusy.value.includes(task.operationId)) return;
+  const connectionId = session.value?.connectionId, userId = session.value?.user?.userId;
+  let selectionId: string | null = null;
+  busy.value = "resume-source"; taskBusy.value.push(task.operationId); uploadMessage.value = ""; uploadError.value = false;
+  try {
+    const selected = await api.selectUploadResume(task.operationId);
+    if (selected.status === "cancelled") return;
+    if (selected.status === "error") { uploadMessage.value = selected.message; uploadError.value = true; return; }
+    selectionId = selected.selection.selectionId;
+    if (session.value?.connectionId !== connectionId || session.value?.user?.userId !== userId || state.value !== "authenticated") return;
+    const result = await api.resumeUpload({ operationId: task.operationId, selectionId });
+    if (result.status === "ok") selectionId = null;
+    acceptSnapshot(await api.getSnapshot());
+    if (session.value?.connectionId !== connectionId || session.value?.user?.userId !== userId) return;
+    uploadMessage.value = result.status === "ok" ? "原任务已受理恢复，将先核验完整源文件，再从双方确认的断点继续。" : result.message;
+    uploadError.value = result.status === "error";
+  } catch { uploadMessage.value = "恢复请求未完成，请查看原任务状态后重试。"; uploadError.value = true; }
+  finally {
+    if (selectionId) await api.releaseSelection(selectionId).catch(() => undefined);
+    busy.value = null; taskBusy.value = taskBusy.value.filter(id => id !== task.operationId);
+  }
 }
 async function retryUpload(task: UploadTaskView): Promise<void> {
   if (directory.value?.dirId !== task.dirId || !canUpload.value) {
@@ -398,8 +426,8 @@ onBeforeUnmount(() => { password.value = ""; unsubscribe?.(); if (clock) clearIn
       <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.5c0 4.2 2.7 7.7 7.5 9.5 4.8-1.8 7.5-5.3 7.5-9.5V6L12 3Z"/><path d="m8.5 11.7 2.4 2.4 4.7-4.7"/></svg></span><div><strong>SFT</strong><span>安全文件传输</span></div></div>
       <div class="workspace-label">实验 1B 工作台</div>
       <div class="nav-item active" aria-current="page"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="5" height="5" rx="1"/><rect x="12" y="3" width="5" height="5" rx="1"/><rect x="3" y="12" width="5" height="5" rx="1"/><rect x="12" y="12" width="5" height="5" rx="1"/></svg><span>安全文件空间</span></div>
-      <div class="phase-card"><span class="eyebrow">当前实施阶段</span><strong>G2 · 目录与上传</strong><p>浏览授权目录，上传文件并跟踪真实校验和提交结果。</p><div class="phase-line"><span></span><span></span><span></span><i></i><i></i><i></i></div></div>
-      <div class="sidebar-bottom"><span class="small-label">下一增量</span><p>文件下载与本地保存</p><span>下载功能正在开发中</span></div>
+      <div class="phase-card"><span class="eyebrow">安全文件空间</span><strong>文件上传与下载</strong><p>浏览授权目录，跟踪传输、内容校验和最终保存结果。</p><div class="phase-line"><span></span><span></span><span></span><i></i><i></i><i></i></div></div>
+      <div class="sidebar-bottom"><span class="small-label">任务恢复</span><p>{{ session?.resumeEnabled ? '已启用断点续传' : '按当前连接能力传输' }}</p><span>{{ session?.resumeEnabled ? '恢复前核验身份与文件内容' : '连接后显示可用恢复操作' }}</span></div>
     </aside>
     <main class="workspace">
       <header class="topbar"><div class="breadcrumb">实验 1B <span>/</span> 安全文件空间</div><div :class="['connection-pill', { connected: secure }]"><span :class="['dot', { green: secure }]"></span>{{ stateLabel }}</div></header>
@@ -426,11 +454,12 @@ onBeforeUnmount(() => { password.value = ""; unsubscribe?.(); if (clock) clearIn
         <div v-if="runtime?.capabilities.upload && directory?.state === 'ready'" class="upload-draft">
           <div><h3>上传到「{{ directory.breadcrumbs.at(-1)?.name }}」</h3><p>{{ directory.actions.includes('WRITE') ? '每个文件最多 2 GiB。同名文件不会被覆盖，上传前可修改远端名称。' : '此目录没有写入权限。你仍可浏览获授权的内容。' }}</p></div>
           <div v-if="directory.actions.includes('WRITE')" class="upload-controls"><button class="secondary-button" :disabled="!canUpload" @click="select('source')">{{ source ? '重新选择文件' : '选择本地文件' }}</button><span class="upload-source">{{ source ? `${source.name} · ${formatSize(source.sizeBytes ?? '0')}` : '尚未选择文件' }}</span><label for="upload-name">远端文件名</label><input id="upload-name" v-model="uploadName" :disabled="!canUpload || !source" maxlength="255" placeholder="选择文件后可修改名称" /><button class="primary-button" :disabled="!canUpload || !source || !uploadName" @click="submitUpload">{{ busy === 'upload-admit' ? '正在受理…' : '上传文件' }}</button></div>
-          <p class="helper-text">上传时可继续浏览目录或重新加载界面；退出会中断未完成任务，当前阶段重试从头开始。</p>
+          <p class="helper-text">{{ session?.resumeEnabled ? '暂停或保存断点退出后，可重新登录并选择原源文件继续上传。' : '上传时可继续浏览目录或重新加载界面；本次连接未启用续传，重试从头开始。' }}</p>
         </div>
         <div v-if="uploadMessage" :class="['notice', { error: uploadError }]" role="status" aria-live="polite">{{ uploadMessage }}</div>
       </section>
-      <section v-if="state === 'authenticated' && session?.uploads.length" class="upload-tasks" aria-labelledby="tasks-title"><div class="section-heading"><div><h2 id="tasks-title">上传任务</h2><p>进度按服务器已持久化字节计算；达到 100% 后仍需完成校验与发布。</p></div><span class="subtle-tag">{{ session.uploads.length }} 项 · 当前会话</span></div><article v-for="task in session.uploads" :key="task.operationId" class="upload-task"><div class="task-heading"><div><span class="task-direction">上传</span><strong>{{ task.name }}</strong></div><span :class="['task-phase', { success: task.phase === 'COMPLETED', failed: task.phase === 'FAILED' }]">{{ taskPhase(task.phase) }}</span></div><progress :value="taskPercent(task)" max="100" :aria-label="`${task.name} 已持久化进度`"></progress><div class="task-metrics"><span>{{ formatSize(task.durableBytes) }} / {{ formatSize(task.sizeBytes) }} · {{ taskPercent(task) }}%</span><span>{{ task.phase === 'HASHING' || task.phase === 'OPENING' ? '本地检查不计入传输进度' : `${formatSize(String(task.speedBytesPerSecond))}/s` }}</span></div><div class="task-footer"><p v-if="task.code || task.commandCode" class="task-error">{{ describeCode(task.commandCode ?? task.code) }}<span>{{ task.commandCode ?? task.code }}</span></p><p v-else>{{ task.phase === 'COMPLETED' ? '服务器已确认发布，刷新目录可查看文件。' : task.phase === 'VERIFYING' || task.phase === 'COMMITTING' ? '数据已发送，正在等待服务器确认，暂未完成。' : '任务由独立连接进程执行。' }}</p><div class="task-buttons"><button v-if="task.canCancel" class="secondary-button" :disabled="taskBusy.includes(task.operationId)" @click="taskAction({ operationId: task.operationId, action: 'cancel' })">取消上传</button><button v-if="task.transferId" class="secondary-button" :disabled="!task.canRefresh || taskBusy.includes(task.operationId)" @click="taskAction({ operationId: task.operationId, action: 'refresh' })">{{ task.refreshing ? '正在查询…' : '刷新状态' }}</button><button v-if="task.phase === 'FAILED' || task.phase === 'CANCELLED'" class="secondary-button" :disabled="!!busy || directoryLoading" @click="retryUpload(task)">从头重试</button></div></div><details class="task-diagnostics"><summary>任务标识</summary><span>操作 {{ task.operationId }}</span><span v-if="task.transferId">服务端任务 {{ task.transferId }}</span></details></article></section>
+      <div v-if="state === 'authenticated' && session?.uploadRecoveryCode" class="notice error" role="status">{{ describeCode(session.uploadRecoveryCode) }} <span class="diagnostic-code">{{ session.uploadRecoveryCode }}</span></div>
+      <section v-if="state === 'authenticated' && session?.uploads.length" class="upload-tasks" aria-labelledby="tasks-title"><div class="section-heading"><div><h2 id="tasks-title">上传任务</h2><p>进度按服务器已持久化字节计算；达到 100% 后仍需完成校验与发布。</p></div><span class="subtle-tag">{{ session.uploads.length }} 项</span></div><article v-for="task in session.uploads" :key="task.operationId" class="upload-task"><div class="task-heading"><div><span class="task-direction">上传</span><strong>{{ task.name }}</strong></div><span :class="['task-phase', { success: task.phase === 'COMPLETED', failed: task.phase === 'FAILED' }]">{{ taskPhase(task.phase) }}</span></div><progress :value="taskPercent(task)" max="100" :aria-label="`${task.name} 已持久化进度`"></progress><div class="task-metrics"><span>{{ formatSize(task.durableBytes) }} / {{ formatSize(task.sizeBytes) }} · {{ taskPercent(task) }}%</span><span>{{ task.phase === 'HASHING' || task.phase === 'OPENING' ? '本地检查不计入传输进度' : `${formatSize(String(task.speedBytesPerSecond))}/s` }}</span></div><div class="task-footer"><p v-if="task.code || task.commandCode" class="task-error">{{ describeCode(task.commandCode ?? task.code) }}<span>{{ task.commandCode ?? task.code }}</span></p><p v-else>{{ task.phase === 'COMPLETED' ? '服务器已确认发布，刷新目录可查看文件。' : task.phase === 'VERIFYING' || task.phase === 'COMMITTING' ? '数据已发送，正在等待服务器确认，暂未完成。' : task.canResume ? '断点记录已保留。恢复需重新选择原源文件并核验内容。' : '任务由独立连接进程执行。' }}</p><div class="task-buttons"><button v-if="task.canPause" class="secondary-button" :disabled="taskBusy.includes(task.operationId)" @click="taskAction({ operationId: task.operationId, action: 'pause' })">暂停上传</button><button v-if="task.canResume" class="primary-button" :disabled="!!busy || taskBusy.includes(task.operationId)" @click="resumeUpload(task)">重新选择源文件并恢复</button><button v-if="task.canCancel" class="secondary-button" :disabled="taskBusy.includes(task.operationId)" @click="taskAction({ operationId: task.operationId, action: 'cancel' })">取消上传</button><button v-if="task.transferId" class="secondary-button" :disabled="!task.canRefresh || taskBusy.includes(task.operationId)" @click="taskAction({ operationId: task.operationId, action: 'refresh' })">{{ task.refreshing ? '正在查询…' : '刷新状态' }}</button><button v-if="!task.canResume && (task.phase === 'FAILED' || task.phase === 'CANCELLED')" class="secondary-button" :disabled="!!busy || directoryLoading" @click="retryUpload(task)">从头重试</button></div></div><details class="task-diagnostics"><summary>任务标识</summary><span>操作 {{ task.operationId }}</span><span v-if="task.transferId">服务端任务 {{ task.transferId }}</span></details></article></section>
       <section v-if="state === 'authenticated'" class="upload-tasks" aria-labelledby="download-tasks-title">
         <div class="section-heading"><div><h2 id="download-tasks-title">下载任务</h2><p>内容校验通过后保存；本地保存结果与服务器回执分别显示。</p></div><span class="subtle-tag">{{ session?.downloads.length ?? 0 }} 项</span></div>
         <div v-if="session?.downloadRecoveryCode" class="notice error" role="status">{{ describeCode(session.downloadRecoveryCode) }} <span class="diagnostic-code">{{ session.downloadRecoveryCode }}</span></div>
@@ -438,10 +467,10 @@ onBeforeUnmount(() => { password.value = ""; unsubscribe?.(); if (clock) clearIn
         <p v-if="!session?.downloads.length" class="helper-text">在服务器文件列表中点击「下载」，选择一个尚不存在的保存名称。</p>
         <article v-for="task in session?.downloads" :key="task.operationId" class="upload-task">
           <div class="task-heading"><div><span class="task-direction">下载</span><strong>{{ task.name }}</strong></div><span :class="['task-phase', { success: task.localCommitted, failed: task.phase === 'FAILED' }]">{{ downloadPhase(task) }}</span></div>
-          <progress :value="taskPercent(task)" max="100" :aria-label="`${task.name} 本地已持久化进度`"></progress>
-          <div class="task-metrics"><span>{{ formatSize(task.durableBytes) }} / {{ formatSize(task.sizeBytes) }} · {{ taskPercent(task) }}%</span><span>{{ formatSize(String(task.speedBytesPerSecond)) }}/s · 保存为 {{ task.localName }}</span></div>
-          <div class="task-footer"><div><p>{{ task.localCommitted ? task.receiptAcknowledged ? '文件已保存，服务器已确认回执。' : '文件已保存，可稍后补发回执，无需重新下载。' : task.phase === 'RECOVERY_REQUIRED' ? '上次任务未正常结束。核实会检查已保存文件并补发回执，不会继续接收数据。' : task.phase === 'FAILED' || task.phase === 'CANCELLED' ? '未确认文件保存完成。从头重试会重新选择保存位置，并从 0 字节开始。' : '进度按本地已持久化字节计算，100% 后还需校验并保存。' }}</p><p v-if="task.code || task.commandCode" class="task-error">{{ describeCode(task.commandCode ?? task.code) }}<span>{{ task.commandCode ?? task.code }}</span></p></div>
-            <div class="task-buttons"><button v-if="task.canCancel" class="secondary-button" :disabled="taskBusy.includes(task.operationId)" @click="downloadAction({ operationId: task.operationId, action: 'cancel' })">取消下载</button><button v-if="task.canRefresh" class="secondary-button" :disabled="task.refreshing || taskBusy.includes(task.operationId)" @click="downloadAction({ operationId: task.operationId, action: 'refresh' })">{{ task.refreshing ? '正在查询…' : '刷新状态' }}</button><button v-if="task.canRecover" class="primary-button" :disabled="taskBusy.includes(task.operationId) || task.refreshing" @click="downloadAction({ operationId: task.operationId, action: 'recover' })">{{ task.localCommitted ? '补发回执' : '核实本地结果' }}</button><button v-if="task.cleanupPending" class="secondary-button" :disabled="taskBusy.includes(task.operationId) || task.refreshing" @click="downloadAction({ operationId: task.operationId, action: 'cleanup' })">重试清理记录</button><button v-if="canRetryDownload(task)" class="secondary-button" :disabled="!!busy || directoryLoading || !runtime?.capabilities.download" @click="startDownload(task.file.fileId, task)">从头重试</button></div>
+          <progress :value="downloadProgressPending(task) ? undefined : taskPercent(task)" max="100" :aria-label="`${task.name} ${downloadProgressPending(task) ? '本地进度待核验' : '本地已持久化进度'}`"></progress>
+          <div class="task-metrics"><span>{{ downloadProgressPending(task) ? `进度待核验 / ${formatSize(task.sizeBytes)}` : `${formatSize(task.durableBytes)} / ${formatSize(task.sizeBytes)} · ${taskPercent(task)}%` }}</span><span>{{ formatSize(String(task.speedBytesPerSecond)) }}/s · 保存为 {{ task.localName }}</span></div>
+          <div class="task-footer"><div><p>{{ task.localCommitted ? task.receiptAcknowledged ? '文件已保存，服务器已确认回执。' : '文件已保存，可稍后补发回执，无需重新下载。' : task.phase === 'RECOVERY_REQUIRED' || downloadProgressPending(task) ? '任务记录已保留。恢复前会重新核验权限、固定版本与本地残片；已保存文件只补发回执。' : task.phase === 'FAILED' || task.phase === 'CANCELLED' ? '未确认文件保存完成。从头重试会重新选择保存位置，并从 0 字节开始。' : '进度按本地已持久化字节计算，100% 后还需校验并保存。' }}</p><p v-if="task.code || task.commandCode" class="task-error">{{ describeCode(task.commandCode ?? task.code) }}<span>{{ task.commandCode ?? task.code }}</span></p></div>
+            <div class="task-buttons"><button v-if="task.canPause" class="secondary-button" :disabled="taskBusy.includes(task.operationId)" @click="downloadAction({ operationId: task.operationId, action: 'pause' })">暂停下载</button><button v-if="task.canCancel" class="secondary-button" :disabled="taskBusy.includes(task.operationId)" @click="downloadAction({ operationId: task.operationId, action: 'cancel' })">{{ task.phase === 'FAILED' && !task.canRecover ? '清理任务残片' : '取消下载' }}</button><button v-if="task.canRefresh" class="secondary-button" :disabled="task.refreshing || taskBusy.includes(task.operationId)" @click="downloadAction({ operationId: task.operationId, action: 'refresh' })">{{ task.refreshing ? '正在查询…' : '刷新状态' }}</button><button v-if="task.canRecover" class="primary-button" :disabled="taskBusy.includes(task.operationId) || task.refreshing" @click="downloadAction({ operationId: task.operationId, action: 'recover' })">{{ task.localCommitted ? '补发回执' : session?.resumeEnabled ? '核验并恢复下载' : '核实本地结果' }}</button><button v-if="task.cleanupPending" class="secondary-button" :disabled="taskBusy.includes(task.operationId) || task.refreshing" @click="downloadAction({ operationId: task.operationId, action: 'cleanup' })">重试清理记录</button><button v-if="canRetryDownload(task)" class="secondary-button" :disabled="!!busy || directoryLoading || !runtime?.capabilities.download" @click="startDownload(task.file.fileId, task)">从头重试</button></div>
           </div>
           <details class="task-diagnostics"><summary>任务标识</summary><span>操作 {{ task.operationId }}</span><span v-if="task.transferId">服务端任务 {{ task.transferId }}</span></details>
         </article>
@@ -471,7 +500,7 @@ onBeforeUnmount(() => { password.value = ""; unsubscribe?.(); if (clock) clearIn
         <div v-if="statusText" :class="['notice', { error: hasError || (session?.code && !['LOGOUT', 'USER_DISCONNECT'].includes(session.code)) }]" role="status" aria-live="polite">{{ statusText }}<span v-if="hasError && session?.code" class="diagnostic-code">{{ session.code }}</span></div>
       </section>
       <details class="diagnostics"><summary>运行信息与本地选择验证</summary><dl><div><dt>Electron / Node</dt><dd>{{ runtime?.main.electronVersion ?? '—' }} / {{ runtime?.main.nodeVersion ?? '—' }}</dd></div><div><dt>Agent PID</dt><dd>{{ runtime?.agent.pid ?? '—' }}</dd></div><div><dt>连接标识</dt><dd>{{ session?.connectionId ?? '尚无连接' }}</dd></div></dl><div class="local-tools"><button class="text-button" :disabled="!!busy" @click="select('source')">选择本地文件</button><span>{{ source?.name ?? '尚未选择' }}</span></div><p>原生选择验证仅记录本次授权，不读取文件内容或创建传输任务；授权 10 分钟后失效。</p></details>
-      <footer class="page-footer"><span>SFT · 软件与系统安全实验</span><span>G2 · 安全文件传输</span></footer>
+      <footer class="page-footer"><span>SFT · 软件与系统安全实验</span><span>安全文件传输</span></footer>
     </main>
   </div>
 </template>

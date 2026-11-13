@@ -6,6 +6,7 @@ export interface SelectionGrant {
   selection: FileSelection; selectedPath: string; identity: { dev: string; ino: string };
   expiresAt: number; scope: SelectionScope | null;
   file?: TransferFile;
+  uploadOperationId?: string;
 }
 function failure(code: string): Error & { code: string } { return Object.assign(new Error(code), { code }); }
 export function sameSelectionScope(left: SelectionScope | null | undefined, right: SelectionScope | null | undefined): boolean {
@@ -20,19 +21,22 @@ export class SelectionGrants {
   get size(): number { this.prune(); return this.grants.size; }
   add(input: Omit<SelectionGrant, "selection" | "expiresAt"> & { kind: FileSelection["kind"]; name: string; sizeBytes: string | null }): FileSelection {
     this.prune(); if (this.grants.size >= 20) throw failure("BUSY");
+    if (input.uploadOperationId !== undefined && (input.kind !== "source" || !validDirectoryId(input.uploadOperationId))) throw failure("SELECTION_SCOPE");
     const expiresAt = this.now() + 600_000;
     const selection: FileSelection = { selectionId: randomUUID(), kind: input.kind, name: input.name,
       sizeBytes: input.sizeBytes, expiresAt: new Date(expiresAt).toISOString() };
     this.grants.set(selection.selectionId, { selection, selectedPath: input.selectedPath, identity: { ...input.identity },
-      scope: input.scope ? { ...input.scope } : null, expiresAt, ...(input.file ? { file: structuredClone(input.file) } : {}) });
+      scope: input.scope ? { ...input.scope } : null, expiresAt, ...(input.file ? { file: structuredClone(input.file) } : {}),
+      ...(input.uploadOperationId ? { uploadOperationId: input.uploadOperationId } : {}) });
     return { ...selection };
   }
-  consumeSource(id: string, scope: SelectionScope): SelectionGrant {
+  consumeSource(id: string, scope: SelectionScope, operationId?: string): SelectionGrant {
     this.prune(); const grant = validDirectoryId(id) ? this.grants.get(id) : undefined;
     if (!grant) throw failure("SELECTION_EXPIRED");
     // A mismatching or already-used capability cannot become usable later.
     this.grants.delete(id);
-    if (grant.selection.kind !== "source" || !grant.scope || !sameSelectionScope(grant.scope, scope)) throw failure("SELECTION_SCOPE");
+    if (grant.selection.kind !== "source" || !grant.scope || !sameSelectionScope(grant.scope, scope)
+      || grant.uploadOperationId !== operationId) throw failure("SELECTION_SCOPE");
     return grant;
   }
   consumeDestination(id: string, fileId: string, scope: SelectionScope): SelectionGrant & { file: TransferFile } {

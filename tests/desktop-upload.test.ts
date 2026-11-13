@@ -3,7 +3,7 @@ import test from 'node:test';
 import { SelectionGrants, sameSelectionScope } from '../apps/desktop/src/selection-grants.js';
 import { DesktopUploadController, type UploadControllerOptions } from '../apps/desktop/src/upload-controller.js';
 import { UploadSmokeTracker } from '../apps/desktop/src/upload-smoke.js';
-import { emptySession, validTaskCommand, validUploadInput, validUploadName, type AuthorizedUpload, type DesktopSession, type SelectionScope } from '../apps/desktop/src/shared.js';
+import { emptySession, validTaskCommand, validUploadInput, validUploadResumeInput, validUploadName, type AuthorizedUpload, type DesktopSession, type SelectionScope } from '../apps/desktop/src/shared.js';
 import type { UploadHandle, UploadProgress } from '../packages/client/src/transfers.js';
 import type { SourceFile } from '../packages/storage/src/client-files.js';
 import { EMPTY_SHA256, type UploadTaskSnapshot } from '../packages/protocol/src/index.js';
@@ -95,6 +95,26 @@ test('source grants are one-use capabilities and public selections contain no pa
   const consumed = grants.consumeSource(selection.selectionId, scope);
   assert.equal(consumed.selection.name, 'file.bin'); assert.equal(consumed.selectedPath, grantInput().selectedPath);
   assert.throws(() => grants.consumeSource(selection.selectionId, scope), { code: 'SELECTION_EXPIRED' });
+});
+test('resume source grants bind a fresh native selection to exactly one original operation', () => {
+  const grants = new SelectionGrants();
+  const unbound = grants.add(grantInput());
+  assert.throws(() => grants.consumeSource(unbound.selectionId, scope, id(50)), { code: 'SELECTION_SCOPE' });
+  const fresh = () => grants.add({ ...grantInput(), uploadOperationId: id(50) });
+  const wrong = fresh(); assert.throws(() => grants.consumeSource(wrong.selectionId, scope, id(51)), { code: 'SELECTION_SCOPE' });
+  assert.throws(() => grants.consumeSource(wrong.selectionId, scope, id(50)), { code: 'SELECTION_EXPIRED' });
+  const newUpload = fresh(); assert.throws(() => grants.consumeSource(newUpload.selectionId, scope), { code: 'SELECTION_SCOPE' });
+  const accepted = fresh(); assert.equal(grants.consumeSource(accepted.selectionId, scope, id(50)).uploadOperationId, id(50));
+  assert.throws(() => grants.consumeSource(accepted.selectionId, scope, id(50)), { code: 'SELECTION_EXPIRED' });
+  const oldConnection = fresh();
+  assert.throws(() => grants.consumeSource(oldConnection.selectionId, { ...scope, connectionId: id(7) }, id(50)), { code: 'SELECTION_SCOPE' });
+  assert.equal(JSON.stringify(accepted).includes('uploadOperationId'), false);
+});
+test('resume renderer commands carry only a visible operation and a one-use selection identifier', () => {
+  assert.equal(validUploadResumeInput({ operationId: id(1), selectionId: id(2) }), true);
+  for (const input of [null, { operationId: id(1), path: '/private/source' }, { operationId: id(1), selectionId: id(2), sha256: EMPTY_SHA256 },
+    { operationId: '/private/source', selectionId: id(2) }]) assert.equal(validUploadResumeInput(input), false);
+  assert.equal(validTaskCommand({ operationId: id(1), action: 'pause' }), true);
 });
 
 test('every identity boundary invalidates a grant permanently, including diagnostic selections', () => {
@@ -276,7 +296,7 @@ function smokeFixture() {
   const completed = () => {
     session.uploads = [{ operationId: id(10), transferId: id(800), direction: 'upload', name: selection.name, dirId: id(4),
       phase: 'COMPLETED', sizeBytes: '100', durableBytes: '100', sentBytes: '100', speedBytesPerSecond: 0,
-      code: null, commandCode: null, canCancel: false, canRefresh: true, refreshing: false }];
+      code: null, commandCode: null, canCancel: false, canRefresh: true, refreshing: false, canPause: false, canResume: false }];
     tracker.observe(session);
   };
   const listed = () => {

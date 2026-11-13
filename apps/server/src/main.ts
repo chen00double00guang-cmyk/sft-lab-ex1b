@@ -11,7 +11,7 @@ async function runService(configFile: string): Promise<void> {
   const identity = await loadServerIdentity(config);
   const database = new DatabaseClient(join(config.dataDir, 'metadata', 'metadata.db'),
     config.resources ? { resources: config.resources } : {});
-  const service = new SftServer({ ...config, identity, database,
+  const service = new SftServer({ ...config, identity, database, enableResume: true,
     log: entry => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`) });
   let stopPromise: Promise<void> | null = null;
   const stop = (): Promise<void> => {
@@ -24,7 +24,7 @@ async function runService(configFile: string): Promise<void> {
   process.on('SIGINT', signal); process.on('SIGTERM', signal);
   try {
     const address = await service.start();
-    process.stdout.write(`${JSON.stringify({ event: 'SERVER_LISTENING', stage: 'G2-transfer', ...address })}\n`);
+    process.stdout.write(`${JSON.stringify({ event: 'SERVER_LISTENING', stage: 'G4-resume', ...address })}\n`);
   } catch (error) {
     const wasStopping = stopPromise !== null;
     await stop();

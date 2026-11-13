@@ -175,10 +175,25 @@ test('a changed newly authorized source is rejected without DATA and preserves t
   original.controller.resume(await f.input(Buffer.alloc(original.content.length, 0x7a), original.input.operationId, original.input.name));
   await until(() => original.controller.snapshot()[0]?.phase === 'FAILED');
   assert.equal(original.controller.snapshot()[0]?.code, 'SOURCE_CHANGED'); assert.equal(f.controls.dataBytes, 0);
+  assert.equal(original.controller.snapshot()[0]?.durableBytes, original.entry.serverTask!.durableOffset);
+  assert.equal(original.controller.snapshot()[0]?.transferId, original.entry.serverTask!.transferId);
+  assert.equal(original.controller.snapshot()[0]?.canCancel, true);
   await until(async () => (await f.index.listUploads(f.identity()))[0]?.serverTask?.state === 'PAUSED');
   assert.equal((await f.task(original.entry.serverTask!.transferId)).state, 'PAUSED');
   original.controller.resume(await f.input(original.content, original.input.operationId, original.input.name));
   await until(() => original.controller.snapshot()[0]?.phase === 'COMPLETED');
+});
+
+test('a source validation failure still permits explicit cancellation of the original paused upload', { timeout: 20000 }, async t => {
+  const f = await fixture(t), original = await paused(f); f.controls.dataBytes = 0;
+  original.controller.resume(await f.input(Buffer.alloc(original.content.length, 0x7a), original.input.operationId, original.input.name));
+  await until(() => original.controller.snapshot()[0]?.canResume === true && original.controller.snapshot()[0]?.code === 'SOURCE_CHANGED');
+  const opens = f.openCalls;
+  original.controller.command({ operationId: original.input.operationId, action: 'cancel' });
+  await until(() => original.controller.snapshot()[0]?.phase === 'CANCELLED');
+  await until(async () => (await f.index.listUploads(f.identity())).length === 0);
+  assert.equal((await f.task(original.entry.serverTask!.transferId)).state, 'CANCELLED');
+  assert.equal(f.openCalls, opens); assert.equal(f.controls.dataBytes, 0);
 });
 
 test('reset during an ordinary disconnect preserves the old identity index and never cancels its task', { timeout: 20000 }, async t => {
@@ -244,6 +259,82 @@ test('desktop download reset drains a network interruption and retains the manif
   await until(() => recovered.controller.snapshot()[0]?.phase === 'COMPLETED');
   assert.equal(digest(await fs.readFile(selected.selection.destinationPath)), digest(content)); assert.equal(f.controls.downloadBegins, originalBegins);
 });
+
+for (const fault of ['revoke', 'expire'] as const) {
+  test(`desktop ${fault} download stops offering resume and explicitly cleans its intact local checkpoint`, { timeout: 20000 }, async t => {
+    const f = await fixture(t), content = Buffer.alloc(1048699, 0x29); let pausing: Promise<DownloadTaskView> | undefined;
+    const original = f.downloadController(value => {
+      if (value.phase === 'TRANSFERRING' && value.receivedBytes >= 65542 && !pausing) pausing = original.controller.pause(value.clientOperationId);
+    });
+    const file = await f.seedFile(original.engine, content), selected = await f.downloadInput(file);
+    await original.controller.restore(); original.controller.accept(selected); await until(() => !!pausing); await pausing!;
+    const entry = (await f.index.list(f.identity()))[0]!; assert(entry.binding);
+    if (fault === 'revoke') await f.db.call('acl.replace', { userId: f.user.userId, rules: [] });
+    else {
+      const Database = (await import('better-sqlite3')).default, raw = new Database(join(f.dataDir, 'metadata/metadata.db'));
+      try { raw.prepare('UPDATE transfers SET expires_at_ms=created_at_ms WHERE id=?').run(entry.binding.transferId); } finally { raw.close(); }
+    }
+    f.controls.downloadDataBytes = 0;
+    original.controller.command({ action: 'recover', operationId: selected.operationId });
+    const code = fault === 'revoke' ? 'ACCESS_DENIED' : 'TASK_EXPIRED';
+    await until(() => original.controller.snapshot()[0]?.code === code && original.controller.snapshot()[0]?.canCancel === true);
+    const failed = original.controller.snapshot()[0]!;
+    assert.equal(failed.phase, 'FAILED'); assert.equal(failed.canRecover, false);
+    assert.throws(() => original.controller.command({ action: 'recover', operationId: selected.operationId }), { code: 'BAD_STATE' });
+    // The real one-second expiry sweep commits the tombstone independently of
+    // the ERROR response. Cleanup must subsequently query that terminal fact.
+    if (fault === 'expire') await until(async () => (await f.task(entry.binding!.transferId)).state === 'EXPIRED');
+    const neighbor = join(selected.selection.destinationPath, '..', 'preserved-neighbor.bin'); await fs.writeFile(neighbor, 'keep neighbor');
+    original.controller.command({ action: 'cancel', operationId: selected.operationId });
+    await until(async () => (await f.index.list(f.identity())).length === 0);
+    assert.equal(original.controller.snapshot()[0]?.phase, 'FAILED');
+    assert.equal(original.controller.snapshot()[0]?.code, code);
+    assert.equal(original.controller.snapshot()[0]?.canRecover, false);
+    assert.equal(original.controller.snapshot()[0]?.canCancel, false);
+    assert.equal(f.controls.downloadDataBytes, 0);
+    assert.equal((await f.task(entry.binding.transferId)).state, fault === 'revoke' ? 'FAILED' : 'EXPIRED');
+    await assert.rejects(fs.access(selected.selection.destinationPath));
+    await assert.rejects(fs.access(join(selected.selection.destinationPath, '..', `.sft-${entry.binding.transferId}`)));
+    assert.equal(await fs.readFile(neighbor, 'utf8'), 'keep neighbor');
+  });
+}
+
+for (const fault of ['corrupt', 'status-unavailable'] as const) {
+  test(`desktop terminal checkpoint cleanup retains evidence when ${fault}`, { timeout: 20000 }, async t => {
+    const f = await fixture(t), content = Buffer.alloc(1048699, 0x39); let pausing: Promise<DownloadTaskView> | undefined;
+    const original = f.downloadController(value => {
+      if (value.phase === 'TRANSFERRING' && value.receivedBytes >= 65542 && !pausing) pausing = original.controller.pause(value.clientOperationId);
+    });
+    const file = await f.seedFile(original.engine, content), selected = await f.downloadInput(file);
+    await original.controller.restore(); original.controller.accept(selected); await until(() => !!pausing); await pausing!;
+    const identity = f.identity(), entry = (await f.index.list(identity))[0]!; assert(entry.binding);
+    await f.db.call('acl.replace', { userId: f.user.userId, rules: [] });
+    original.controller.command({ action: 'recover', operationId: selected.operationId });
+    await until(() => original.controller.snapshot()[0]?.code === 'ACCESS_DENIED' && original.controller.snapshot()[0]?.canCancel === true);
+    const workspace = join(selected.selection.destinationPath, '..', `.sft-${entry.binding.transferId}`);
+    const partPath = join(workspace, 'content.part'), manifestPath = join(workspace, 'state.json');
+    if (fault === 'corrupt') {
+      const part = await fs.open(partPath, 'r+');
+      try { await part.write(Buffer.from([0]), 0, 1, 0); await part.sync(); } finally { await part.close(); }
+    } else {
+      const acquire = f.session.acquireTransferChannel.bind(f.session);
+      f.session.acquireTransferChannel = () => { const channel = acquire(); return { ...channel,
+        request: (type, metadata, options) => type === MessageType.TASK_STATUS
+          ? Promise.reject(Object.assign(new Error('injected status timeout'), { code: 'REQUEST_TIMEOUT' }))
+          : channel.request(type, metadata, options) }; };
+    }
+    const beforePart = digest(await fs.readFile(partPath)), beforeManifest = await fs.readFile(manifestPath, 'utf8');
+    f.controls.downloadDataBytes = 0; original.controller.command({ action: 'cancel', operationId: selected.operationId });
+    const code = fault === 'corrupt' ? 'LOCAL_HASH_MISMATCH' : 'REQUEST_TIMEOUT';
+    await until(() => original.controller.snapshot()[0]?.code === code && original.controller.snapshot()[0]?.phase !== 'CANCELLING');
+    assert.equal((await f.index.list(identity)).length, 1);
+    assert.equal(digest(await fs.readFile(partPath)), beforePart);
+    assert.equal(await fs.readFile(manifestPath, 'utf8'), beforeManifest);
+    assert.equal((await f.task(entry.binding.transferId)).state, 'FAILED');
+    assert.equal(f.controls.downloadDataBytes, 0);
+    await assert.rejects(fs.access(selected.selection.destinationPath));
+  });
+}
 
 test('desktop download retains a failed publication intent and recovers its original receipt without DATA', { timeout: 20000 }, async t => {
   const f = await fixture(t), original = f.downloadController(), content = Buffer.alloc(65539, 0x49);
@@ -317,6 +408,35 @@ test('a settled paused upload cancels its detached server task without reopening
   assert.equal(f.openCalls, opened); assert.equal(f.controls.dataBytes, 0); assert.equal(f.controls.resumes, resumes);
 });
 
+test('the upload pause command acknowledges before persistence and exposes resume only after settling', { timeout: 20000 }, async t => {
+  const f = await fixture(t); let requested = false, elapsed = 0, offeredTooSoon = false;
+  const controller = f.controller(value => {
+    if (value.phase === 'TRANSFERRING' && value.sentBytes >= 65542 && !requested) {
+      requested = true; const before = performance.now(); controller.command({ operationId: value.clientOperationId, action: 'pause' });
+      elapsed = performance.now() - before; offeredTooSoon = controller.snapshot()[0]!.canResume;
+    }
+  });
+  await controller.restore(); const selected = await f.input(Buffer.alloc(2097275, 0x76)); controller.accept(selected);
+  await until(() => requested && controller.snapshot()[0]?.phase === 'PAUSED' && controller.snapshot()[0]?.canResume === true);
+  assert(elapsed < 300); assert.equal(offeredTooSoon, false); assert.equal(controller.snapshot()[0]!.canPause, false);
+  assert.equal((await f.index.listUploads(f.identity()))[0]!.serverTask?.state, 'PAUSED');
+});
+
+test('the download pause command acknowledges promptly and recovery is offered only after the saved boundary', { timeout: 20000 }, async t => {
+  const f = await fixture(t); let requested = false, elapsed = 0, offeredTooSoon = false;
+  const original = f.downloadController(value => {
+    if (value.phase === 'TRANSFERRING' && value.receivedBytes >= 65542 && !requested) {
+      requested = true; const before = performance.now(); original.controller.command({ operationId: value.clientOperationId, action: 'pause' });
+      elapsed = performance.now() - before; offeredTooSoon = original.controller.snapshot()[0]!.canRecover;
+    }
+  });
+  const file = await f.seedFile(original.engine, Buffer.alloc(2097275, 0x77)), selected = await f.downloadInput(file);
+  await original.controller.restore(); original.controller.accept(selected);
+  await until(() => requested && original.controller.snapshot()[0]?.phase === 'PAUSED' && original.controller.snapshot()[0]?.canRecover === true);
+  assert(elapsed < 300); assert.equal(offeredTooSoon, false); assert.equal(original.controller.snapshot()[0]!.canPause, false);
+  assert.equal((await f.index.list(f.identity()))[0]!.state, 'PAUSED');
+});
+
 test('a settled paused download confirms cancellation and removes only its owned temporary checkpoint', { timeout: 20000 }, async t => {
   const f = await fixture(t); let saving: Promise<DownloadTaskView> | undefined;
   const original = f.downloadController(value => {
@@ -356,7 +476,10 @@ for (const existing of ['partial-directory', 'malformed-manifest']) {
     const restarted = f.downloadController(); await restarted.controller.restore();
     const windows = f.controls.downloadWindows; f.controls.downloadDataBytes = 0;
     restarted.controller.command({ action: 'recover', operationId: entry.operationId });
-    await until(() => restarted.controller.snapshot()[0]?.phase === 'RECOVERY_REQUIRED' && restarted.controller.snapshot()[0]?.canRecover === true);
+    await until(() => ['FAILED', 'RECOVERY_REQUIRED'].includes(restarted.controller.snapshot()[0]?.phase ?? '')
+      && restarted.controller.snapshot()[0]?.canCancel === true && restarted.controller.snapshot()[0]?.code !== null);
+    const remote = await f.task(entry.binding.transferId);
+    assert.equal(restarted.controller.snapshot()[0]?.canRecover, !['FAILED', 'CANCELLED', 'EXPIRED'].includes(remote.state));
     assert.notEqual(restarted.controller.snapshot()[0]?.code, null);
     assert.equal(f.controls.downloadWindows, windows); assert.equal(f.controls.downloadDataBytes, 0);
     const after = await fs.stat(join(workspace, 'content.part'), { bigint: true });
