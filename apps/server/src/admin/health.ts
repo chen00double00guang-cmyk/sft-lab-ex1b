@@ -6,6 +6,7 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import type { DatabaseClient } from '../db/client.js';
 import type { SftServer } from '../server.js';
 import type { JsonObject } from '../../../../packages/protocol/src/types.js';
+import type { RuntimeLog } from '../runtime-log.js';
 import { AdminError } from './protocol.js';
 
 export async function descriptorCount(): Promise<number> {
@@ -31,7 +32,8 @@ export class RuntimeHealth {
   private readonly started = performance.now();
   private pending: Promise<JsonObject> | null = null;
   private closed = false;
-  constructor(private readonly database: DatabaseClient, private readonly dataDir: string, private readonly server: SftServer) { this.delay.enable(); }
+  constructor(private readonly database: DatabaseClient, private readonly dataDir: string, private readonly server: SftServer,
+    private readonly runtimeLog?: () => ReturnType<RuntimeLog['stats']>) { this.delay.enable(); }
   sample(): Promise<JsonObject> {
     if (this.closed) return Promise.reject(new AdminError('SERVICE_MAINTENANCE'));
     if (!this.pending) {
@@ -45,7 +47,7 @@ export class RuntimeHealth {
     const results = await Promise.allSettled([this.database.call('health', {}), this.database.call('maintenance.inspect', {}),
       storageProbe(this.dataDir, this.database.resources.diskReserveBytes), this.database.call('maintenance.walStatus', {}), descriptorCount()]);
     const [db, inspection, storage, wal, descriptors] = results, warnings: string[] = [];
-    const state = this.server.stats(), operational = this.server.operationalStats(), memory = process.memoryUsage();
+    const state = this.server.stats(), operational = this.server.operationalStats(), memory = process.memoryUsage(), logging = this.runtimeLog?.();
     const p95Ms = this.delay.count ? Math.round(this.delay.percentile(95) / 10000) / 100 : 0;
     if (p95Ms >= 100) warnings.push('EVENT_LOOP_DELAY');
     if (wal.status === 'fulfilled' && wal.value.warning) warnings.push('WAL_WARNING');
@@ -53,19 +55,24 @@ export class RuntimeHealth {
     if (descriptors.status === 'rejected') warnings.push('FD_UNAVAILABLE');
     if (memory.rss >= 900 * 1024 ** 2) warnings.push('MEMORY_PRESSURE');
     if (descriptors.status === 'fulfilled' && descriptors.value >= 900) warnings.push('FD_PRESSURE');
+    if (logging?.failed) warnings.push('LOG_FAILED');
+    if (logging?.droppedRecords) warnings.push('LOG_DROPPED');
+    if (logging?.invalidRecords) warnings.push('LOG_INVALID');
     const databaseOk = db.status === 'fulfilled' && db.value.integrity === 'ok' && inspection.status === 'fulfilled';
     const healthy = state.ready && databaseOk && storage.status === 'fulfilled' && wal.status === 'fulfilled' && !wal.value.blocked
       && !state.authentication.maintenance && operational.transfers?.recovery?.status === 'completed'
-      && !state.transfers?.bandwidth?.maintenance && !warnings.includes('MEMORY_PRESSURE') && !warnings.includes('FD_PRESSURE');
+      && !state.transfers?.bandwidth?.maintenance && !logging?.failed && !warnings.includes('MEMORY_PRESSURE') && !warnings.includes('FD_PRESSURE');
     return {
       schemaVersion: 1, sampledAt: new Date().toISOString(), healthy, ready: state.ready,
       phase: state.authentication.maintenance ? 'MAINTENANCE' : state.admission.draining ? 'DRAINING' : state.ready ? 'READY' : 'STARTING', uptimeMs: Math.round(performance.now() - this.started), durationMs: Math.round(performance.now() - began),
-      checks: { database: databaseOk ? 'ok' : 'failed', storage: storage.status === 'fulfilled' ? 'ok' : 'failed', eventLoop: this.delay.count ? 'sampled' : 'warming' },
+      checks: { database: databaseOk ? 'ok' : 'failed', storage: storage.status === 'fulfilled' ? 'ok' : 'failed', eventLoop: this.delay.count ? 'sampled' : 'warming',
+        logging: logging ? logging.failed ? 'failed' : 'ok' : 'not-configured' },
       eventLoop: { samples: this.delay.count, p95Ms, maxMs: this.delay.count ? Math.round(this.delay.max / 10000) / 100 : 0, targetP95Ms: 100 },
       database: db.status === 'fulfilled' ? { ...db.value } : { status: 'failed' },
       persisted: inspection.status === 'fulfilled' ? { tasks: { ...inspection.value.tasks }, storage: { ...inspection.value.storage }, files: { ...inspection.value.files } } : { status: 'failed' },
       storage: storage.status === 'fulfilled' ? storage.value : { status: 'failed' },
       wal: wal.status === 'fulfilled' ? { ...wal.value } : { bytes: null, warningBytes: 64 * 1024 ** 2, stopNewWritesBytes: 256 * 1024 ** 2, blocked: true },
+      logging: logging ? { ...logging } : null,
       resources: { memory: { ...memory }, descriptors: descriptors.status === 'fulfilled' ? descriptors.value : null, active: process.getActiveResourcesInfo().slice(0, 128) },
       connections: { ...state.admission, authenticated: state.authentication.authenticated, hello: state.peers.filter(value => value.hello).length },
       tasks: state.transfers ? { ...state.transfers, bandwidth: state.transfers.bandwidth ? { ...state.transfers.bandwidth, scheduler: { ...state.transfers.bandwidth.scheduler } } : null } : {},

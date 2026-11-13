@@ -248,6 +248,7 @@ export class SftServer {
         wire.close('CATALOG_UNAVAILABLE'); return;
       }
       if (!(error instanceof AuthError)) throw error;
+      this.log('AUTH_REJECTED', error.code, peer.id);
       await wire.respond(frame, this.error(error.code, error.retryAfterMs), { type: MessageType.ERROR });
       if (['SERVICE_MAINTENANCE', 'AUTH_UNAVAILABLE', 'AUTH_TIMEOUT'].includes(error.code)) wire.close(error.code);
     }

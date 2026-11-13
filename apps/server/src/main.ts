@@ -13,16 +13,21 @@ import { RuntimeHealth } from './admin/health.js';
 import { MaintenanceOperations } from './admin/operations.js';
 import { SecurityReceipts } from './admin/receipts.js';
 import { ShutdownDeadline } from './lifecycle.js';
+import { RuntimeLog } from './runtime-log.js';
 
 async function runService(configFile: string): Promise<void> {
   const config = await loadServerConfig(configFile);
   const identity = await loadServerIdentity(config);
   const database = new DatabaseClient(join(config.dataDir, 'metadata', 'metadata.db'),
     config.resources ? { resources: config.resources } : {});
-  let receipts: SecurityReceipts;
+  let receipts: SecurityReceipts, runtimeLog: RuntimeLog;
   try {
     await database.call('health', {});
-    receipts = await SecurityReceipts.forData(config.dataDir, config.securityStateDir ?? join(dirname(config.dataDir), `${basename(config.dataDir)}-security`));
+    runtimeLog = await RuntimeLog.open(config.dataDir,
+      code => process.stderr.write(`${JSON.stringify({ event: 'LOG_FAILED', code })}\n`));
+    try {
+      receipts = await SecurityReceipts.forData(config.dataDir, config.securityStateDir ?? join(dirname(config.dataDir), `${basename(config.dataDir)}-security`));
+    } catch (error) { await runtimeLog.close(); throw error; }
   } catch (error) { await database.close(); identity.key.fill(0); throw error; }
   let admin: AdminSocket | undefined;
   const service = new SftServer({ ...config, identity, database, enableResume: true, enableKeyAuth: true, enableBandwidth: true,
@@ -32,13 +37,17 @@ async function runService(configFile: string): Promise<void> {
       if ((initial.checks as { database?: string; storage?: string }).database !== 'ok' || (initial.checks as { storage?: string }).storage !== 'ok') throw new AdminError('STARTUP_HEALTH_FAILED');
       admin = new AdminSocket((request, signal) => operations.dispatch(request, signal));
       await admin.start(await adminSocketPath(config));
+      runtimeLog.record({ event: 'ADMIN_READY', code: 'OK' });
       process.stdout.write(`${JSON.stringify({ event: 'ADMIN_READY', code: 'OK' })}\n`);
     },
-    log: entry => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`) });
-  const health = new RuntimeHealth(database, config.dataDir, service);
+    log: entry => {
+      runtimeLog.record(entry);
+      if (['SERVER_READY', 'SERVER_STOPPED', 'SERVICE_MAINTENANCE'].includes(entry.event)) process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
+    } });
+  const health = new RuntimeHealth(database, config.dataDir, service, () => runtimeLog.stats());
   const operations = new MaintenanceOperations(database, service, () => health.sample(), receipts,
-    code => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), event: 'CLEANUP_FAILED', code })}\n`),
-    code => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), event: 'WAL_MAINTENANCE', code })}\n`));
+    code => { runtimeLog.record({ event: 'CLEANUP_FAILED', code }); },
+    code => { runtimeLog.record({ event: 'WAL_MAINTENANCE', code }); });
   let stopping = false;
   const shutdown = new ShutdownDeadline(() => {
     writeSync(2, `${JSON.stringify({ event: 'SHUTDOWN_DEADLINE', code: 'RECOVERY_REQUIRED', timeoutMs: 20000 })}\n`); process.exit(1);
@@ -48,7 +57,9 @@ async function runService(configFile: string): Promise<void> {
       const results = await Promise.allSettled([admin?.close(), operations.close()]);
       try { await service.stop(); } catch { throw new AdminError('SHUTDOWN_FAILED'); }
       if (results.some(value => value.status === 'rejected')) throw new AdminError('SHUTDOWN_FAILED');
-    } finally { try { await receipts.close(); } finally { try { await database.close(); } finally { identity.key.fill(0); health.close(); } } }
+    } finally { try { await receipts.close(); } finally { try { await database.close(); } finally {
+      identity.key.fill(0); health.close(); await runtimeLog.close();
+    } } }
   }).catch(() => {
     // A failed drain may leave listeners or Workers alive. Exit explicitly after
     // best-effort cleanup rather than merely setting exitCode and waiting forever.
@@ -59,6 +70,7 @@ async function runService(configFile: string): Promise<void> {
   try {
     const address = await service.start();
     if (service.stats().ready) { operations.startCleanup(); operations.startWal(); }
+    runtimeLog.record({ event: service.stats().ready ? 'SERVER_LISTENING' : 'SERVER_MAINTENANCE', code: 'OK' });
     process.stdout.write(`${JSON.stringify({ event: service.stats().ready ? 'SERVER_LISTENING' : 'SERVER_MAINTENANCE', stage: 'G5-admin', ...address })}\n`);
   } catch (error) {
     const wasStopping = stopping;

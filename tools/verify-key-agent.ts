@@ -23,9 +23,9 @@ const tls = await createTlsFixture(), secret = Buffer.from(randomBytes(32).toStr
 const db = new DatabaseClient(join(directory, 'data/metadata/metadata.db'), { workerUrl: pathToFileURL(join(root, 'dist/server/database-worker.js')) });
 let server: SftServer | undefined;
 let production: { child: ReturnType<typeof spawn>; done: Promise<{ code: number | null; signal: NodeJS.Signals | null }>; output: string; exited: boolean } | undefined;
-async function until(probe: () => boolean, timeout = 20000): Promise<void> {
+async function until(probe: () => boolean | Promise<boolean>, timeout = 20000): Promise<void> {
   const deadline = performance.now() + timeout;
-  while (!probe()) { assert(performance.now() < deadline, 'KEY_ENTRYPOINT_DEADLINE'); await delay(20); }
+  while (!await probe()) { assert(performance.now() < deadline, 'KEY_ENTRYPOINT_DEADLINE'); await delay(20); }
 }
 async function stopProduction(): Promise<void> {
   if (!production || production.exited) return;
@@ -87,22 +87,24 @@ try {
   const evidence = JSON.parse(lines[0]!.slice('KEY_AGENT_EVIDENCE '.length)); assert.equal(evidence.status, 'passed');
   if (server) { await until(() => server!.auth.stats().authenticated === 0, 5000); assert.equal(server.auth.stats().authenticated, 0); }
   if (production) {
-    const authenticationClosed = (): boolean => {
-      const entries = production!.output.split('\n').slice(0, -1).filter(value => value.startsWith('{')).map(value => JSON.parse(value));
+    const authenticationClosed = async (): Promise<boolean> => {
+      const text = await fs.readFile(join(directory, 'data/logs/server.jsonl'), 'utf8');
+      const entries = text.split('\n').slice(0, -1).filter(value => value.startsWith('{')).map(value => JSON.parse(value));
       const authenticated = entries.filter(value => value.event === 'AUTHENTICATED');
       return authenticated.length === 2 && authenticated.every(value => entries.some(entry => entry.event === 'CONNECTION_CLOSED' && entry.connectionId === value.connectionId));
     };
-    await until(authenticationClosed, 5000); assert(authenticationClosed());
+    await until(authenticationClosed, 5000); assert(await authenticationClosed());
     await stopProduction(); assert.deepEqual(await production.done, { code: 0, signal: null });
     assert.throws(() => process.kill(production!.child.pid!, 0), { code: 'ESRCH' });
     assert(!Buffer.from(production.output).includes(secret), 'SERVER_OUTPUT_CONTAINS_SECRET');
+    assert(!(await fs.readFile(join(directory, 'data/logs/server.jsonl'))).includes(secret), 'SERVER_LOG_CONTAINS_SECRET');
   }
   for (const pid of [evidence.normalAgentPid, evidence.crashedAgentPid, evidence.restartedAgentPid]) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
   const verified = { ...evidence, serverAuthenticatedFinally: 0, desktopExit: result, recordedAt: new Date().toISOString(),
     productionServer, capabilityEnvironmentSwitch: false,
     ...(production ? { scope: 'Actual built server --config entrypoint and default utility-Agent over real TLS. No key capability argv/env switch, native dialogs are covered separately.',
       serverPid: production.child.pid, serverExit: await production.done, serverExitConfirmed: true, authenticatedConnections: 2,
-      authenticatedConnectionsClosedBeforeStop: true } : {}) };
+      authenticatedConnectionsClosedBeforeStop: true, serverLogSource: 'private-jsonl' } : {}) };
   await fs.writeFile(join(directory, 'evidence.json'), `${JSON.stringify(verified, null, 2)}\n`, { mode: 0o600 });
   process.stdout.write(`KEY_AGENT_EVIDENCE ${JSON.stringify(verified)}\n`);
 } finally {
