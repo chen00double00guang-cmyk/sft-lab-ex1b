@@ -68,6 +68,7 @@ function fixture(t: { after(fn: () => Promise<void>): void }) {
           },
           handle: { clientOperationId: value.clientOperationId, done: done.promise,
             snapshot: () => structuredClone(job.value),
+            pause: async () => { throw failure('RESUME_DISABLED'); },
             cancel: async () => { job.cancelled += 1; if (!job.holdCancel) await job.finish('CANCELLED'); return job.handle.snapshot(); },
             status: async () => { job.queried += 1; return job.status ? job.status() : remoteTask(job.value, 'TRANSFERRING'); },
           } };

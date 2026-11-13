@@ -1,10 +1,11 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { LIMITS } from '../../domain/src/limits.js';
-import { EMPTY_SHA256, MessageType, ProtocolError, normalizeName, validateG2Event, validateG2Response,
-  type Frame, type G2Response, type TransferLease, type TransferFile, type DownloadTaskSnapshot, type UploadTaskSnapshot } from '../../protocol/src/index.js';
+import { EMPTY_SHA256, MessageType, ProtocolError, normalizeName, parseTaskSnapshot, validateG2Event, validateG2Response, validateResumeResponse,
+  type Frame, type JsonObject, type G2Response, type ResumeResponse, type TransferLease, type TransferFile, type DownloadTaskSnapshot, type UploadTaskSnapshot } from '../../protocol/src/index.js';
 import type { HashPool } from '../../storage/src/hash-pool.js';
 import type { SourceFile, DownloadBinding, DownloadSelection } from '../../storage/src/client-files.js';
-import { RemoteError, transferPayloadBytes, type AuthenticatedTransferChannel, type TransferSession } from './session.js';
+import type { RequestOptions } from '../../transport/src/connection.js';
+import { RemoteError, transferPayloadBytes, type AuthenticatedTransferChannel, type TransferRequestType, type TransferSession } from './session.js';
 import { DownloadManager, type DownloadHandle, type DownloadOptions, type DownloadProgress } from './download-manager.js';
 export type { DownloadHandle, DownloadOptions, DownloadProgress, DownloadResult, DownloadPhase } from './download-manager.js';
 
@@ -12,7 +13,7 @@ export class ClientTransferError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'ClientTransferError'; }
 }
 export type UploadPhase = 'QUEUED' | 'HASHING' | 'PREPARING' | 'TRANSFERRING' | 'VERIFYING' | 'COMMITTING'
-  | 'CANCELLING' | 'COMPLETED' | 'CANCELLED' | 'FAILED';
+  | 'PAUSING' | 'PAUSED' | 'INTERRUPTED' | 'CANCELLING' | 'COMPLETED' | 'CANCELLED' | 'FAILED';
 export interface UploadProgress {
   readonly clientOperationId: string;
   readonly transferId: string | null;
@@ -28,10 +29,17 @@ export interface UploadProgress {
 }
 export interface UploadHandle {
   readonly clientOperationId: string;
+  /** Settles after completion or a durable explicit pause; interruption rejects. */
   readonly done: Promise<UploadTaskSnapshot>;
   snapshot(): UploadProgress;
   cancel(): Promise<UploadProgress>;
   status(): Promise<UploadTaskSnapshot>;
+  pause(): Promise<UploadProgress>;
+}
+export interface UploadRecovery {
+  readonly userId: string;
+  readonly serverIdentity: string;
+  readonly task: UploadTaskSnapshot;
 }
 export interface TransferClientOptions {
   readonly onProgress?: (progress: UploadProgress) => void;
@@ -40,7 +48,7 @@ export interface TransferClientOptions {
   readonly progressTimeoutMs?: number;
   readonly finalTimeoutMs?: number;
 }
-type OwnedHashPool = Pick<HashPool, 'hash'>;
+type OwnedHashPool = Pick<HashPool, 'hash'> & Partial<Pick<HashPool, 'runBounded'>>;
 interface Job {
   operationId: string; dirId: string; name: string; size: number; sha256: string | null;
   source: SourceFile; hashPool: OwnedHashPool; channel: AuthenticatedTransferChannel;
@@ -49,11 +57,14 @@ interface Job {
   cancelRequested: boolean; remotePossible: boolean; controller: AbortController; failure: ClientTransferError | null;
   wake: (() => void) | null; lastProgressAt: number; nextPollAt: number;
   statusPending: Promise<UploadTaskSnapshot> | null; active: boolean; settling: boolean; settled: boolean;
+  recovery: UploadRecovery | null; resumeOperationId: string; pauseRequested: boolean; finishSent: boolean;
   done: Promise<UploadTaskSnapshot>; resolve(task: UploadTaskSnapshot): void; reject(error: ClientTransferError): void;
   onDisconnect(): void;
 }
 const activeLimit = 4, queueLimit = 20, tombstoneLimit = 64;
 const terminal = new Set(['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED']);
+const interruption = (code: string): boolean => ['CONNECTION_CLOSED', 'SOCKET_CLOSED', 'SOCKET_ERROR', 'PEER_ENDED',
+  'WRITE_FAILED', 'WRITE_TIMEOUT', 'READ_FAILED', 'HEARTBEAT_TIMEOUT', 'SERVER_SHUTDOWN', 'TRANSFER_STALLED', 'REQUEST_TIMEOUT'].includes(code);
 function identifier(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)
     && value !== '00000000-0000-0000-0000-000000000000';
@@ -77,11 +88,11 @@ function numberOption(value: number | undefined, fallback: number, minimum: numb
 }
 
 /**
- * P0 transfer coordinator for the trusted utility process. Admitted uploads
+ * Transfer coordinator for the trusted utility process. Admitted uploads
  * own and close SourceFile; rejected admissions leave ownership with the caller.
  * HashPool is shared and remains caller-owned. Four active transfers and twenty
  * queued selections are supported, with no claim of aggregate rate limiting.
- * No whole-file buffer, password, renderer path or resumable data is retained.
+ * No whole-file buffer, password or renderer path is retained. Resume is opt-in.
  */
 export class TransferClient {
   private readonly jobs = new Map<string, Job>();
@@ -116,6 +127,17 @@ export class TransferClient {
 
   upload(source: SourceFile, dirId: string, name: string,
     options: { hashPool: OwnedHashPool; clientOperationId?: string }): UploadHandle {
+    return this.admitUpload(source, dirId, name, options);
+  }
+  resumeUpload(source: SourceFile, recovery: UploadRecovery,
+    options: { hashPool: OwnedHashPool; resumeOperationId?: string }): UploadHandle {
+    const task = parseTaskSnapshot(recovery?.task);
+    if (task.direction !== 'upload' || !identifier(recovery.userId) || !/^[a-f0-9]{64}$/.test(recovery.serverIdentity)) problem('TRANSFER_BAD_INPUT');
+    return this.admitUpload(source, task.dirId, task.name, { ...options, clientOperationId: task.clientOperationId,
+      recovery: { userId: recovery.userId, serverIdentity: recovery.serverIdentity, task } });
+  }
+  private admitUpload(source: SourceFile, dirId: string, name: string,
+    options: { hashPool: OwnedHashPool; clientOperationId?: string; recovery?: UploadRecovery; resumeOperationId?: string }): UploadHandle {
     if (this.closing) problem('TRANSFER_CLOSED');
     if (!source || typeof source.openReader !== 'function' || typeof source.close !== 'function'
       || !Number.isSafeInteger(source.size) || source.size < 0 || source.size > LIMITS.maxFileBytes
@@ -127,6 +149,9 @@ export class TransferClient {
     if (this.active + downloads.active >= activeLimit && this.queue.length + downloads.queued >= queueLimit) problem('TRANSFER_QUEUE_FULL');
     const normalized = normalizeName(name), channel = this.session.acquireTransferChannel();
     if (channel.signal.aborted) problem('CONNECTION_CLOSED');
+    if (options.recovery && (channel.resume !== true || typeof options.hashPool.runBounded !== 'function')) problem('RESUME_DISABLED');
+    if (options.recovery && (options.recovery.userId !== channel.userId || options.recovery.serverIdentity !== channel.serverIdentity)) problem('RESUME_IDENTITY_MISMATCH');
+    if (options.resumeOperationId !== undefined && !identifier(options.resumeOperationId)) problem('TRANSFER_BAD_INPUT');
     let resolve!: (task: UploadTaskSnapshot) => void, reject!: (error: ClientTransferError) => void;
     const done = new Promise<UploadTaskSnapshot>((yes, no) => { resolve = yes; reject = no; });
     // The handle may be observed via callbacks before the caller attaches a catch.
@@ -137,15 +162,19 @@ export class TransferClient {
       cancelRequested: false, remotePossible: false, controller: new AbortController(), failure: null, wake: null,
       lastProgressAt: performance.now(), nextPollAt: performance.now() + this.pollMs,
       statusPending: null, active: false, settling: false, settled: false, done, resolve, reject,
+      recovery: options.recovery ? structuredClone(options.recovery) : null, resumeOperationId: options.resumeOperationId ?? randomUUID(),
+      pauseRequested: false, finishSent: false,
       onDisconnect: () => {
-        job.failure ??= new ClientTransferError('CONNECTION_CLOSED'); job.controller.abort(); this.wake(job);
+        const reason = safeError(channel.signal.reason);
+        job.failure ??= new ClientTransferError(channel.resume === true && !interruption(reason.code) ? reason.code : 'CONNECTION_CLOSED');
+        job.controller.abort(); this.wake(job);
         if (!job.active) void this.finish(job, job.failure);
       },
     };
     channel.signal.addEventListener('abort', job.onDisconnect, { once: true });
     this.jobs.set(operationId, job); this.queue.push(job); this.publish(job); this.pump();
     return Object.freeze({ clientOperationId: operationId, done,
-      snapshot: () => this.progress(job), cancel: () => this.cancelJob(job), status: () => this.query(job) });
+      snapshot: () => this.progress(job), cancel: () => this.cancelJob(job), status: () => this.query(job), pause: () => this.pauseJob(job) });
   }
 
   download(file: TransferFile, selection: DownloadSelection, options: DownloadOptions): DownloadHandle {
@@ -175,6 +204,13 @@ export class TransferClient {
     try { this.options.onProgress?.(this.progress(job)); } catch { /* Observers never own transport state. */ }
   }
   private wake(job: Job): void { job.wake?.(); }
+  private request(job: Job, type: TransferRequestType, metadata: JsonObject, options: RequestOptions = {}): Promise<Frame> {
+    const onResponse = options.onResponse;
+    return job.channel.request(type, metadata, { ...options, ...(onResponse ? { onResponse: frame => {
+      try { onResponse(frame); }
+      catch (error) { job.failure ??= safeError(error); throw error; }
+    } } : {}) });
+  }
   private wait(job: Job, milliseconds: number): Promise<void> {
     return new Promise(resolve => {
       const done = (): void => { clearTimeout(timer); if (job.wake === done) job.wake = null; resolve(); };
@@ -206,32 +242,40 @@ export class TransferClient {
         { expectedIdentity: job.source.identity, signal: job.controller.signal });
       this.check(job); await job.source.verifyUnchanged();
       if (hashed.fileSize !== job.size || hashed.bytesHashed !== job.size || !/^[a-f0-9]{64}$/.test(hashed.sha256)) problem('SOURCE_CHANGED');
+      if (job.recovery && (job.size !== Number(job.recovery.task.size) || hashed.sha256 !== job.recovery.task.sha256)) problem('SOURCE_CHANGED');
       job.sha256 = hashed.sha256; job.phase = 'PREPARING'; job.lastProgressAt = performance.now(); this.publish(job);
-      await this.begin(job);
-      while (!job.lease && !completed(job)) {
-        this.check(job); await this.pollOrWait(job, job.lastProgressAt + this.progressTimeoutMs);
-        if (job.task?.state === 'READY' || job.task?.state === 'TRANSFERRING') await this.begin(job);
+      if (job.recovery) await this.resume(job);
+      else {
+        await this.begin(job);
+        while (!job.lease && !completed(job)) {
+          this.check(job); await this.pollOrWait(job, job.lastProgressAt + this.progressTimeoutMs);
+          if (job.task?.state === 'READY' || job.task?.state === 'TRANSFERRING') await this.begin(job);
+        }
       }
-      if (!completed(job)) await this.send(job);
-      if (!completed(job)) {
+      if (!completed(job) && job.lease) await this.send(job);
+      if (!completed(job) && job.task?.state !== 'PAUSED') {
         const deadline = performance.now() + this.finalTimeoutMs;
         while (!completed(job)) { this.check(job); await this.pollOrWait(job, deadline); }
       }
     } catch (error) {
       failure = job.cancelRequested && !job.failure ? new ClientTransferError('TRANSFER_CANCELLED') : safeError(error);
+      // Record the P1 root cause before cleanup can fail or close the transport.
+      if (job.channel.resume === true && !job.cancelRequested) job.failure ??= failure;
       // This point is reached only after the current read/write has settled.
       // A timed-out FINISH can still have committed; CANCEL/STATUS's durable
       // COMPLETED result takes precedence over a local request/cancel race.
-      if (job.task && !terminal.has(job.task.state) && !job.channel.signal.aborted) {
+      const retain = job.channel.resume === true && !job.cancelRequested && interruption(failure.code);
+      if (retain && !job.channel.signal.aborted) job.channel.close('CONNECTION_CLOSED');
+      if (job.task && !terminal.has(job.task.state) && !job.channel.signal.aborted && (!job.recovery || job.lease)) {
         try { await this.cancelRemote(job); } catch {
           // A lost CANCEL reply cannot establish remote cancellation. Closing
           // the owning P0 connection makes server-side disconnect cleanup run.
           job.failure ??= new ClientTransferError(job.cancelRequested ? 'CANCEL_UNCONFIRMED' : failure.code);
           job.channel.close('CANCEL_UNCONFIRMED');
         }
-      } else if (!job.task && job.remotePossible && !job.channel.signal.aborted) {
+      } else if (job.remotePossible && !job.channel.signal.aborted && (!job.task || job.recovery && !job.lease)) {
         job.failure ??= new ClientTransferError('UPLOAD_BEGIN_UNCONFIRMED');
-        job.channel.close('UPLOAD_BEGIN_UNCONFIRMED');
+        job.channel.close(job.recovery ? 'CONNECTION_CLOSED' : 'UPLOAD_BEGIN_UNCONFIRMED');
       }
     }
     await this.finish(job, failure);
@@ -242,7 +286,7 @@ export class TransferClient {
       size: String(job.size), sha256: job.sha256! };
     let response: G2Response | undefined;
     job.remotePossible = true;
-    await job.channel.request(MessageType.UPLOAD_BEGIN, metadata, { onResponse: frame => {
+    await this.request(job, MessageType.UPLOAD_BEGIN, metadata, { onResponse: frame => {
       response = validateG2Response(frame, 'server');
       if (response.type === MessageType.ERROR) { if (!job.task) job.remotePossible = false; return; }
       if (response.type !== MessageType.UPLOAD_BEGIN) invalid('Expected upload BEGIN response');
@@ -263,6 +307,65 @@ export class TransferClient {
     this.check(job);
   }
 
+  private async resume(job: Job): Promise<void> {
+    const expected = job.recovery!.task;
+    let snapshot: G2Response | undefined;
+    await this.request(job, MessageType.TASK_STATUS, {}, { transferId: taskBytes(expected.transferId), onResponse: frame => {
+      snapshot = validateG2Response(frame, 'server');
+      if (snapshot.type === MessageType.ERROR) return;
+      if (snapshot.type !== MessageType.TASK_STATUS || snapshot.metadata.task.direction !== 'upload') invalid('Unexpected recovery status');
+      this.applyTask(job, snapshot.metadata.task, true);
+    } });
+    if (!snapshot) invalid('Missing recovery status');
+    if (snapshot.type === MessageType.ERROR) throw new RemoteError(snapshot.metadata);
+    this.check(job);
+    if (completed(job)) return;
+    const occupied = this.routes.get(expected.transferId);
+    if ((occupied && occupied !== job) || this.downloads.hasRoute(expected.transferId)) invalid('Duplicate recovery owner');
+    this.routes.set(expected.transferId, job); this.retired.delete(expected.transferId);
+    // Verification/publication already owns the task. Observe its final fact
+    // without issuing another lease or replaying any source bytes.
+    if (['VERIFYING', 'COMMITTING'].includes(job.task!.state)) return;
+    const metadata = { direction: 'upload', resumeOperationId: job.resumeOperationId, expectedLeaseEpoch: job.task!.leaseEpoch,
+      clientOperationId: job.operationId, size: String(job.size), sha256: job.sha256! };
+    const deadline = performance.now() + this.finalTimeoutMs;
+    while (!job.lease && !completed(job)) {
+      this.check(job);
+      if (performance.now() >= deadline) problem('TRANSFER_STALLED');
+      let response: ResumeResponse | undefined;
+      job.remotePossible = true;
+      await this.request(job, MessageType.RESUME, metadata, { transferId: taskBytes(expected.transferId), onResponse: frame => {
+        response = validateResumeResponse(frame, 'server');
+        if (response.type === MessageType.ERROR) { job.remotePossible = false; return; }
+        if (response.type !== MessageType.RESUME || response.metadata.resumeOperationId !== job.resumeOperationId
+          || response.metadata.task.direction !== 'upload') invalid('Unexpected upload recovery response');
+        const { task, lease } = response.metadata;
+        if (lease) {
+          if (lease.connectionId !== job.channel.connectionId || BigInt(lease.leaseEpoch) <= BigInt(metadata.expectedLeaseEpoch)
+            || job.lease) invalid('Foreign or repeated upload recovery lease');
+          // Synchronous registration precedes a coalesced WINDOW. These scalars
+          // do not authorize DATA until the source prefix is rebuilt below.
+          job.lease = { ...lease }; job.sent = job.durable = job.sendLimit = Number(lease.startOffset);
+          job.durableHash = task.durablePrefixSha256; job.prefixes.clear();
+        }
+        this.applyTask(job, task, !job.task);
+      } });
+      if (!response) invalid('Missing upload recovery response');
+      if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+      this.check(job);
+      if (!job.lease && !completed(job)) {
+        if (['VERIFYING', 'COMMITTING'].includes(job.task!.state)) return;
+        await this.wait(job, this.pollMs);
+      }
+    }
+    if (job.lease) {
+      const offset = Number(job.lease.startOffset), expectedSha256 = job.durableHash;
+      const prefix = await job.hashPool.runBounded!(signal => job.source.rebuildPrefix({ offset, expectedSha256, signal }),
+        { signal: job.controller.signal });
+      this.check(job); job.rolling = prefix.hash;
+    }
+  }
+
   private async send(job: Job): Promise<void> {
     this.check(job); job.phase = 'TRANSFERRING'; this.publish(job);
     const blockBytes = transferPayloadBytes(job.channel);
@@ -271,6 +374,7 @@ export class TransferClient {
     const prefixLimit = Math.min(256, Math.ceil(LIMITS.taskWindowBytes / blockBytes));
     while (job.sent < job.size) {
       this.check(job);
+      if (job.pauseRequested) { await this.pauseRemote(job); return; }
       const length = Math.min(blockBytes, job.size - job.sent);
       // Fixed negotiated boundaries and a separate count bound retain only
       // checkpoint proofs for the current window, never whole-file data.
@@ -281,6 +385,7 @@ export class TransferClient {
       const bytes = await job.source.read(offset, length, { signal: job.controller.signal });
       try {
         this.check(job);
+        if (job.pauseRequested) continue;
         job.rolling.update(bytes);
         const end = offset + length;
         job.prefixes.set(end, job.rolling.copy().digest('hex'));
@@ -294,10 +399,12 @@ export class TransferClient {
       } finally { bytes.fill(0); }
     }
     this.check(job); await job.source.verifyUnchanged(); this.check(job);
+    if (job.pauseRequested) { await this.pauseRemote(job); return; }
     if (job.rolling.copy().digest('hex') !== job.sha256) problem('SOURCE_CHANGED');
     if (completed(job)) return;
+    job.finishSent = true;
     let response: G2Response | undefined;
-    await job.channel.request(MessageType.FINISH,
+    await this.request(job, MessageType.FINISH,
       { leaseEpoch: job.lease!.leaseEpoch, size: String(job.size), sha256: job.sha256! },
       { transferId: taskBytes(job.task!.transferId), onResponse: frame => {
         response = validateG2Response(frame, 'server');
@@ -327,7 +434,7 @@ export class TransferClient {
     if (job.statusPending) return job.statusPending;
     const pending = (async () => {
       let response: G2Response | undefined;
-      await job.channel.request(MessageType.TASK_STATUS, {}, { transferId: taskBytes(job.task!.transferId), onResponse: frame => {
+      await this.request(job, MessageType.TASK_STATUS, {}, { transferId: taskBytes(job.task!.transferId), onResponse: frame => {
         response = validateG2Response(frame, 'server');
         if (response.type === MessageType.ERROR) return;
         if (response.type !== MessageType.TASK_STATUS || response.metadata.task.direction !== 'upload') invalid('Unexpected upload status');
@@ -378,7 +485,8 @@ export class TransferClient {
   }
   private applyTask(job: Job, task: UploadTaskSnapshot, initial = false): void {
     if (task.clientOperationId !== job.operationId || task.dirId !== job.dirId || task.name !== job.name
-      || task.size !== String(job.size) || task.sha256 !== job.sha256 || (job.task && task.transferId !== job.task.transferId)) invalid('Changed upload binding');
+      || task.size !== String(job.size) || task.sha256 !== job.sha256 || (job.task && task.transferId !== job.task.transferId)
+      || (job.recovery && task.transferId !== job.recovery.task.transferId)) invalid('Changed upload binding');
     if (job.task) {
       const revision = BigInt(task.taskRevision), previous = BigInt(job.task.taskRevision);
       if (revision < previous) return;
@@ -390,7 +498,9 @@ export class TransferClient {
       if (['VERIFYING', 'COMMITTING'].includes(job.task.state) && ['PREPARING', 'READY', 'TRANSFERRING'].includes(task.state)) invalid('Upload state regressed');
     }
     if (job.lease && (terminal.has(task.state) ? BigInt(task.leaseEpoch) < BigInt(job.lease.leaseEpoch) : task.leaseEpoch !== job.lease.leaseEpoch)) invalid('Unexpected snapshot lease epoch');
-    if (initial && task.state === 'COMPLETED') {
+    if (job.recovery && !job.lease) {
+      job.sent = job.durable = Number(task.durableOffset); job.durableHash = task.durablePrefixSha256;
+    } else if (initial && task.state === 'COMPLETED') {
       // An idempotent BEGIN may discover the already-committed operation. Its
       // fixed content matches the independent full source hash; no DATA replay.
       job.sent = job.size; job.durable = job.size; job.durableHash = job.sha256!;
@@ -401,13 +511,14 @@ export class TransferClient {
       const offset = Number(task.durableOffset);
       if (offset >= job.durable) this.checkpoint(job, offset, task.durablePrefixSha256);
     }
-    if (['PAUSING', 'PAUSED', 'INTERRUPTED', 'AWAITING_RECEIPT'].includes(task.state)) invalid('Unsupported upload resume state');
+    if (task.state === 'AWAITING_RECEIPT' || (job.channel.resume !== true && ['PAUSING', 'PAUSED', 'INTERRUPTED'].includes(task.state))) invalid('Unsupported upload resume state');
     job.task = structuredClone(task);
     if (task.state === 'COMPLETED') job.phase = 'COMPLETED';
     else if (task.state === 'CANCELLED') job.phase = 'CANCELLED';
     else if (task.state === 'FAILED' || task.state === 'EXPIRED') job.phase = 'FAILED';
     else if (job.cancelRequested) job.phase = 'CANCELLING';
     else if (task.state === 'VERIFYING' || task.state === 'COMMITTING') job.phase = task.state;
+    else if (job.pauseRequested) job.phase = task.state === 'PAUSED' ? 'PAUSED' : 'PAUSING';
     else job.phase = job.lease ? 'TRANSFERRING' : 'PREPARING';
     if (terminal.has(task.state) && task.state !== 'COMPLETED') job.controller.abort();
     this.wake(job); this.publish(job);
@@ -415,7 +526,7 @@ export class TransferClient {
 
   private async cancelRemote(job: Job): Promise<void> {
     let response: G2Response | undefined;
-    await job.channel.request(MessageType.CANCEL, job.lease ? { leaseEpoch: job.lease.leaseEpoch } : {},
+    await this.request(job, MessageType.CANCEL, job.lease ? { leaseEpoch: job.lease.leaseEpoch } : {},
       { transferId: taskBytes(job.task!.transferId), onResponse: frame => {
         response = validateG2Response(frame, 'server');
         if (response.type === MessageType.ERROR) return;
@@ -433,6 +544,30 @@ export class TransferClient {
     await job.done.catch(() => undefined); return this.progress(job);
   }
 
+  private async pauseJob(job: Job): Promise<UploadProgress> {
+    if (job.channel.resume !== true) problem('RESUME_DISABLED');
+    if (job.settled && job.task?.state === 'PAUSED') return this.progress(job);
+    if (job.settling || job.settled || job.finishSent || !job.task || !job.lease || job.cancelRequested
+      || ['VERIFYING', 'COMMITTING'].includes(job.task.state)) problem('BAD_STATE');
+    job.pauseRequested = true; job.phase = 'PAUSING'; this.wake(job); this.publish(job);
+    await job.done; return this.progress(job);
+  }
+  private async pauseRemote(job: Job): Promise<void> {
+    this.check(job);
+    let response: ResumeResponse | undefined;
+    await this.request(job, MessageType.PAUSE, { phase: 'request', leaseEpoch: job.lease!.leaseEpoch },
+      { transferId: taskBytes(job.task!.transferId), onResponse: frame => {
+        response = validateResumeResponse(frame, 'server');
+        if (response.type === MessageType.ERROR) return;
+        if (response.type !== MessageType.PAUSE || response.metadata.task.direction !== 'upload') invalid('Unexpected upload pause response');
+        this.applyTask(job, response.metadata.task);
+      } });
+    if (!response) invalid('Missing upload pause response');
+    if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+    this.check(job);
+    if (job.task!.state !== 'PAUSED' && !completed(job)) problem('PAUSE_UNCONFIRMED');
+  }
+
   private async finish(job: Job, failure?: ClientTransferError): Promise<void> {
     if (job.settling || job.settled) return;
     job.settling = true; this.wake(job);
@@ -447,13 +582,13 @@ export class TransferClient {
     this.jobs.delete(job.operationId); job.prefixes.clear();
     if (job.active) { job.active = false; this.active--; }
     job.settled = true; job.settling = false;
-    if (job.task?.state === 'COMPLETED') {
-      job.phase = 'COMPLETED'; job.code = null; job.resolve(structuredClone(job.task));
+    if (job.task?.state === 'COMPLETED' || job.pauseRequested && job.task?.state === 'PAUSED' && !failure && !job.failure) {
+      job.phase = job.task.state; job.code = null; job.resolve(structuredClone(job.task));
     } else {
       const cancelled = !job.failure && ((job.task?.state === 'CANCELLED' && (!failure || failure.code === 'TRANSFER_CANCELLED'))
         || (!job.task && !job.remotePossible && job.cancelRequested));
-      job.phase = cancelled ? 'CANCELLED' : 'FAILED';
       job.code = cancelled ? 'TRANSFER_CANCELLED' : job.failure?.code ?? failure?.code ?? job.task?.error?.code ?? 'TRANSFER_FAILED';
+      job.phase = cancelled ? 'CANCELLED' : job.channel.resume === true && interruption(job.code) ? 'INTERRUPTED' : 'FAILED';
       job.reject(new ClientTransferError(job.code));
     }
     this.publish(job); this.pump();

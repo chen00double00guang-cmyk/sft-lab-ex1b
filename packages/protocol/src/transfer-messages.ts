@@ -219,7 +219,7 @@ function headerTaskId(header: FrameHeader): string {
   const hex = Array.from(header.transferId, byte => byte.toString(16).padStart(2, '0')).join('');
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
-function task(value: unknown, header?: FrameHeader): TaskSnapshot {
+export function parseTaskSnapshot(value: unknown, header?: FrameHeader): TaskSnapshot {
   if (value === null || Array.isArray(value) || typeof value !== 'object') invalid('task');
   const direction = choice((value as JsonObject).direction, ['upload', 'download'] as const, 'direction');
   const data = object(value, [...taskKeys, ...(direction === 'upload' ? ['dirId', 'file', 'reservation'] : ['file'])]);
@@ -256,6 +256,7 @@ function task(value: unknown, header?: FrameHeader): TaskSnapshot {
   if (content && content.dirId !== dirId) invalid('task/file directory');
   return { ...common, direction, dirId, file: content, reservation };
 }
+const task = parseTaskSnapshot;
 function uploadTask(value: unknown, header: FrameHeader): UploadTaskSnapshot {
   const result = task(value, header);
   if (result.direction !== 'upload') invalid('upload task');

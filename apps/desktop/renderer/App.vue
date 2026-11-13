@@ -250,7 +250,8 @@ async function retryUpload(task: UploadTaskView): Promise<void> {
 }
 function taskPhase(phase: UploadTaskView["phase"]): string {
   return { QUEUED: "等待处理", OPENING: "检查本地文件", HASHING: "正在检查文件", PREPARING: "服务端预检", TRANSFERRING: "上传中",
-    VERIFYING: "校验内容", COMMITTING: "确认发布", CANCELLING: "正在取消", COMPLETED: "上传成功", CANCELLED: "已取消", FAILED: "上传失败" }[phase];
+    VERIFYING: "校验内容", COMMITTING: "确认发布", PAUSING: "正在保存断点", PAUSED: "已暂停", INTERRUPTED: "连接中断，可恢复",
+    CANCELLING: "正在取消", COMPLETED: "上传成功", CANCELLED: "已取消", FAILED: "上传失败" }[phase];
 }
 function taskPercent(task: UploadTaskView | DownloadTaskView): number {
   return task.sizeBytes === "0" ? ["COMPLETED", "LOCAL_COMMITTED"].includes(task.phase) ? 100 : 0

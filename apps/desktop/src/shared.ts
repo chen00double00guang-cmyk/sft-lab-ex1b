@@ -87,7 +87,8 @@ export interface AuthorizedUpload {
 }
 export interface UploadTaskView {
   operationId: string; transferId: string | null; direction: "upload"; name: string; dirId: string;
-  phase: "QUEUED" | "OPENING" | "HASHING" | "PREPARING" | "TRANSFERRING" | "VERIFYING" | "COMMITTING" | "CANCELLING" | "COMPLETED" | "CANCELLED" | "FAILED";
+  phase: "QUEUED" | "OPENING" | "HASHING" | "PREPARING" | "TRANSFERRING" | "VERIFYING" | "COMMITTING"
+    | "PAUSING" | "PAUSED" | "INTERRUPTED" | "CANCELLING" | "COMPLETED" | "CANCELLED" | "FAILED";
   sizeBytes: string; durableBytes: string; sentBytes: string; speedBytesPerSecond: number;
   code: string | null; commandCode: string | null; canCancel: boolean; canRefresh: boolean; refreshing: boolean;
 }

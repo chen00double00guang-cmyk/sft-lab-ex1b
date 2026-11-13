@@ -15,7 +15,8 @@ export interface SessionSnapshot {
 }
 
 export type TransferRequestType = typeof MessageType.UPLOAD_BEGIN | typeof MessageType.DOWNLOAD_BEGIN | typeof MessageType.FINISH
-  | typeof MessageType.CANCEL | typeof MessageType.TASK_STATUS | typeof MessageType.RECEIPT;
+  | typeof MessageType.CANCEL | typeof MessageType.TASK_STATUS | typeof MessageType.TASK_LIST | typeof MessageType.RECEIPT
+  | typeof MessageType.PAUSE | typeof MessageType.RESUME;
 export type TransferEventType = typeof MessageType.DATA | typeof MessageType.CHECKPOINT | typeof MessageType.WINDOW;
 /** A capability bound to exactly one authenticated user and connection generation. */
 export interface AuthenticatedTransferChannel {
@@ -25,6 +26,8 @@ export interface AuthenticatedTransferChannel {
   readonly serverIdentity?: string;
   /** HELLO's verified effective DATA ceiling; omitted legacy channels use 64 KiB. */
   readonly maxPayloadBytes?: number;
+  /** Both verified endpoints explicitly agreed to resumable task lifetimes. */
+  readonly resume?: boolean;
   readonly signal: AbortSignal;
   request(type: TransferRequestType, metadata: JsonObject, options?: RequestOptions): Promise<Frame>;
   event(type: TransferEventType, metadata: JsonObject, options: FrameOptions & { payload?: Uint8Array }): Promise<void>;
@@ -62,11 +65,13 @@ export class SessionClient {
   private generation = 0;
   private serverIdentity: string | null = null;
   private maxPayloadBytes: number = MAX_PAYLOAD_BYTES;
+  private resume = false;
   private transferHandler: ((frame: Frame) => void | Promise<void>) | null = null;
   private transferRequestHandler: ((frame: Frame) => void | Promise<void>) | null = null;
   private value: Omit<SessionSnapshot, 'heartbeat'> = { state: 'disconnected', connectionId: null, user: null, roots: [], code: null };
 
-  constructor(private readonly onState?: (snapshot: SessionSnapshot) => void) {}
+  constructor(private readonly onState?: (snapshot: SessionSnapshot) => void,
+    private readonly options: { readonly enableResume?: boolean } = {}) {}
 
   snapshot(): SessionSnapshot {
     return { ...this.value, user: this.value.user ? { ...this.value.user } : null,
@@ -112,17 +117,20 @@ export class SessionClient {
           this.heartbeat?.stop(); this.heartbeat = null; this.wire = null; this.controller?.abort();
           this.serverIdentity = null;
           this.maxPayloadBytes = MAX_PAYLOAD_BYTES;
+          this.resume = false;
           this.value = { state: 'disconnected', connectionId: null, user: null, roots: [], code };
           this.publish();
         },
       });
       this.wire = wire;
-      const frame = await wire.request(MessageType.HELLO, { version: 1, clientName: 'SFT macOS', capabilities: ['password'] });
+      const frame = await wire.request(MessageType.HELLO, { version: 1, clientName: 'SFT macOS',
+        capabilities: ['password', ...(this.options.enableResume === true ? ['resume'] : [])] });
       const response = validateG1Response(frame, 'server');
       if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
       if (response.type !== MessageType.HELLO || !response.metadata.capabilities.includes('password')) throw Object.assign(new Error('Unsupported server capabilities'), { code: 'BAD_FRAME' });
       if (generation !== this.generation || this.wire !== wire || wire.stats().closed) throw Object.assign(new Error('Connection ended'), { code: 'CONNECTION_CLOSED' });
       this.maxPayloadBytes = response.metadata.limits.payloadBytes;
+      this.resume = this.options.enableResume === true && response.metadata.capabilities.includes('resume');
       this.value = { state: 'awaiting-auth', connectionId: response.metadata.connectionId, user: null, roots: [], code: null };
       this.heartbeat = new Heartbeat(wire, 'server');
       this.publish();
@@ -212,13 +220,17 @@ export class SessionClient {
       throw Object.assign(new Error('Login required'), { code: 'AUTH_REQUIRED' });
     }
     check();
-    return Object.freeze({ connectionId, userId, signal: wire.signal, maxPayloadBytes: this.maxPayloadBytes,
+    return Object.freeze({ connectionId, userId, signal: wire.signal, maxPayloadBytes: this.maxPayloadBytes, resume: this.resume,
       ...(this.serverIdentity ? { serverIdentity: this.serverIdentity } : {}),
       request: (type: TransferRequestType, metadata: JsonObject, options: RequestOptions = {}) => {
         try {
           check();
+          if ((type === MessageType.PAUSE || type === MessageType.RESUME) && !this.resume) {
+            throw Object.assign(new Error('Resume was not negotiated'), { code: 'RESUME_DISABLED' });
+          }
           if (![MessageType.UPLOAD_BEGIN, MessageType.DOWNLOAD_BEGIN, MessageType.FINISH, MessageType.CANCEL,
-            MessageType.TASK_STATUS, MessageType.RECEIPT].some(value => value === type)) throw new ProtocolError('BAD_FRAME', 'Unsupported transfer request');
+            MessageType.TASK_STATUS, MessageType.TASK_LIST, MessageType.RECEIPT, MessageType.PAUSE, MessageType.RESUME]
+            .some(value => value === type)) throw new ProtocolError('BAD_FRAME', 'Unsupported transfer request');
           const onResponse = options.onResponse;
           return wire.request(type, metadata, { ...options, onResponse: frame => { check(); return onResponse?.(frame); } });
         } catch (error) { return Promise.reject(error); }
@@ -259,6 +271,7 @@ export class SessionClient {
     this.wire?.close(code); this.wire = null;
     this.serverIdentity = null;
     this.maxPayloadBytes = MAX_PAYLOAD_BYTES;
+    this.resume = false;
     this.value = { state: 'disconnected', connectionId: null, user: null, roots: [], code };
     this.publish();
   }
