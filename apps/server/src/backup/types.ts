@@ -16,10 +16,22 @@ export interface SnapshotManifest {
 export interface SnapshotSummary {
   snapshotId: string; createdAtMs: number; files: number; bytes: number; objects: number; uploads: number; manifestSha256: string;
 }
-export type BackupRequest = { root: string } & (
+export type SnapshotRequest = { root: string } & (
   { command: 'create'; dataDir: string; config: ServerConfig; checkpoint: ReceiptCheckpoint }
   | { command: 'verify'; snapshotId: string }
   | { command: 'prune' }
 );
+export interface RestoreRequest { command: 'restore'; root: string; snapshotId: string; config: ServerConfig }
+export interface RestoreChanges { intents: number; disabledUsers: number; passwordsDestroyed: number; revokedKeys: number; aclReplacements: number; pendingIntents: number }
+export interface RestoreHeader {
+  version: 1; restoreId: string; snapshotId: string; snapshotManifestSha256: string; configurationSha256: string;
+  snapshotCheckpoint: ReceiptCheckpoint; securityCheckpoint: ReceiptCheckpoint; restoredAtMs: number;
+  metadataStateSha256: string; changes: RestoreChanges;
+}
+export interface RestoreCompleted {
+  restoreId: string; snapshotId: string; files: number; bytes: number; objects: number; uploads: number;
+  changes: RestoreChanges; securityCheckpoint: ReceiptCheckpoint; durationMs: number; maintenanceRequired: true;
+}
+export type BackupRequest = SnapshotRequest | RestoreRequest;
 export interface SnapshotCreated { snapshot: SnapshotSummary; retention: { pruned: number; blocked: boolean } }
-export type BackupResult = SnapshotCreated | SnapshotSummary | { pruned: number; blocked: boolean };
+export type BackupResult = SnapshotCreated | SnapshotSummary | { pruned: number; blocked: boolean } | RestoreCompleted;

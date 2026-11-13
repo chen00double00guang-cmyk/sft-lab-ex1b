@@ -1,7 +1,7 @@
 import { Worker } from 'node:worker_threads';
 import type { ServerConfig } from '../../../../packages/config/src/config.js';
 import type { ReceiptCheckpoint } from '../admin/receipts.js';
-import { BackupError, type BackupRequest, type BackupResult, type SnapshotCreated, type SnapshotSummary } from './types.js';
+import { BackupError, type BackupRequest, type BackupResult, type SnapshotCreated, type SnapshotSummary, type RestoreCompleted } from './types.js';
 type WorkerResponse = { ok: true; result: BackupResult } | { ok: false; code: string };
 
 /** One bounded private job. Resolve only after the Worker actually exits, so an
@@ -20,6 +20,10 @@ export class SnapshotRepository {
     return this.run({ command: 'create', root: this.root, dataDir, config, checkpoint }) as Promise<SnapshotCreated>;
   }
   verify(snapshotId: string): Promise<SnapshotSummary> { return this.run({ command: 'verify', root: this.root, snapshotId }) as Promise<SnapshotSummary>; }
+  /** Offline only. The current independent ledger lock excludes a live server. */
+  restore(snapshotId: string, config: ServerConfig): Promise<RestoreCompleted> {
+    return this.run({ command: 'restore', root: this.root, snapshotId, config }) as Promise<RestoreCompleted>;
+  }
   prune(): Promise<{ pruned: number; blocked: boolean }> { return this.run({ command: 'prune', root: this.root }) as Promise<{ pruned: number; blocked: boolean }>; }
   private run(request: BackupRequest): Promise<BackupResult> {
     if (this.failed || this.closing) return Promise.reject(new BackupError('BACKUP_UNAVAILABLE'));

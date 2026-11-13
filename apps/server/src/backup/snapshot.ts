@@ -9,7 +9,7 @@ import type { ReceiptCheckpoint } from '../admin/receipts.js';
 import { PrivateTree, same, sha256, unsafe } from './files.js';
 import { backupMetadata, inspectMetadata } from './metadata.js';
 import { BackupError, SNAPSHOT_KEEP, SNAPSHOT_MANIFEST_BYTES, SNAPSHOT_MAX_BYTES, SNAPSHOT_MAX_FILES,
-  type BackupRequest, type BackupResult, type SnapshotEntry, type SnapshotManifest, type SnapshotSummary } from './types.js';
+  type SnapshotRequest, type BackupResult, type SnapshotEntry, type SnapshotManifest, type SnapshotSummary } from './types.js';
 
 const uuid = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', names = new RegExp(`^(?:${uuid}|\\.partial-${uuid})$`);
 const leaf = new RegExp(`^(?:data/metadata/metadata\\.db|data/metadata/(?:audit|wal)-pressure\\.json|data/security-reference\\.json|config/server\\.json|data/metadata/audit-archives/${uuid}\\.jsonl|data/objects/[0-9a-f]{2}/${uuid}|data/staging/${uuid}\\.part)$`);
@@ -157,7 +157,7 @@ function prune(root: PrivateTree): { pruned: number; blocked: boolean } {
 function disjoint(parent: string, child: string): boolean {
   const path = relative(parent, child); return path !== '' && (path === '..' || path.startsWith(`..${sep}`) || isAbsolute(path));
 }
-async function create(root: PrivateTree, request: Extract<BackupRequest, { command: 'create' }>): Promise<BackupResult> {
+async function create(root: PrivateTree, request: Extract<SnapshotRequest, { command: 'create' }>): Promise<BackupResult> {
   if (!disjoint(request.dataDir, root.path) || !disjoint(root.path, request.dataDir)
     || request.config.securityStateDir && (!disjoint(request.config.securityStateDir, root.path) || !disjoint(root.path, request.config.securityStateDir))) unsafe();
   if (root.names().length >= 65) throw new BackupError('BACKUP_LIMIT'); snapshotNames(root);
@@ -199,7 +199,20 @@ async function create(root: PrivateTree, request: Extract<BackupRequest, { comma
   } finally { try { tree?.close(); } finally { source.close(); } }
 }
 
-export async function executeBackup(request: BackupRequest): Promise<BackupResult> {
+/** Hold the existing repository lock and source identities throughout an
+ * offline reader. A partial directory can never be selected by UUID here. */
+export async function withVerifiedSnapshot<T>(path: string, snapshotId: string, read: (tree: PrivateTree, verified: Verified) => Promise<T>): Promise<T> {
+  identifier(snapshotId); const root = new PrivateTree(path); let lock: Stats | undefined, tree: PrivateTree | undefined;
+  try {
+    lock = acquire(root); snapshotNames(root); tree = new PrivateTree(join(path, snapshotId));
+    const verified = verifySnapshot(tree, snapshotId), result = await read(tree, verified);
+    for (const [path, before] of verified.identities) { const after = tree.identity(path);
+      if (!same(before, after) || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) unsafe(); }
+    tree.check(); return result;
+  } finally { try { tree?.close(); } finally { try { if (lock) root.remove('owner.lock', lock); } finally { root.close(); } } }
+}
+
+export async function executeBackup(request: SnapshotRequest): Promise<BackupResult> {
   const root = openRepository(request.root); let lock: Stats | undefined;
   try {
     lock = acquire(root);

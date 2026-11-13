@@ -14,9 +14,11 @@ import { MaintenanceOperations } from './admin/operations.js';
 import { SecurityReceipts } from './admin/receipts.js';
 import { ShutdownDeadline } from './lifecycle.js';
 import { RuntimeLog } from './runtime-log.js';
+import { readRestoreState } from './backup/restore-state.js';
 
 async function runService(configFile: string): Promise<void> {
   const config = await loadServerConfig(configFile);
+  const restored = readRestoreState(config);
   const identity = await loadServerIdentity(config);
   const database = new DatabaseClient(join(config.dataDir, 'metadata', 'metadata.db'),
     config.resources ? { resources: config.resources } : {});
@@ -27,6 +29,11 @@ async function runService(configFile: string): Promise<void> {
       code => process.stderr.write(`${JSON.stringify({ event: 'LOG_FAILED', code })}\n`));
     try {
       receipts = await SecurityReceipts.forData(config.dataDir, config.securityStateDir ?? join(dirname(config.dataDir), `${basename(config.dataDir)}-security`));
+      if (restored) {
+        try { receipts.since(restored.header.securityCheckpoint);
+          if (JSON.stringify(receipts.checkpoint()) !== JSON.stringify(restored.header.securityCheckpoint)) throw new AdminError('RECEIPT_CHECKPOINT_MISMATCH');
+        } catch (error) { await receipts.close(); throw error; }
+      }
     } catch (error) { await runtimeLog.close(); throw error; }
   } catch (error) { await database.close(); identity.key.fill(0); throw error; }
   let admin: AdminSocket | undefined;
@@ -49,6 +56,7 @@ async function runService(configFile: string): Promise<void> {
     code => { runtimeLog.record({ event: 'CLEANUP_FAILED', code }); },
     code => { runtimeLog.record({ event: 'WAL_MAINTENANCE', code }); },
     code => { runtimeLog.record({ event: 'AUDIT_MAINTENANCE', code }); }, { config });
+  if (restored) { operations.writes.failClosed(); runtimeLog.record({ event: 'RESTORE_HOLD', code: 'RECOVERY_REQUIRED' }); }
   let stopping = false;
   const shutdown = new ShutdownDeadline(() => {
     writeSync(2, `${JSON.stringify({ event: 'SHUTDOWN_DEADLINE', code: 'RECOVERY_REQUIRED', timeoutMs: 20000 })}\n`); process.exit(1);

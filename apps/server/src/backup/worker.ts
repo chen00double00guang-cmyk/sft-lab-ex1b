@@ -1,13 +1,15 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { executeBackup } from './snapshot.js';
+import { executeRestore } from './restore.js';
 import { BackupError, type BackupRequest } from './types.js';
 
 const port = parentPort;
 if (!port) throw new Error('Backup Worker requires a parent');
-try { port.postMessage({ ok: true, result: await executeBackup(workerData as BackupRequest) }); }
+try { const request = workerData as BackupRequest;
+  port.postMessage({ ok: true, result: await (request.command === 'restore' ? executeRestore(request) : executeBackup(request)) }); }
 catch (error) {
   const native = (error as NodeJS.ErrnoException | null)?.code;
-  const code = error instanceof BackupError ? error.code : native === 'ENOSPC' || native === 'EDQUOT' ? 'BACKUP_DISK_FULL'
+  const code = error instanceof BackupError ? error.code : typeof native === 'string' && /^(?:RECEIPT|AUDIT|RESTORE)_[A-Z0-9_]{1,48}$/.test(native) ? native : native === 'ENOSPC' || native === 'EDQUOT' ? 'BACKUP_DISK_FULL'
     : ['EACCES', 'EPERM', 'ELOOP', 'ENOTDIR'].includes(String(native)) ? 'BACKUP_UNSAFE_PATH' : 'BACKUP_FAILED';
   port.postMessage({ ok: false, code });
 } finally { port.close(); }
