@@ -27,6 +27,7 @@ services:
     volumes:
       - data:/data
       - security:/security
+      - backups:/backups
       - secrets:/run/secrets/sft:ro
     restart: "on-failure:5"
     stop_grace_period: 30s
@@ -50,4 +51,5 @@ services:
 volumes:
   data:
   security:
+  backups:
   secrets:

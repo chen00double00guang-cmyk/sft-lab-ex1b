@@ -48,7 +48,7 @@ async function runService(configFile: string): Promise<void> {
   const operations = new MaintenanceOperations(database, service, () => health.sample(), receipts,
     code => { runtimeLog.record({ event: 'CLEANUP_FAILED', code }); },
     code => { runtimeLog.record({ event: 'WAL_MAINTENANCE', code }); },
-    code => { runtimeLog.record({ event: 'AUDIT_MAINTENANCE', code }); });
+    code => { runtimeLog.record({ event: 'AUDIT_MAINTENANCE', code }); }, { config });
   let stopping = false;
   const shutdown = new ShutdownDeadline(() => {
     writeSync(2, `${JSON.stringify({ event: 'SHUTDOWN_DEADLINE', code: 'RECOVERY_REQUIRED', timeoutMs: 20000 })}\n`); process.exit(1);

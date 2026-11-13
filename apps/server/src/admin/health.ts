@@ -68,7 +68,8 @@ export class RuntimeHealth {
       && !warnings.includes('MEMORY_PRESSURE') && !warnings.includes('FD_PRESSURE');
     return {
       schemaVersion: 1, sampledAt: new Date().toISOString(), healthy, ready: state.ready,
-      phase: state.authentication.maintenance ? 'MAINTENANCE' : state.admission.draining ? 'DRAINING' : state.ready ? 'READY' : 'STARTING', uptimeMs: Math.round(performance.now() - this.started), durationMs: Math.round(performance.now() - began),
+      phase: state.authentication.maintenance ? 'MAINTENANCE' : this.server.backupStats().window ? 'BACKUP' : state.admission.draining ? 'DRAINING' : state.ready ? 'READY' : 'STARTING', uptimeMs: Math.round(performance.now() - this.started), durationMs: Math.round(performance.now() - began),
+      backup: { ...this.server.backupStats() },
       checks: { database: databaseOk ? 'ok' : 'failed', storage: storage.status === 'fulfilled' ? 'ok' : 'failed', eventLoop: this.delay.count ? 'sampled' : 'warming',
         logging: logging ? logging.failed ? 'failed' : 'ok' : 'not-configured',
         audit: audit.status === 'fulfilled' && !audit.value.blocked ? 'ok' : 'failed' },

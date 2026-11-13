@@ -10,6 +10,27 @@ import { callAdmin } from '../apps/server/src/admin/client.js';
 import { createBandwidthFixture } from './helpers/bandwidth-fixture.js';
 
 function gate() { let resolve!: () => void; const promise = new Promise<void>(done => { resolve = done; }); return { promise, resolve }; }
+test('exclusive acceptance waits for earlier persistence and receipts, rejects later fences and survives caller abort', async () => {
+  const queue = new MaintenanceCoordinator(), earlier = gate(), copy = gate(), order: string[] = [];
+  const first = queue.submit({ execute: async () => { await earlier.promise; order.push('write'); }, record: async () => { order.push('receipt'); } });
+  const controller = new AbortController();
+  const backup = queue.startExclusive(async () => { order.push('snapshot'); await copy.promise; return 7; }, controller.signal);
+  controller.abort(); assert.equal(queue.stats().exclusive, true); assert.equal(queue.stats().pending, 2);
+  let fenced = false;
+  await assert.rejects(queue.submit({ fence: () => { fenced = true; return { drain: async () => {}, release: () => {} }; },
+    execute: async () => {}, record: async () => {} }), { code: 'BACKUP_BUSY' });
+  assert.throws(() => queue.startExclusive(async () => {}), { code: 'BACKUP_BUSY' }); assert.equal(fenced, false);
+  earlier.resolve(); await first; await until(() => order.includes('snapshot')); assert.deepEqual(order, ['write', 'receipt', 'snapshot']);
+  const closing = queue.close(); let stopped = false; void closing.then(() => { stopped = true; }); await delay(5); assert.equal(stopped, false);
+  copy.resolve(); assert.equal(await backup, 7); await closing; assert.equal(queue.stats().exclusive, false);
+});
+test('failed exclusive work keeps denial even for an ordinary refusal, and refusals before acceptance leave no reservation', async () => {
+  const queue = new MaintenanceCoordinator(), controller = new AbortController(); controller.abort();
+  assert.throws(() => queue.startExclusive(async () => {}, controller.signal), { code: 'ADMIN_ABORTED' }); assert.equal(queue.stats().exclusive, false);
+  await assert.rejects(queue.startExclusive(async () => { throw new MaintenanceRefusal('BACKUP_HASH_MISMATCH'); }), { code: 'BACKUP_HASH_MISMATCH' });
+  assert.equal(queue.stats().maintenance, true); assert.equal(queue.stats().exclusive, true);
+  await assert.rejects(queue.submit({ execute: async () => {} }), { code: 'ADMIN_MAINTENANCE_REQUIRED' }); await queue.close();
+});
 test('explicit database durability still requires persistence and strict drain before releasing its fence', async () => {
   const queue = new MaintenanceCoordinator(), drain = gate(), order: string[] = [];
   const job = queue.submit({ durability: 'database', fence: () => ({ drain: async () => { order.push('drain'); await drain.promise; },

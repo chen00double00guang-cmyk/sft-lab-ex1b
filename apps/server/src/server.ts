@@ -71,6 +71,9 @@ export class SftServer {
   private ready = false;
   private transfers: TransferCoordinator | null = null;
   private access: AccessBarriers | null = null;
+  private backupWindow = false;
+  private backupTransition: Promise<void> | null = null;
+  private readonly networkWork = new Set<Promise<unknown>>();
 
   constructor(private readonly options: ServerOptions) {
     validateServerListener(options.host ?? '127.0.0.1', options.listenScope);
@@ -120,6 +123,7 @@ export class SftServer {
   }
 
   private accept(raw: Socket): void {
+    if (this.backupWindow || this.stopping || this.auth.stats().maintenance) { raw.destroy(); return; }
     let id: string;
     try { id = this.admission.acquire(raw.remoteAddress ?? ''); }
     catch (error) { raw.destroy(); this.log('ADMISSION_REJECTED', error instanceof AdmissionError ? error.code : 'SERVER_BUSY'); return; }
@@ -148,7 +152,7 @@ export class SftServer {
   private secure(socket: tls.TLSSocket): void {
     const id = this.socketKeys.get(`${socket.remoteAddress}:${socket.remotePort}`);
     const peer = id ? this.peers.get(id) : undefined;
-    if (!peer || this.stopPromise) { socket.destroy(); return; }
+    if (!peer || this.stopPromise || this.backupWindow || this.auth.stats().maintenance) { socket.destroy(); return; }
     clearTimeout(peer.handshakeTimer);
     socket.setKeepAlive(true, 30_000);
     socket.setNoDelay(true);
@@ -158,14 +162,14 @@ export class SftServer {
     peer.wire = new WireConnection(socket, 'server', {
       maxInboundMetadataBytes: this.options.database.resources.maxInboundMetadataBytes,
       maxInboundPayloadBytes: this.options.database.resources.maxPayloadBytes,
-      onRequest: frame => this.request(peer, frame),
+      onRequest: frame => this.trackNetwork(this.request(peer, frame)),
       onEvent: frame => {
         // Flow-control events have a separate budget: DATA throughput does not
         // consume it, and rejected events never reach database/transfer work.
         if ((frame.header.type === MessageType.CHECKPOINT || frame.header.type === MessageType.WINDOW)
           && !peer.flowEvents.take()) { peer.wire?.close('RATE_LIMITED'); return; }
         if (!peer.hello || !this.transfers || !peer.wire) throw new ProtocolError('BAD_FRAME', 'Unexpected client event');
-        return this.transfers.event({ connectionId: peer.id, wire: peer.wire, principal: () => this.auth.principal(peer.id), resume: peer.resume }, frame);
+        return this.trackNetwork(this.transfers.event({ connectionId: peer.id, wire: peer.wire, principal: () => this.auth.principal(peer.id), resume: peer.resume }, frame));
       },
       onClose: code => { peer.heartbeat?.stop(); this.auth.disconnect(peer.id); peer.controller.abort(); peer.raw.destroy(); this.log('CONNECTION_CLOSED', code, peer.id); },
     });
@@ -175,7 +179,7 @@ export class SftServer {
   private async request(peer: Peer, frame: Frame): Promise<void> {
     const wire = peer.wire;
     if (!wire) return;
-    if (this.stopping) { await wire.respond(frame, this.error('SERVICE_MAINTENANCE'), { type: MessageType.ERROR }); return; }
+    if (this.stopping || this.backupWindow) { await wire.respond(frame, this.error('SERVICE_MAINTENANCE'), { type: MessageType.ERROR }); return; }
     if (!peer.requests.take()) { await wire.respond(frame, this.error('RATE_LIMITED'), { type: MessageType.ERROR }); wire.close('RATE_LIMITED'); return; }
     if (frame.header.type === MessageType.LIST) { await this.listDirectory(peer, frame); return; }
     if (peer.hello && this.transfers?.handles(frame.header.type)) {
@@ -289,9 +293,49 @@ export class SftServer {
   private log(event: string, code: string, connectionId?: string): void {
     try { this.options.log?.({ event, code, ...(connectionId === undefined ? {} : { connectionId }) }); } catch { /* Observational callbacks cannot alter protocol state. */ }
   }
+  private trackNetwork<T>(job: Promise<T>): Promise<T> {
+    this.networkWork.add(job);
+    void job.finally(() => { this.networkWork.delete(job); }).catch(() => {}); return job;
+  }
+
+  /** Reversible admission barrier, distinct from permanent shutdown/maintenance.
+   * Wire close settles transport bookkeeping before its async handlers finish;
+   * join our actual handler promises as well as transfer and socket lifetimes.
+   */
+  quiesceForBackup(): Promise<void> {
+    if (this.stopping || this.backupWindow || !this.ready || this.auth.stats().maintenance || !this.transfers) return Promise.reject(new DatabaseError('SERVICE_MAINTENANCE'));
+    this.backupWindow = true; this.ready = false;
+    this.backupTransition = (async () => {
+      const draining = this.transfers!.drain(), peers = [...this.peers.values()];
+      for (const peer of peers) { peer.wire?.close('SERVER_SHUTDOWN'); peer.raw.destroy(); }
+      await Promise.all([draining, ...peers.map(peer => peer.closed)]);
+      await Promise.allSettled([...this.networkWork]);
+      await this.transfers!.reconcileForBackup();
+      await this.transfers!.close(); this.transfers!.assertQuiescent();
+      if (this.stopping || this.auth.stats().maintenance || this.peers.size || this.networkWork.size) throw new DatabaseError('SERVICE_MAINTENANCE');
+      this.log('BACKUP_QUIESCENT', 'OK');
+    })();
+    return this.backupTransition;
+  }
+  async resumeAfterBackup(): Promise<void> {
+    if (!this.backupWindow) throw new DatabaseError('SERVICE_MAINTENANCE');
+    await this.backupTransition;
+    if (this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');
+    const job = (async () => {
+      const access = await AccessBarriers.open(this.options.database);
+      const transfers = await TransferCoordinator.open({ database: this.options.database, dataDir: this.options.dataDir!, access,
+        ...(this.options.hashWorkerUrl ? { hashWorkerUrl: this.options.hashWorkerUrl } : {}),
+        enableResume: this.options.enableResume === true, enableBandwidth: this.options.enableBandwidth === true,
+        log: (event, code) => this.log(event, code) });
+      if (this.stopping || this.auth.stats().maintenance) { await transfers.close(); throw new DatabaseError('SERVICE_MAINTENANCE'); }
+      this.access = access; this.transfers = transfers;
+      this.backupWindow = false; this.ready = true; this.log('BACKUP_RESUMED', 'OK');
+    })();
+    this.backupTransition = job; return job;
+  }
 
   stats(): { ready: boolean; admission: ReturnType<AdmissionController['stats']>; authentication: ReturnType<AuthService['stats']>; transfers: ReturnType<TransferCoordinator['stats']> | null; peers: { connectionId: string; hello: boolean; heartbeat: ReturnType<Heartbeat['stats']> | null }[] } {
-    return { ready: this.ready && !this.stopPromise, admission: this.admission.stats(), authentication: this.auth.stats(),
+    return { ready: this.ready && !this.stopPromise && !this.backupWindow, admission: this.admission.stats(), authentication: this.auth.stats(),
       transfers: this.transfers?.stats() ?? null,
       peers: [...this.peers.values()].map(peer => ({ connectionId: peer.id, hello: peer.hello, heartbeat: peer.heartbeat?.stats() ?? null })) };
   }
@@ -346,6 +390,7 @@ export class SftServer {
     this.log('SERVICE_MAINTENANCE', 'RECOVERY_REQUIRED');
   }
   operationalStats() { return { database: this.options.database.stats(), kdf: this.passwords.getStats(), transfers: this.transfers?.operationalStats() ?? null }; }
+  backupStats() { return { window: this.backupWindow, pendingNetwork: this.networkWork.size }; }
 
   stop(): Promise<void> {
     if (this.stopPromise) return this.stopPromise;
@@ -354,6 +399,7 @@ export class SftServer {
     this.stopPromise = (async () => {
       // A pending health check must never reopen the listener after stop resolves.
       await this.startPromise?.catch(() => {});
+      await this.backupTransition?.catch(() => {});
       const closed = this.server.listening ? new Promise<void>(resolve => this.server.close(() => resolve())) : Promise.resolve();
       const peers = [...this.peers.values()];
       await Promise.allSettled(peers.map(async peer => {

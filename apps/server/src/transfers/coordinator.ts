@@ -849,6 +849,19 @@ export class TransferCoordinator {
     } finally { this.checking = false; }
   }
   /** Stop admissions and fence every runtime before waiting for request handlers. */
+  async reconcileForBackup(): Promise<void> {
+    await this.drain(); this.assertQuiescent();
+    // Closing a preparation intentionally leaves durable reset/publication
+    // intents for exclusive recovery. Reconcile them only after all old owners
+    // have exited, while this owner's hash/file services are still available.
+    await this.recover(); this.assertQuiescent();
+  }
+  assertQuiescent(): void {
+    this.files.assertCloseSafe(); this.hashes.assertCloseSafe();
+    const state = this.stats();
+    if (!this.closing || state.activeTasks || state.reservedBytes || this.uploads.size || this.preparingUploads.size || this.cleanups.size || state.downloads || state.pending
+      || this.collecting || this.resumes.stats().pending) throw new DatabaseError('BACKUP_NOT_QUIESCENT');
+  }
   drain(): Promise<void> {
     this.closing = true; if (this.timer) clearInterval(this.timer);
     this.drainPromise ??= (async () => {

@@ -15,6 +15,9 @@ import { WalSchedule } from './wal-schedule.js';
 import type { WalCheckpoint } from '../db/types.js';
 import { auditRefusal } from '../db/audit-budget.js';
 import { AuditSchedule } from './audit-schedule.js';
+import { OnlineBackup } from '../backup/online.js';
+import type { ServerConfig } from '../../../../packages/config/src/config.js';
+import type { SnapshotRepository } from '../backup/repository.js';
 
 const ordinaryRefusals = new Set(['DB_NOT_FOUND', 'DB_CONFLICT', 'QUOTA_IN_USE', 'CATALOG_LIMIT', 'DIRECTORY_DEPTH_LIMIT', 'KEY_LIMIT', 'WAL_RECOVERY_BUSY', 'AUDIT_RECOVERY_BUSY']);
 /** Explicit business allowlist, never a generic database-command proxy. */
@@ -24,11 +27,14 @@ export class MaintenanceOperations {
   private readonly walSchedule: WalSchedule;
   private readonly auditSchedule: AuditSchedule;
   private lastWalCheckpoint: WalCheckpoint | null = null;
+  private readonly backup: OnlineBackup | null;
   constructor(private readonly database: DatabaseClient, private readonly server: SftServer,
     private readonly health: () => Promise<JsonObject>, private readonly receipts?: SecurityReceipts, logCleanup?: (code: string) => void,
-    logWal?: (code: string) => void, logAudit?: (code: string) => void) {
+    logWal?: (code: string) => void, logAudit?: (code: string) => void,
+    backup?: { config: ServerConfig; repository?: SnapshotRepository; timeoutMs?: number }) {
     this.writes = new MaintenanceCoordinator({ onMaintenance: () => server.enterMaintenance() });
     if (receipts?.stats().maintenanceRequired) this.writes.failClosed();
+    this.backup = backup && receipts ? new OnlineBackup(backup.config, server, this.writes, receipts, backup) : null;
     this.cleanupSchedule = new CleanupSchedule(() => this.collect(), logCleanup);
     this.walSchedule = new WalSchedule(async () => {
       const result = await this.checkpoint();
@@ -63,6 +69,11 @@ export class MaintenanceOperations {
     switch (request.command) {
       case 'health': case 'status': fields(input, []); return this.health();
       case 'maintenance.status': fields(input, []); return { ...this.writes.stats() };
+      case 'backup.start': fields(input, []); if (!this.backup) throw new AdminError('ADMIN_UNKNOWN_COMMAND'); return this.backup.start(signal);
+      case 'backup.status': {
+        const data = fields(input, [], ['jobId']); if (!this.backup) throw new AdminError('ADMIN_UNKNOWN_COMMAND');
+        return this.backup.status(data.jobId === undefined ? undefined : id(data.jobId));
+      }
       case 'audit.status': {
         fields(input, []); const result = await this.database.call('maintenance.auditStatus', {});
         return { ...result, measurement: result.measurement ? { ...result.measurement } : null, schedule: { ...this.auditSchedule.stats() } };
@@ -224,6 +235,6 @@ export class MaintenanceOperations {
   }
   close(): Promise<void> {
     this.cleanupSchedule.stop(); this.walSchedule.stop(); this.auditSchedule.stop();
-    return Promise.all([this.writes.close(), this.cleanupSchedule.close(), this.walSchedule.close(), this.auditSchedule.close()]).then(() => undefined);
+    return Promise.all([this.writes.close(), this.cleanupSchedule.close(), this.walSchedule.close(), this.auditSchedule.close(), this.backup?.close()]).then(() => undefined);
   }
 }

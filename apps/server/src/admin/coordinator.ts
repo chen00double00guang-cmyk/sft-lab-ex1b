@@ -32,17 +32,19 @@ export class MaintenanceCoordinator {
   private accepting = 0;
   private maintenance = false;
   private closing = false;
+  private exclusive = false;
   private closePromise: Promise<void> | null = null;
   private resolveIdle: (() => void) | null = null;
   constructor(private readonly options: { limit?: number; onMaintenance?(): void } = {}) {
     if (!Number.isInteger(options.limit ?? 16) || (options.limit ?? 16) < 1 || (options.limit ?? 16) > 16) throw new AdminError('ADMIN_BAD_OPTIONS');
   }
   stats() { return { running: Number(this.running), queued: this.queue.length,
-    pending: this.queue.length + Number(this.running) + this.accepting, limit: this.options.limit ?? 16, maintenance: this.maintenance, closing: this.closing }; }
+    pending: this.queue.length + Number(this.running) + this.accepting, limit: this.options.limit ?? 16, maintenance: this.maintenance, closing: this.closing, exclusive: this.exclusive }; }
 
   submit<T>(operation: MaintenanceWrite<T>, options: { signal?: AbortSignal } = {}): Promise<T> {
     if (this.closing) return Promise.reject(new AdminError('SERVICE_MAINTENANCE'));
     if (this.maintenance) return Promise.reject(new AdminError('ADMIN_MAINTENANCE_REQUIRED'));
+    if (this.exclusive) return Promise.reject(new AdminError('BACKUP_BUSY'));
     if (options.signal?.aborted) return Promise.reject(new AdminError('ADMIN_ABORTED'));
     if (this.accepting || this.stats().pending >= (this.options.limit ?? 16)) return Promise.reject(new AdminError('ADMIN_BUSY'));
     const databaseDurable = 'durability' in operation && operation.durability === 'database';
@@ -59,6 +61,27 @@ export class MaintenanceCoordinator {
     // security fence or free its slot. The process owner bounds shutdown time.
     return new Promise<T>((resolve, reject) => {
       this.queue.push({ execute: () => this.perform(operation, fence), resolve: value => resolve(value as T), reject });
+      this.pump();
+    });
+  }
+  /** Throws before acceptance. Once reserved, later writes cannot install even
+   * their synchronous fences; already accepted writes and receipts finish first.
+   * A failed exclusive operation keeps the lane and public service closed.
+   */
+  startExclusive<T>(execute: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (this.closing) throw new AdminError('SERVICE_MAINTENANCE');
+    if (this.maintenance) throw new AdminError('ADMIN_MAINTENANCE_REQUIRED');
+    if (signal?.aborted) throw new AdminError('ADMIN_ABORTED');
+    if (this.exclusive) throw new AdminError('BACKUP_BUSY');
+    if (this.accepting || this.stats().pending >= (this.options.limit ?? 16)) throw new AdminError('ADMIN_BUSY');
+    this.exclusive = true;
+    return new Promise<T>((resolve, reject) => {
+      this.queue.push({ execute: async () => {
+        try {
+          const result = await this.perform({ execute }, undefined);
+          this.exclusive = false; return result;
+        } catch (error) { this.failClosed(); throw error; }
+      }, resolve: value => resolve(value as T), reject });
       this.pump();
     });
   }
