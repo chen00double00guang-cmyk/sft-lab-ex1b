@@ -18,7 +18,7 @@ export interface ResumeHooks {
 }
 interface Preparation {
   peer: TransferPeer; actor: TaskActor; transferId: string; request: ResumeRequestMetadata;
-  controller: AbortController; signal: AbortSignal; done: Promise<void>; start(): void;
+  controller: AbortController; signal: AbortSignal; done: Promise<void>; start(): void; discard(): void;
 }
 interface Failure { userId: string; connectionId: string; request: ResumeRequestMetadata; code: string; expiresAt: number }
 
@@ -38,7 +38,8 @@ export class ResumeCoordinator {
   private actor(peer: TransferPeer): TaskActor {
     const principal = peer.principal();
     if (this.closing || peer.wire.signal.aborted || !principal) throw new DatabaseError('AUTH_REQUIRED');
-    return { userId: principal.userId, expectedAuthVersion: principal.authVersion, connectionId: peer.connectionId };
+    return { userId: principal.userId, expectedAuthVersion: principal.authVersion, connectionId: peer.connectionId,
+      ...(principal.authMethod === 'ed25519' ? { authKeyId: principal.keyId } : {}) };
   }
   private live(job: Preparation): void {
     if (job.signal.aborted) throw new DatabaseError('CONNECTION_CLOSED');
@@ -90,7 +91,8 @@ export class ResumeCoordinator {
     const controller = new AbortController(), signal = AbortSignal.any([controller.signal, peer.wire.signal, AbortSignal.timeout(300_000)]);
     let finish!: () => void;
     const done = new Promise<void>(resolve => { finish = resolve; });
-    const job: Preparation = { peer, actor, transferId, request, controller, signal, done, start: () => {
+    const job: Preparation = { peer, actor, transferId, request, controller, signal, done,
+      discard: () => { if (this.jobs.get(transferId) === job) this.jobs.delete(transferId); finish(); }, start: () => {
       this.running++;
       void this.prepare(job).catch(error => {
         if (this.failures.size >= this.db.resources.maxActiveTasks) this.failures.delete(this.failures.keys().next().value!);
@@ -191,6 +193,14 @@ export class ResumeCoordinator {
     } finally {
       if (creditId) this.hooks.release(creditId);
     }
+  }
+  async revokeKey(userId: string, keyId: string): Promise<void> {
+    const jobs = [...this.jobs.values()].filter(job => job.actor.userId === userId && job.actor.authKeyId === keyId);
+    for (const job of jobs) {
+      job.controller.abort(); const at = this.queue.indexOf(job);
+      if (at >= 0) { this.queue.splice(at, 1); job.discard(); }
+    }
+    await Promise.all(jobs.map(job => job.done));
   }
   close(): Promise<void> {
     this.closing = true;

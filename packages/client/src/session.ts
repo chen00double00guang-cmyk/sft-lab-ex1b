@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { connectVerifiedTls, type VerifiedTlsConnectionOptions } from '../../security/src/index.js';
+import { connectVerifiedTls, KEY_AUTH_EXPORTER_LABEL, keyAuthBytes, type VerifiedTlsConnectionOptions } from '../../security/src/index.js';
 import { MAX_PAYLOAD_BYTES, MessageType, ProtocolError, createErrorMetadata, createSuccessMetadata, validateG1Request, validateG1Response, validateG2Response, type AuthPasswordResponseMetadata, type ErrorMetadata, type Frame, type JsonObject, type ListRequestMetadata, type ListResponseMetadata } from '../../protocol/src/index.js';
 import { WireConnection, type FrameOptions, type RequestOptions } from '../../transport/src/connection.js';
 import { Heartbeat } from '../../transport/src/heartbeat.js';
@@ -40,6 +40,11 @@ export interface TransferSession {
   acquireTransferChannel(): AuthenticatedTransferChannel;
   attachTransferHandler(handler: (frame: Frame) => void | Promise<void>, onRequest?: (frame: Frame) => void | Promise<void>): () => void;
 }
+/** Offline enrollment binds the claimed account to this exact signing capability. */
+export interface KeyLoginCredential {
+  username: string; userId: string; keyId: string; fingerprint: string;
+  sign(message: Uint8Array, signal: AbortSignal): Promise<Uint8Array>;
+}
 
 export function transferPayloadBytes(channel: AuthenticatedTransferChannel): number {
   const bytes = channel.maxPayloadBytes ?? MAX_PAYLOAD_BYTES;
@@ -68,12 +73,14 @@ export class SessionClient {
   private serverIdentity: string | null = null;
   private maxPayloadBytes: number = MAX_PAYLOAD_BYTES;
   private resume = false;
+  private keyAuth = false;
+  private exporter: Buffer | null = null;
   private transferHandler: ((frame: Frame) => void | Promise<void>) | null = null;
   private transferRequestHandler: ((frame: Frame) => void | Promise<void>) | null = null;
   private value: Omit<SessionSnapshot, 'heartbeat'> = { state: 'disconnected', connectionId: null, user: null, roots: [], code: null };
 
   constructor(private readonly onState?: (snapshot: SessionSnapshot) => void,
-    private readonly options: { readonly enableResume?: boolean } = {}) {}
+    private readonly options: { readonly enableResume?: boolean; readonly enableKeyAuth?: boolean } = {}) {}
 
   snapshot(): SessionSnapshot {
     return { ...this.value, user: this.value.user ? { ...this.value.user } : null,
@@ -120,19 +127,22 @@ export class SessionClient {
           this.serverIdentity = null;
           this.maxPayloadBytes = MAX_PAYLOAD_BYTES;
           this.resume = false;
+          this.keyAuth = false; this.exporter?.fill(0); this.exporter = null;
           this.value = { state: 'disconnected', connectionId: null, user: null, roots: [], code };
           this.publish();
         },
       });
       this.wire = wire;
+      this.exporter = this.options.enableKeyAuth === true ? socket.exportKeyingMaterial(32, KEY_AUTH_EXPORTER_LABEL, Buffer.alloc(0)) : null;
       const frame = await wire.request(MessageType.HELLO, { version: 1, clientName: 'SFT macOS',
-        capabilities: ['password', ...(this.options.enableResume === true ? ['resume'] : [])] });
+        capabilities: ['password', ...(this.options.enableResume === true ? ['resume'] : []), ...(this.options.enableKeyAuth === true ? ['ed25519'] : [])] });
       const response = validateG1Response(frame, 'server');
       if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
       if (response.type !== MessageType.HELLO || !response.metadata.capabilities.includes('password')) throw Object.assign(new Error('Unsupported server capabilities'), { code: 'BAD_FRAME' });
       if (generation !== this.generation || this.wire !== wire || wire.stats().closed) throw Object.assign(new Error('Connection ended'), { code: 'CONNECTION_CLOSED' });
       this.maxPayloadBytes = response.metadata.limits.payloadBytes;
       this.resume = this.options.enableResume === true && response.metadata.capabilities.includes('resume');
+      this.keyAuth = this.options.enableKeyAuth === true && response.metadata.capabilities.includes('ed25519');
       this.value = { state: 'awaiting-auth', connectionId: response.metadata.connectionId, user: null, roots: [], code: null };
       this.heartbeat = new Heartbeat(wire, 'server');
       this.publish();
@@ -141,6 +151,58 @@ export class SessionClient {
       if (generation === this.generation) this.disconnect((error as { code?: string }).code ?? 'CONNECTION_FAILED');
       throw error;
     }
+  }
+
+  keyAuthenticationAvailable(): boolean { return this.keyAuth; }
+
+  async loginKey(input: KeyLoginCredential): Promise<SessionSnapshot> {
+    const wire = this.wire, exporter = this.exporter, connectionId = this.value.connectionId;
+    if (!wire || this.value.state !== 'awaiting-auth') throw Object.assign(new Error('Connect before logging in'), { code: 'BAD_STATE' });
+    if (!this.keyAuth || !exporter) throw Object.assign(new Error('Public key authentication not negotiated'), { code: 'KEY_AUTH_DISABLED' });
+    if (!input || typeof input.sign !== 'function') throw Object.assign(new Error('Invalid signer'), { code: 'KEY_BINDING_INVALID' });
+    const credential = { username: input.username, userId: input.userId, keyId: input.keyId, fingerprint: input.fingerprint, sign: input.sign.bind(input) };
+    if (typeof credential.username !== 'string' || Buffer.byteLength(credential.username) < 1 || Buffer.byteLength(credential.username) > 64
+      || /[\p{C}]/u.test(credential.username) || typeof credential.fingerprint !== 'string'
+      || !/^[a-f0-9]{64}$/.test(credential.fingerprint)) throw Object.assign(new Error('Invalid enrollment'), { code: 'KEY_BINDING_INVALID' });
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    if (![credential.userId, credential.keyId].every(value => typeof value === 'string' && uuid.test(value) && value !== '00000000-0000-0000-0000-000000000000')) {
+      throw Object.assign(new Error('Invalid enrollment'), { code: 'KEY_BINDING_INVALID' });
+    }
+    this.value.state = 'authenticating'; this.value.code = null; this.publish();
+    const proof = { challengeId: '', signature: '' };
+    const current = (): void => {
+      if (this.wire !== wire || wire.stats().closed || this.value.connectionId !== connectionId) throw Object.assign(new Error('Connection ended'), { code: 'CONNECTION_CLOSED' });
+    };
+    try {
+      const begin = validateG1Response(await wire.request(MessageType.AUTH_KEY_BEGIN, { username: credential.username, keyId: credential.keyId }), 'server');
+      if (begin.type === MessageType.ERROR) throw new RemoteError(begin.metadata);
+      if (begin.type !== MessageType.AUTH_KEY_BEGIN) throw new ProtocolError('BAD_FRAME', 'Unexpected key challenge');
+      current(); const challenge = begin.metadata, now = BigInt(Math.floor(Date.now() / 1000));
+      if (challenge.username !== credential.username || challenge.userId !== credential.userId || challenge.keyId !== credential.keyId
+        || challenge.fingerprint !== credential.fingerprint || challenge.connectionId !== connectionId
+        || BigInt(challenge.expiryUnixSeconds) <= now || BigInt(challenge.expiryUnixSeconds) > now + 30n) {
+        throw Object.assign(new Error('Key challenge binding mismatch'), { code: 'KEY_BINDING_INVALID' });
+      }
+      const bytes = keyAuthBytes(challenge, exporter); let signature: Uint8Array | null = null;
+      try {
+        signature = await credential.sign(bytes, wire.signal); current();
+        if (!(signature instanceof Uint8Array) || signature.byteLength !== 64) throw Object.assign(new Error('Invalid Ed25519 proof'), { code: 'KEY_INVALID' });
+        proof.challengeId = challenge.challengeId; proof.signature = Buffer.from(signature).toString('hex');
+      } finally { bytes.fill(0); if (signature instanceof Uint8Array) signature.fill(0); }
+      const response = validateG1Response(await wire.request(MessageType.AUTH_KEY_PROOF, proof, { timeoutMs: 30_000 }), 'server');
+      if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+      if (response.type !== MessageType.AUTH_KEY_PROOF || response.metadata.user.userId !== credential.userId
+        || response.metadata.user.username !== credential.username || response.metadata.session.keyId !== credential.keyId
+        || response.metadata.session.fingerprint !== credential.fingerprint) throw new ProtocolError('BAD_FRAME', 'Key session binding mismatch');
+      current(); this.value.state = 'authenticated'; this.value.user = response.metadata.user; this.value.roots = response.metadata.roots; this.value.code = null;
+      this.publish(); return this.snapshot();
+    } catch (error) {
+      if (this.wire === wire && !wire.stats().closed) {
+        if (!(error instanceof RemoteError)) this.disconnect((error as { code?: string }).code ?? 'BAD_FRAME');
+        else { this.value.state = 'awaiting-auth'; this.value.code = error.code; this.publish(); }
+      }
+      throw error;
+    } finally { proof.signature = ''; }
   }
 
   async loginPassword(username: string, password: string): Promise<SessionSnapshot> {
@@ -275,6 +337,7 @@ export class SessionClient {
     this.serverIdentity = null;
     this.maxPayloadBytes = MAX_PAYLOAD_BYTES;
     this.resume = false;
+    this.keyAuth = false; this.exporter?.fill(0); this.exporter = null;
     this.value = { state: 'disconnected', connectionId: null, user: null, roots: [], code };
     this.publish();
   }

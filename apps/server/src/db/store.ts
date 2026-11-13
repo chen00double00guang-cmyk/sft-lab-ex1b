@@ -4,7 +4,7 @@ import { chmodSync, lstatSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseError, type DbCommands, type DbRequest, type PasswordCredential, type PasswordRecord, type PublicUser, type RegisteredKey } from './types.js';
 import { CatalogStore } from './catalog.js';
-import { migrateCatalog, migrateTasks, migrateTaskCompletion, migrateTaskResume, migrateUserKeys } from './migrations.js';
+import { migrateCatalog, migrateTasks, migrateTaskCompletion, migrateTaskResume, migrateUserKeys, migrateTaskCredentials } from './migrations.js';
 import { TaskStore } from './tasks.js';
 import { identifier, integer, object } from './validation.js';
 import { resolveResources, type ResourceOverrides } from '../../../../packages/domain/src/resources.js';
@@ -56,6 +56,7 @@ export class MetadataStore {
       await migrateTaskCompletion(store.db, databasePath, store.originalVersion === 3);
       await migrateTaskResume(store.db, databasePath, store.originalVersion === 4);
       await migrateUserKeys(store.db, databasePath, store.originalVersion === 5);
+      await migrateTaskCredentials(store.db, databasePath, store.originalVersion === 6);
       store.catalog = new CatalogStore(store.db, (event, userId, code) => store.audit(event, userId, code),
         userId => store.tasks.invalidateUser(userId, 'ACCESS_DENIED', true));
       store.tasks = new TaskStore(store.db, store.catalog, (event, userId, code) => store.audit(event, userId, code), resources);
@@ -81,7 +82,7 @@ export class MetadataStore {
       db.pragma('synchronous=FULL');
       db.pragma('busy_timeout=2000');
       const version = db.pragma('user_version', { simple: true });
-      if (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > 6) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
+      if (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > 7) throw new DatabaseError('DB_SCHEMA_UNSUPPORTED');
       this.originalVersion = version;
       if (version === 0) {
         const tables = db.prepare("SELECT COUNT(*) AS count FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get() as { count: number };
@@ -127,7 +128,7 @@ export class MetadataStore {
       case 'health': {
         object(input, []);
         const counts = this.db.prepare('SELECT (SELECT COUNT(*) FROM users) AS users,(SELECT COUNT(*) FROM audit_events) AS auditEvents').get() as { users: number; auditEvents: number };
-        return { schemaVersion: 6, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
+        return { schemaVersion: 7, journalMode: this.db.pragma('journal_mode', { simple: true }), synchronous: this.db.pragma('synchronous', { simple: true }), integrity: this.db.pragma('quick_check', { simple: true }), ...counts };
       }
       case 'users.create': {
         const data = object(input, ['username', 'credential'], ['quotaBytes', 'uploadBps', 'downloadBps']);
@@ -216,9 +217,10 @@ export class MetadataStore {
         return this.db.transaction(() => {
           const row = this.db.prepare('SELECT * FROM user_keys WHERE id=? AND user_id=?').get(keyId, userId) as KeyRow | undefined;
           if (!row) throw new DatabaseError('DB_NOT_FOUND');
-          if (row.status === 'REVOKED') return publicKey(row);
+          if (row.status === 'REVOKED') { this.tasks.invalidateKey(userId, keyId); return publicKey(row); }
           const now = Math.max(Date.now(), row.created_at_ms);
           this.db.prepare("UPDATE user_keys SET status='REVOKED',revoked_at_ms=? WHERE id=?").run(now, keyId);
+          this.tasks.invalidateKey(userId, keyId);
           this.audit('KEY_REVOKED', userId, 'OK', null, null, keyId);
           return publicKey({ ...row, status: 'REVOKED', revoked_at_ms: now });
         }).immediate();

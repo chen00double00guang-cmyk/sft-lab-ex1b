@@ -6,7 +6,7 @@ import { DatabaseError } from './db/types.js';
 import { AdmissionController, AdmissionError, TokenBucket } from './admission.js';
 import { TransferCoordinator } from './transfers/coordinator.js';
 import { validateServerListener, type ServerConfig } from '../../../packages/config/src/config.js';
-import { createServerTlsOptions, PasswordService, type ServerIdentity } from '../../../packages/security/src/index.js';
+import { createServerTlsOptions, PasswordService, KEY_AUTH_EXPORTER_LABEL, type ServerIdentity } from '../../../packages/security/src/index.js';
 import { WireConnection } from '../../../packages/transport/src/connection.js';
 import { Heartbeat } from '../../../packages/transport/src/heartbeat.js';
 import { MessageType, ProtocolError, G1_DEFAULT_LIMITS, G1_HEARTBEAT, createSuccessMetadata as successMetadata, validateG1Request, validateG2Request, type Frame, type JsonObject } from '../../../packages/protocol/src/index.js';
@@ -16,6 +16,7 @@ interface Peer {
   controller: AbortController; heartbeat: Heartbeat | null; requests: TokenBucket; flowEvents: TokenBucket;
   closed: Promise<void>;
   resume: boolean;
+  keyAuth: boolean;
   handshakeTimer: ReturnType<typeof setTimeout>;
 }
 export interface ServerOptions {
@@ -28,6 +29,8 @@ export interface ServerOptions {
   hashWorkerUrl?: URL;
   /** Staged rollout: production stays off until the desktop resume gate passes. */
   enableResume?: boolean;
+  /** Enabled only once the staged public-key authentication handlers are requested. */
+  enableKeyAuth?: boolean;
   log?: (entry: { event: string; code: string; connectionId?: string }) => void;
 }
 
@@ -38,6 +41,7 @@ const publicErrors: Record<string, string> = {
   SERVER_BUSY: '服务繁忙，请稍后重试。', BAD_STATE: '当前连接状态不允许此操作。',
   UNSUPPORTED_OPERATION: '当前阶段尚未提供此操作。', AUTH_UNAVAILABLE: '身份服务暂不可用，请联系维护者。',
   SERVICE_MAINTENANCE: '服务正在维护，请稍后重试。',
+  CREDENTIAL_REVOKED: '登录公钥已撤销，请联系维护者。',
   RESOURCE_NOT_FOUND: '目录或文件不存在，或当前账号没有访问权限。',
   CURSOR_INVALID: '列表位置无效，请刷新目录。', CURSOR_EXPIRED: '目录权限或列表位置已变化，请刷新目录。',
   CATALOG_UNAVAILABLE: '目录服务暂不可用，请联系维护者。',
@@ -61,7 +65,8 @@ export class SftServer {
     validateServerListener(options.host ?? '127.0.0.1', options.listenScope);
     this.admission = new AdmissionController({ resources: options.database.resources });
     this.auth = new AuthService({ database: options.database, passwords: this.passwords,
-      onInvalidated: (id, code) => this.peers.get(id)?.wire?.close(code) });
+      onInvalidated: (id, code) => this.peers.get(id)?.wire?.close(code),
+      onKeyRevoked: async (userId, keyId) => { await this.transfers?.revokeKey(userId, keyId); } });
     this.server = tls.createServer(createServerTlsOptions(options.identity));
     this.server.on('connection', raw => this.accept(raw));
     this.server.on('secureConnection', socket => this.secure(socket));
@@ -112,7 +117,7 @@ export class SftServer {
     const resources = this.options.database.resources;
     const peer: Peer = { id, raw, wire: null, hello: false, controller: new AbortController(), heartbeat: null,
       requests: new TokenBucket(resources.controlRequestRate, resources.controlRequestBurst),
-      flowEvents: new TokenBucket(resources.flowEventRate, resources.flowEventBurst), closed, handshakeTimer, resume: false };
+      flowEvents: new TokenBucket(resources.flowEventRate, resources.flowEventBurst), closed, handshakeTimer, resume: false, keyAuth: false };
     this.peers.set(id, peer); this.socketKeys.set(key, id);
     raw.on('error', () => {});
     raw.once('close', () => {
@@ -130,7 +135,8 @@ export class SftServer {
     clearTimeout(peer.handshakeTimer);
     socket.setKeepAlive(true, 30_000);
     socket.setNoDelay(true);
-    try { this.auth.register({ connectionId: peer.id, remoteAddress: socket.remoteAddress!, deadlineMs: performance.now() + 30_000, signal: peer.controller.signal }); }
+    try { this.auth.register({ connectionId: peer.id, remoteAddress: socket.remoteAddress!, deadlineMs: performance.now() + 30_000, signal: peer.controller.signal,
+      ...(this.options.enableKeyAuth === true ? { exporter: socket.exportKeyingMaterial(32, KEY_AUTH_EXPORTER_LABEL, Buffer.alloc(0)) } : {}) }); }
     catch { socket.destroy(); return; }
     peer.wire = new WireConnection(socket, 'server', {
       maxInboundMetadataBytes: this.options.database.resources.maxInboundMetadataBytes,
@@ -159,7 +165,8 @@ export class SftServer {
       await this.transfers.request({ connectionId: peer.id, wire, principal: () => this.auth.principal(peer.id), resume: peer.resume }, frame); return;
     }
     // Known future operations receive an explicit error, not a fabricated success.
-    if (![MessageType.HELLO, MessageType.AUTH_PASSWORD, MessageType.PING, MessageType.LOGOUT].some(type => type === frame.header.type)) {
+    if (![MessageType.HELLO, MessageType.AUTH_PASSWORD, MessageType.PING, MessageType.LOGOUT,
+      ...(this.options.enableKeyAuth === true ? [MessageType.AUTH_KEY_BEGIN, MessageType.AUTH_KEY_PROOF] : [])].some(type => type === frame.header.type)) {
       await wire.respond(frame, this.error(this.auth.principal(peer.id) ? 'UNSUPPORTED_OPERATION' : 'AUTH_REQUIRED'), { type: MessageType.ERROR }); return;
     }
     const message = validateG1Request(frame, 'client');
@@ -168,8 +175,9 @@ export class SftServer {
         if (peer.hello) throw new AuthError('INVALID_INPUT');
         peer.hello = true;
         peer.resume = this.options.enableResume === true && !!this.transfers && message.metadata.capabilities.includes('resume');
+        peer.keyAuth = this.options.enableKeyAuth === true && message.metadata.capabilities.includes('ed25519');
         await wire.respond(frame, { ...successMetadata('连接已建立。'), version: 1, connectionId: peer.id,
-          capabilities: ['password', 'directory_listing', ...(this.transfers ? ['file_transfer'] : []), ...(peer.resume ? ['resume'] : [])],
+          capabilities: ['password', 'directory_listing', ...(this.transfers ? ['file_transfer'] : []), ...(peer.resume ? ['resume'] : []), ...(peer.keyAuth ? ['ed25519'] : [])],
           limits: { ...G1_DEFAULT_LIMITS, metadataBytes: this.options.database.resources.maxInboundMetadataBytes,
             payloadBytes: this.options.database.resources.maxPayloadBytes }, heartbeat: { ...G1_HEARTBEAT } });
         if (!wire.stats().closed) peer.heartbeat = new Heartbeat(wire, 'client');
@@ -189,6 +197,24 @@ export class SftServer {
               session: { authMethod: 'password', maxConnections: this.options.database.resources.maxUserConnections } });
             this.log('AUTHENTICATED', 'OK', peer.id);
           } finally { password.fill(0); }
+        } else if (message.type === MessageType.AUTH_KEY_BEGIN || message.type === MessageType.AUTH_KEY_PROOF) {
+          if (!peer.keyAuth) { await wire.respond(frame, this.error('UNSUPPORTED_OPERATION'), { type: MessageType.ERROR }); return; }
+          if (message.type === MessageType.AUTH_KEY_BEGIN) {
+            const challenge = await this.auth.beginKey(peer.id, message.metadata);
+            await wire.respond(frame, { ...successMetadata(), ...challenge });
+          } else {
+            const input = { ...message.metadata }; message.metadata.signature = ''; frame.metadata.signature = '';
+            try {
+              const principal = await this.auth.proveKey(peer.id, input);
+              if (principal.authMethod !== 'ed25519') throw new AuthError('AUTH_FAILED');
+              const { roots } = await this.options.database.call('catalog.roots', { userId: principal.userId, expectedAuthVersion: principal.authVersion });
+              if (!this.auth.principal(peer.id) || wire.stats().closed) throw new AuthError('CONNECTION_CLOSED');
+              this.admission.promote(peer.id);
+              await wire.respond(frame, { ...successMetadata('公钥登录成功。'), user: { userId: principal.userId, username: principal.username }, roots,
+                session: { authMethod: 'ed25519', keyId: principal.keyId, fingerprint: principal.fingerprint, maxConnections: this.options.database.resources.maxUserConnections } });
+              this.log('AUTHENTICATED', 'OK', peer.id);
+            } finally { input.signature = ''; }
+          }
         } else if (message.type === MessageType.LOGOUT) {
           this.auth.disconnect(peer.id);
           await wire.respond(frame, successMetadata('已退出。'));

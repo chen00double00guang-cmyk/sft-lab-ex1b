@@ -6,19 +6,19 @@ import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/dom
 import { createErrorMetadata, createSuccessMetadata, type ErrorMetadata } from '../../../../packages/protocol/src/messages.js';
 import { EMPTY_SHA256, normalizeName, parseResumeRequestMetadata, type DownloadTaskSnapshot, type ResumeRequestMetadata, type TaskSnapshot, type TaskState, type TransferFile, type TransferLease } from '../../../../packages/protocol/src/transfer-messages.js';
 import { CatalogStore } from './catalog.js';
-import { DatabaseError, type CatalogActor, type ResumeEvidence, type ResumeLookupResult, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
-import { identifier, integer, object } from './validation.js';
+import { DatabaseError, type CatalogActor, type TaskIdentity, type ResumeEvidence, type ResumeLookupResult, type ResumePrepareResult, type TaskBeginResult, type TaskCommittingResult, type TaskPage, type TaskReadyResult, type TaskRecoveryPage, type TaskRecoveryRecord, type TaskResetCommitResult, type TaskResetIntent, type TaskUsage, type UploadCommitIntent } from './types.js';
+import { identifier, integer, object as strictObject } from './validation.js';
 
 const TERMINAL = ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'];
 const DAY = 86_400_000;
 const terminalSql = "'COMPLETED','FAILED','CANCELLED','EXPIRED'";
-type Actor = CatalogActor & { aclVersion: number; quotaBytes: number };
+type Actor = TaskIdentity & { aclVersion: number; quotaBytes: number };
 type TaskRow = {
   id: string; user_id: string; client_operation_id: string; direction: 'upload' | 'download';
   connection_id: string | null; auth_version: number; lease_epoch: number; task_revision: number; state: TaskState;
   dir_id: string; name: string; name_key: string; expected_size: number; sha256: string; file_id: string | null; file_snapshot: string | null;
   durable_offset: number; durable_prefix_sha256: string; created_at_ms: number; updated_at_ms: number; expires_at_ms: number;
-  error_json: string | null; reservation: 'HELD' | 'CONVERTED' | 'RELEASED'; cleanup_pending: number; storage_charge_bytes: number; resume_enabled: number;
+  error_json: string | null; reservation: 'HELD' | 'CONVERTED' | 'RELEASED'; cleanup_pending: number; storage_charge_bytes: number; resume_enabled: number; auth_key_id: string | null;
 };
 type Position = { time: number; id: string };
 type IntentRow = { transfer_id: string; file_id: string; object_id: string; version: string; size: number; sha256: string;
@@ -28,6 +28,11 @@ type ResetRow = { transfer_id: string; resume_operation_id: string; direction: '
   connection_id: string; auth_version: number; task_revision: number; created_at_ms: number };
 type ResumeOperationRow = { transfer_id: string; connection_id: string; request_fingerprint: string; old_lease_epoch: number;
   prepared_revision: number; result_json: string | null };
+
+/** Only actor-bearing internal commands accept the coordinator's credential binding. */
+function object(input: unknown, required: readonly string[], optional: readonly string[] = []): Record<string, unknown> {
+  return strictObject(input, required, required.includes('expectedAuthVersion') ? [...optional, 'authKeyId'] : optional);
+}
 
 function decimal(value: unknown, maximum: number, minimum = 0): number {
   if (typeof value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(value) || value.length > 20) throw new DatabaseError('DB_BAD_REQUEST');
@@ -78,7 +83,15 @@ export class TaskStore {
       enabled: number; auth_version: number; acl_version: number; quota_bytes: number;
     } | undefined;
     if (!row || row.enabled !== 1 || row.auth_version !== expectedAuthVersion) throw new DatabaseError('AUTH_REQUIRED');
-    return { userId, expectedAuthVersion, aclVersion: row.acl_version, quotaBytes: row.quota_bytes };
+    const authKeyId = data.authKeyId === undefined ? undefined : identifier(data.authKeyId);
+    if (authKeyId) this.keyActive(userId, authKeyId);
+    return { userId, expectedAuthVersion, aclVersion: row.acl_version, quotaBytes: row.quota_bytes,
+      ...(authKeyId ? { authKeyId } : {}) };
+  }
+
+  private keyActive(userId: string, keyId: string): void {
+    const key = this.db.prepare("SELECT 1 FROM user_keys WHERE id=? AND user_id=? AND status='ACTIVE'").get(keyId, userId);
+    if (!key) throw new DatabaseError('CREDENTIAL_REVOKED');
   }
 
   private get(id: string): TaskRow {
@@ -97,6 +110,7 @@ export class TaskStore {
   }
   private active(actor: Actor, row: TaskRow): void {
     if (row.auth_version !== actor.expectedAuthVersion) throw new DatabaseError('AUTH_REQUIRED');
+    if (row.auth_key_id) this.keyActive(row.user_id, row.auth_key_id);
     if (row.expires_at_ms <= Date.now()) throw new DatabaseError('TASK_EXPIRED');
     this.authorize({ userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion }, row);
   }
@@ -295,9 +309,9 @@ export class TaskStore {
       const sha256 = file?.sha256 ?? ('sha256' in requested ? requested.sha256 : '');
       this.db.prepare(`INSERT INTO transfers(id,user_id,client_operation_id,direction,connection_id,auth_version,lease_epoch,task_revision,state,
         dir_id,name,name_key,expected_size,sha256,file_id,file_snapshot,durable_offset,durable_prefix_sha256,created_at_ms,updated_at_ms,expires_at_ms,
-        error_json,reservation,cleanup_pending,storage_charge_bytes,resume_enabled) VALUES(?,?,?,?,?,?,0,1,'PREPARING',?,?,?,?,?,?,?,0,?,?,?,?,NULL,?,0,?,?)`)
+        error_json,reservation,cleanup_pending,storage_charge_bytes,resume_enabled,auth_key_id) VALUES(?,?,?,?,?,?,0,1,'PREPARING',?,?,?,?,?,?,?,0,?,?,?,?,NULL,?,0,?,?,?)`)
         .run(id, actor.userId, operation, direction, connectionId, actor.expectedAuthVersion, dirId, name, name, size, sha256,
-          file?.fileId ?? null, file ? JSON.stringify(file) : null, EMPTY_SHA256, now, now, now + DAY, direction === 'upload' ? 'HELD' : 'RELEASED', direction === 'upload' ? size : 0, Number(resumable));
+          file?.fileId ?? null, file ? JSON.stringify(file) : null, EMPTY_SHA256, now, now, now + DAY, direction === 'upload' ? 'HELD' : 'RELEASED', direction === 'upload' ? size : 0, Number(resumable), actor.authKeyId ?? null);
       if (direction === 'upload') this.db.prepare('INSERT INTO name_reservations(dir_id,name_key,transfer_id) VALUES(?,?,?)').run(dirId, name, id);
       this.audit('TASK_CREATED', actor.userId, 'OK');
       return { task: snapshot(this.get(id)), lease: null, created: true };
@@ -492,8 +506,8 @@ export class TaskStore {
         old_durable_offset,old_durable_prefix_sha256,target_offset,target_prefix_sha256,connection_id,auth_version,task_revision,created_at_ms)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(row.id, operationId, row.direction, epoch, epoch + 1, row.durable_offset,
         row.durable_prefix_sha256, offset, sha256, connectionId, actor.expectedAuthVersion, revision, now);
-      this.db.prepare("UPDATE transfers SET state='PREPARING',connection_id=?,task_revision=?,updated_at_ms=? WHERE id=?")
-        .run(connectionId, revision, now, row.id);
+      this.db.prepare("UPDATE transfers SET state='PREPARING',connection_id=?,task_revision=?,updated_at_ms=?,auth_key_id=? WHERE id=?")
+        .run(connectionId, revision, now, actor.authKeyId ?? null, row.id);
       this.audit('TASK_RESET_PREPARED', actor.userId, 'OK');
       return { task: snapshot(this.get(row.id)), intent: this.resetIntent(row.id), completed: null };
     }).immediate();
@@ -754,6 +768,12 @@ export class TaskStore {
       }
       this.terminateRow(row, 'FAILED', failure(code, '当前授权已失效，任务已停止。'));
     }
+  }
+
+  /** Same transaction as the key tombstone, including paused and resetting leases. */
+  invalidateKey(userId: string, keyId: string): void {
+    const rows = this.db.prepare(`SELECT * FROM transfers WHERE user_id=? AND auth_key_id=? AND state NOT IN (${terminalSql})`).all(userId, keyId) as TaskRow[];
+    for (const row of rows) this.terminateRow(row, 'CANCELLED', failure('CREDENTIAL_REVOKED', '任务所用公钥已撤销。'));
   }
 
   private encodeCursor(scope: string, actor: Actor | null, position: Position): string {

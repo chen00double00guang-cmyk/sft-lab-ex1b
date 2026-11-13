@@ -76,7 +76,7 @@ test('v1 migration backs up committed WAL data before upgrading and preserves us
   assert((await stat(`${filename('migrate')}-wal`)).size > 0);
   const client = clientFor('migrate');
   try {
-    assert.equal((await client.call('health', {})).schemaVersion, 6);
+    assert.equal((await client.call('health', {})).schemaVersion, 7);
     const user = await client.call('auth.lookupPassword', { username: 'legacy用户' });
     assert.equal(user?.userId, legacy.userId); assert.equal(user.authVersion, 7); assert.equal(user.aclVersion, 4);
     assert.deepEqual(Buffer.from(user.credential.hash), Buffer.from(legacy.credential.hash));

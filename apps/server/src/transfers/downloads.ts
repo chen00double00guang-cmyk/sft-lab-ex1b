@@ -72,9 +72,11 @@ export class DownloadCoordinator {
   private actor(peer: TransferPeer): TaskActor {
     const principal = peer.principal();
     if (!principal || peer.wire.signal.aborted || this.closing) throw new DatabaseError('AUTH_REQUIRED');
-    return { userId: principal.userId, expectedAuthVersion: principal.authVersion, connectionId: peer.connectionId };
+    return { userId: principal.userId, expectedAuthVersion: principal.authVersion, connectionId: peer.connectionId,
+      ...(principal.authMethod === 'ed25519' ? { authKeyId: principal.keyId } : {}) };
   }
-  private catalogActor(value: TaskActor) { return { userId: value.userId, expectedAuthVersion: value.expectedAuthVersion }; }
+  private catalogActor(value: TaskActor) { return { userId: value.userId, expectedAuthVersion: value.expectedAuthVersion,
+    ...(value.authKeyId ? { authKeyId: value.authKeyId } : {}) }; }
   private owned(actor: TaskLeaseActor, peer: TransferPeer, epoch: string): void {
     const current = this.actor(peer);
     if (current.userId !== actor.userId || current.expectedAuthVersion !== actor.expectedAuthVersion
@@ -255,7 +257,8 @@ export class DownloadCoordinator {
     const task = downloadTask(await this.db.call('tasks.get', { ...actor, transferId: value.task.transferId }));
     if (terminal(task)) { this.remember(value, task); throw new DatabaseError('TERMINAL'); }
     if (task.expiresAtMs !== null && task.expiresAtMs <= Date.now()) throw new DatabaseError('TASK_EXPIRED');
-    await this.db.call('catalog.authorize', { ...actor, resourceKind: 'file', resourceId: value.task.file.fileId, action: 'READ' });
+    await this.db.call('catalog.authorize', { userId: actor.userId, expectedAuthVersion: actor.expectedAuthVersion,
+      resourceKind: 'file', resourceId: value.task.file.fileId, action: 'READ' });
   }
   private async pump(value: Download): Promise<void> {
     try {
@@ -451,7 +454,8 @@ export class DownloadCoordinator {
     value.decision ??= this.enqueue(value, async () => {
       if (preserveAwaiting && value.task.state === 'AWAITING_RECEIPT') return;
       this.remember(value, await this.db.call('tasks.terminate', { transferId: value.task.transferId,
-        connectionId: value.actor.connectionId, leaseEpoch: value.actor.leaseEpoch, state: code === 'TASK_EXPIRED' ? 'EXPIRED' : 'FAILED', error: transferError(code) }));
+        connectionId: value.actor.connectionId, leaseEpoch: value.actor.leaseEpoch,
+        state: code === 'TASK_EXPIRED' ? 'EXPIRED' : code === 'CREDENTIAL_REVOKED' ? 'CANCELLED' : 'FAILED', error: transferError(code) }));
       await this.notify(value);
     }).catch(error => {
       this.log('DOWNLOAD_STOP_FAILED', codeOf(error));
@@ -520,6 +524,16 @@ export class DownloadCoordinator {
       }
     } finally { this.checking = false; }
   }
+  /** Fence synchronously; join local work without joining remote FINISH replies. */
+  async revokeKey(userId: string, keyId: string): Promise<void> {
+    const running = [...this.downloads.values()].filter(value => value.actor.userId === userId && value.actor.authKeyId === keyId);
+    await Promise.all(running.map(value => this.stop(value, 'CREDENTIAL_REVOKED')));
+    await Promise.all(running.map(async value => {
+      await Promise.allSettled([value.preparing, value.pumping, value.interrupting, value.pausePromise, value.confirmPromise]);
+      await value.lane; await value.retiring;
+    }));
+  }
+
   /** Fence synchronously; join local work without joining remote FINISH replies. */
   drain(): Promise<void> {
     this.closing = true;

@@ -290,9 +290,9 @@ test('late runtime callbacks on the same connection cannot mutate a RESETTING ta
 test('v4 migrates with a verified private backup and old tasks remain non-resumable', async () => {
   const f = await fixture('v4'), p = await begin(f, false); await f.client.close();
   const db = new Database(filename(f.name));
-  db.exec('DROP TABLE user_keys; ALTER TABLE audit_events DROP COLUMN key_id; DROP TABLE transfer_reset_intents; DROP TABLE transfer_resume_operations; DROP INDEX transfer_expiry; ALTER TABLE transfers DROP COLUMN resume_enabled; PRAGMA user_version=4;');
+  db.exec('DROP INDEX transfer_credential; ALTER TABLE transfers DROP COLUMN auth_key_id; DROP TABLE user_keys; ALTER TABLE audit_events DROP COLUMN key_id; DROP TABLE transfer_reset_intents; DROP TABLE transfer_resume_operations; DROP INDEX transfer_expiry; ALTER TABLE transfers DROP COLUMN resume_enabled; PRAGMA user_version=4;');
   db.close();
-  const next = open(f.name); assert.equal((await next.call('health', {})).schemaVersion, 6);
+  const next = open(f.name); assert.equal((await next.call('health', {})).schemaVersion, 7);
   const record = (await next.call('tasks.recovery', {})).tasks[0]!;
   assert.equal(record.task.transferId, p.task.transferId); assert.equal(record.resumable, false); assert.equal(record.resetIntent, null);
   const backups = (await readdir(join(root, f.name))).filter(file => file.includes('.pre-v5-') && file.endsWith('.bak'));

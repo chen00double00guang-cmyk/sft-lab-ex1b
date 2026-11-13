@@ -37,6 +37,7 @@ export class TransferCoordinator {
   private readonly resumes: ResumeCoordinator;
   private readonly retired = new Map<string, RetiredUpload>();
   private readonly pending = new Set<Promise<void>>();
+  private readonly keyRequests = new Map<string, Set<Promise<void>>>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private checking = false;
   private maintenance: Promise<void> | null = null;
@@ -85,13 +86,33 @@ export class TransferCoordinator {
   private actor(peer: TransferPeer) {
     const principal = peer.principal();
     if (!principal || peer.wire.signal.aborted || this.closing) throw new DatabaseError('AUTH_REQUIRED');
-    return { userId: principal.userId, expectedAuthVersion: principal.authVersion, connectionId: peer.connectionId };
+    return { userId: principal.userId, expectedAuthVersion: principal.authVersion, connectionId: peer.connectionId,
+      ...(principal.authMethod === 'ed25519' ? { authKeyId: principal.keyId } : {}) };
   }
   request(peer: TransferPeer, frame: Frame): Promise<void> {
+    const principal = peer.principal(), key = principal?.authMethod === 'ed25519' ? `${principal.userId}:${principal.keyId}` : null;
     const job = this.handleRequest(peer, frame);
     this.pending.add(job);
-    void job.finally(() => this.pending.delete(job)).catch(() => {});
+    if (key) { const jobs = this.keyRequests.get(key) ?? new Set<Promise<void>>(); jobs.add(job); this.keyRequests.set(key, jobs); }
+    void job.finally(() => {
+      this.pending.delete(job);
+      if (key) { const jobs = this.keyRequests.get(key); jobs?.delete(job); if (!jobs?.size) this.keyRequests.delete(key); }
+    }).catch(() => {});
     return job;
+  }
+
+  /** The AuthService has already removed principals and aborted their wire signals. */
+  async revokeKey(userId: string, keyId: string): Promise<void> {
+    const stop = async () => {
+      const running = [...this.uploads.values()].filter(value => value.actor.userId === userId && value.actor.authKeyId === keyId);
+      await Promise.all([this.downloads.revokeKey(userId, keyId), ...running.map(async value => {
+        await this.fail(value, 'CREDENTIAL_REVOKED'); await this.retire(value);
+      })]);
+    };
+    const stopping = stop();
+    await this.resumes.revokeKey(userId, keyId);
+    await Promise.allSettled([...(this.keyRequests.get(`${userId}:${keyId}`) ?? [])]);
+    await stopping; await stop();
   }
   private async handleRequest(peer: TransferPeer, frame: Frame): Promise<void> {
     if (frame.header.type === MessageType.PAUSE || frame.header.type === MessageType.RESUME) {
@@ -470,7 +491,7 @@ export class TransferCoordinator {
     }
 
     upload.terminalDecision ??= this.db.call('tasks.terminate', { transferId: upload.task.transferId, connectionId: upload.actor.connectionId,
-      leaseEpoch: upload.actor.leaseEpoch, state: 'FAILED', error: transferError(code) });
+      leaseEpoch: upload.actor.leaseEpoch, state: code === 'CREDENTIAL_REVOKED' ? 'CANCELLED' : 'FAILED', error: transferError(code) });
     upload.stopping = true; upload.controller.abort();
     try { upload.task = await upload.terminalDecision; await this.notify(upload); }
     catch (error) {

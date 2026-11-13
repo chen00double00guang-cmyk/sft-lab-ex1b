@@ -69,11 +69,11 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
-  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a'].includes(stage)) {
+  if (passed && ['e01d3', 'e01d4', 'e02', 'e03a', 'e03b'].includes(stage)) {
     const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
     passed = instance.ok; instanceOutput = instance.output;
   }
-  if (passed && ['e01d4', 'e02', 'e03a'].includes(stage)) {
+  if (passed && ['e01d4', 'e02', 'e03a', 'e03b'].includes(stage)) {
     passed = (await run('platform', 'npm', ['run', 'test:platform'])).ok;
     if (passed) {
       const entrypoint = await run('production-entrypoints', process.execPath, ['--import', 'tsx', 'tools/verify-resume-entrypoints.ts']);
@@ -97,6 +97,7 @@ const desktopProcessEvidence = [...testOutput.matchAll(/^# DESKTOP_PROCESS_RESUM
 const desktopInstanceEvidence = [...instanceOutput.matchAll(/^DESKTOP_INSTANCE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const productionEntrypointEvidence = [...entrypointOutput.matchAll(/^RESUME_ENTRYPOINT_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const desktopParallelEvidence = [...testOutput.matchAll(/^# DESKTOP_PARALLEL_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const keyAuthEvidence = [...testOutput.matchAll(/^# KEY_AUTH_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 let desktopGuiEvidence = null, desktopParallelGuiEvidence = null;
 if (stage === 'e01d4') {
   try {
@@ -152,12 +153,46 @@ if (stage === 'e01d3') {
     || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
     || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
 }
-const evidence = { schemaVersion: 8, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+if (stage === 'e03b') {
+  const scenarios = ['key-login-upload', 'cross-connection-refused', 'key-revocation-isolation', 'active-revocation-password',
+    'active-revocation-other-key', 'publication-before-commit', 'publication-after-commit', 'publication-audit-failure',
+    'resume-preparation-revoked', 'real-auth-deadline-expiry'];
+  const find = scenario => keyAuthEvidence.find(value => value.scenario === scenario);
+  if (keyAuthEvidence.length !== scenarios.length || scenarios.some(scenario => keyAuthEvidence.filter(value => value.scenario === scenario).length !== 1)
+    || find('key-login-upload')?.state !== 'COMPLETED' || !/^[a-f0-9]{64}$/.test(find('key-login-upload')?.independentSha256)
+    || find('cross-connection-refused')?.targetAuthenticated !== false || find('cross-connection-refused')?.sourceAuthenticated !== true
+    || find('key-revocation-isolation')?.oldSessionClosed !== true || find('key-revocation-isolation')?.oldChallengeClosed !== true
+    || find('key-revocation-isolation')?.otherSessionAuthenticated !== true || find('key-revocation-isolation')?.revokedLoginRefused !== true
+    || ['active-revocation-password', 'active-revocation-other-key'].some(scenario => {
+      const value = find(scenario);
+      return !value || value.simultaneous.length !== 4 || value.simultaneous.filter(task => task.direction === 'upload').length !== 2
+        || value.simultaneous.some(task => task.state !== 'TRANSFERRING' || BigInt(task.durableOffset) <= 0n)
+        || value.cancelled.length !== 2 || value.cancelled.some(task => task.state !== 'CANCELLED' || task.code !== 'CREDENTIAL_REVOKED')
+        || value.completed.length !== 2 || value.completed.some(task => task.state !== 'COMPLETED' || !/^[a-f0-9]{64}$/.test(task.independentSha256))
+        || value.victimLocalPublished !== false || value.activeSlotsAfterRevocation !== 2 || value.activeSlotsFinally !== 0;
+    })
+    || ['publication-before-commit', 'publication-after-commit', 'publication-audit-failure'].some(scenario => {
+      const value = find(scenario);
+      return !value || value.state !== (scenario === 'publication-after-commit' ? 'COMPLETED' : 'CANCELLED')
+        || value.revocationWaitedForLocalPublication !== true || value.activeSlotsFinally !== 0
+        || value.keyPersistedRevoked !== (scenario !== 'publication-audit-failure') || value.maintenance !== (scenario === 'publication-audit-failure');
+    }) || find('resume-preparation-revoked')?.state !== 'CANCELLED' || find('resume-preparation-revoked')?.code !== 'CREDENTIAL_REVOKED'
+    || find('resume-preparation-revoked')?.revocationWaitedForPreparation !== true || find('resume-preparation-revoked')?.resetIntentFinally !== null
+    || find('resume-preparation-revoked')?.resumedDataBytes !== 0 || find('resume-preparation-revoked')?.activeSlotsFinally !== 0
+    || find('real-auth-deadline-expiry')?.elapsedMs < 29000 || find('real-auth-deadline-expiry')?.elapsedMs >= 38000
+    || find('real-auth-deadline-expiry')?.expiryUnchanged !== true || find('real-auth-deadline-expiry')?.connectionClosed !== true
+    || find('real-auth-deadline-expiry')?.authenticated !== false
+    || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed'
+    || productionEntrypointEvidence.length !== 1 || productionEntrypointEvidence[0]?.status !== 'passed') passed = false;
+}
+const evidence = { schemaVersion: 9, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
   networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
-  desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence,
-  scope: stage === 'e03a'
+  desktopGuiEvidence, productionEntrypointEvidence, desktopParallelEvidence, desktopParallelGuiEvidence, keyAuthEvidence,
+  scope: stage === 'e03b'
+    ? 'Frozen regression of opt-in real TLS Ed25519 authentication, single-use exporter-bound challenges, shared password limits, credential-bound task persistence and schema 7 backup migration. Real TLS evidence covers both active directions, isolation from password/other-key tasks, publication ordering, audit failure and an actual 30-second authentication deadline. Password, resume, parallel, SQLite, platform, Electron lifecycle and current production entrypoints are regressed. Encrypted private-key Worker, native key login, production key capability and complete operations acceptance remain unfinished; E03 remains open.'
+    : stage === 'e03a'
     ? 'Frozen regression of E03 foundation: exact challenge signature encoding, strict key message schemas, bounded public-key registry/tombstones and schema 6 migration with private backup. Existing password, transfer, resume, parallel, platform and Electron lifecycle regressions are retained. Key authentication handlers/client/GUI and revocation of live key sessions are not yet implemented or advertised. E03 remains open.'
     : stage === 'e02'
     ? 'Frozen regression of two executors per desktop direction, independent cancellation/pause/finalization and four-task checkpoint exit. Real TLS evidence shares one user/session/TransferClient/HashPool/TaskIndex. Native four-task GUI record is separately hashed. Platform, SQLite, Electron lifecycle, production entrypoints and E01 regressions run against this frozen source. E03/E04 and G5 remain unfinished.'

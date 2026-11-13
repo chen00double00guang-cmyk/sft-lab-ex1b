@@ -202,3 +202,16 @@ export async function migrateUserKeys(db: Database.Database, path: string, exist
     if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
   })();
 }
+
+export async function migrateTaskCredentials(db: Database.Database, path: string, existingVersionSix: boolean): Promise<void> {
+  if ((db.pragma('user_version', { simple: true }) as number) >= 7) return;
+  if (existingVersionSix) await backupBeforeMigration(db, path, 7);
+  db.transaction(() => {
+    db.exec(`
+      ALTER TABLE transfers ADD COLUMN auth_key_id TEXT REFERENCES user_keys(id);
+      CREATE INDEX transfer_credential ON transfers(auth_key_id,state);
+      PRAGMA user_version=7;
+    `);
+    if ((db.pragma('foreign_key_check') as unknown[]).length !== 0) throw new DatabaseError('DB_CORRUPT');
+  })();
+}

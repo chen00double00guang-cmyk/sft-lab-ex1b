@@ -46,7 +46,8 @@ export interface CatalogAuthorization {
   directory?: CatalogDirectory; file?: TransferFile;
 }
 
-export interface TaskActor extends CatalogActor { connectionId: string }
+export interface TaskIdentity extends CatalogActor { authKeyId?: string }
+export interface TaskActor extends TaskIdentity { connectionId: string }
 export interface TaskLeaseActor extends TaskActor { transferId: string; leaseEpoch: string }
 export interface TaskBeginResult { task: TaskSnapshot; lease: TransferLease | null; created: boolean }
 export interface TaskReadyResult { task: TaskSnapshot; lease: TransferLease }
@@ -106,8 +107,8 @@ export interface DbCommands {
   'catalog.authorize': { input: CatalogActor & { resourceKind: 'directory' | 'file'; resourceId: string; action: Action }; output: CatalogAuthorization };
   'tasks.beginUpload': { input: TaskActor & { clientOperationId: string; dirId: string; name: string; size: string; sha256: string; resumable?: boolean }; output: TaskBeginResult };
   'tasks.beginDownload': { input: TaskActor & { clientOperationId: string; fileId: string; resumable?: boolean }; output: TaskBeginResult };
-  'tasks.get': { input: CatalogActor & { transferId: string }; output: TaskSnapshot };
-  'tasks.list': { input: CatalogActor & { cursor?: string; limit?: number }; output: TaskPage };
+  'tasks.get': { input: TaskIdentity & { transferId: string }; output: TaskSnapshot };
+  'tasks.list': { input: TaskIdentity & { cursor?: string; limit?: number }; output: TaskPage };
   'tasks.ready': { input: TaskActor & { transferId: string }; output: TaskReadyResult };
   'tasks.start': { input: TaskLeaseActor; output: TaskSnapshot };
   'tasks.checkpoint': { input: TaskLeaseActor & { durableOffset: string; durablePrefixSha256: string }; output: TaskSnapshot };
@@ -129,7 +130,7 @@ export interface DbCommands {
   /** Internal coordinator: call only after the verified final object and its directory are synchronized. */
   'tasks.commitUpload': { input: TaskLeaseActor & { objectId: string; verifiedSize: string; verifiedSha256: string }; output: TaskSnapshot };
   'tasks.awaitingReceipt': { input: TaskLeaseActor; output: TaskSnapshot };
-  'tasks.receipt': { input: CatalogActor & { transferId: string; receipt: ReceiptProof }; output: TaskSnapshot };
+  'tasks.receipt': { input: TaskIdentity & { transferId: string; receipt: ReceiptProof }; output: TaskSnapshot };
   /** Internal maintenance only; the database clock decides expiry, without touching file objects. */
   'tasks.expireAwaitingReceipts': { input: { limit?: number }; output: { tasks: DownloadTaskSnapshot[] } };
   'tasks.cancel': { input: TaskActor & { transferId: string; leaseEpoch?: string }; output: TaskSnapshot };

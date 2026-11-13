@@ -1,15 +1,16 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
-import { AuthRateLimiter, PasswordError, createDummyCredential, validateCredential } from '../../../../packages/security/src/index.js';
+import { AuthRateLimiter, PasswordError, createDummyCredential, validateCredential, KEY_AUTH_CHALLENGE_MS,
+  readEd25519PublicKey, verifyKeyProof, type KeyChallenge } from '../../../../packages/security/src/index.js';
 import type { PasswordService } from '../../../../packages/security/src/index.js';
 import { DEFAULT_RESOURCES, type ResourceLimits } from '../../../../packages/domain/src/resources.js';
 import type { DatabaseClient } from '../db/client.js';
 import { DatabaseError } from '../db/types.js';
-import type { PasswordCredential, Principal, PublicUser } from '../db/types.js';
+import type { KeyRecord, PasswordCredential, Principal, PublicUser, RegisteredKey } from '../db/types.js';
 
 export type AuthErrorCode = 'AUTH_FAILED' | 'AUTH_IN_PROGRESS' | 'ALREADY_AUTHENTICATED'
   | 'CONNECTION_CLOSED' | 'AUTH_TIMEOUT' | 'RATE_LIMITED' | 'SERVER_BUSY' | 'SESSION_LIMIT'
-  | 'SERVICE_CLOSED' | 'SERVICE_MAINTENANCE' | 'AUTH_UNAVAILABLE' | 'INVALID_INPUT';
+  | 'SERVICE_CLOSED' | 'SERVICE_MAINTENANCE' | 'AUTH_UNAVAILABLE' | 'INVALID_INPUT' | 'CREDENTIAL_REVOKED';
 
 export class AuthError extends Error {
   readonly retryAfterMs: number | undefined;
@@ -62,17 +63,24 @@ interface Connection {
   controller: AbortController;
   principal: Readonly<Principal> | null;
   attemptUserId: string | null;
+  attemptKeyId: string | null;
+  exporter: Buffer | null;
+  challenge: PendingChallenge | null;
   busy: boolean;
   invalidReason: AuthErrorCode | null;
 }
+interface PendingChallenge { value: KeyChallenge; record: KeyRecord; deadlineMs: number }
 
 export interface AuthServiceOptions {
   database: Pick<DatabaseClient, 'call'> & Partial<Pick<DatabaseClient, 'resources'>>;
   passwords: Pick<PasswordService, 'verify'>;
   limiter?: AuthRateLimiter;
   onInvalidated?: (connectionId: string, code: AuthErrorCode) => void;
+  /** Join local transfer I/O after affected principals have been fenced synchronously. */
+  onKeyRevoked?: (userId: string, keyId: string) => Promise<void>;
   /** Monotonic milliseconds; register.deadlineMs uses this same clock. */
   now?: () => number;
+  wallNow?: () => number;
 }
 
 const identifierPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -80,16 +88,19 @@ const identifierPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 export class AuthService {
   private readonly connections = new Map<string, Connection>();
   private readonly barriers = new Map<string, number>();
+  private readonly keyBarriers = new Map<string, number>();
   private readonly gate = new SecurityGate();
   private readonly dummy = createDummyCredential();
   private readonly limiter: AuthRateLimiter;
   private readonly now: () => number;
+  private readonly wallNow: () => number;
   private readonly resources: Readonly<ResourceLimits>;
   private maintenance = false;
   private closed = false;
 
   constructor(private readonly options: AuthServiceOptions) {
     this.now = options.now ?? (() => performance.now());
+    this.wallNow = options.wallNow ?? Date.now;
     this.resources = options.database.resources ?? DEFAULT_RESOURCES;
     this.limiter = options.limiter ?? new AuthRateLimiter({ now: this.now });
   }
@@ -100,11 +111,12 @@ export class AuthService {
       pendingSecurity: this.gate.pending, maintenance: this.maintenance, closed: this.closed };
   }
 
-  register(input: { connectionId: string; remoteAddress: string; deadlineMs: number; signal?: AbortSignal }): void {
+  register(input: { connectionId: string; remoteAddress: string; deadlineMs: number; signal?: AbortSignal; exporter?: Uint8Array }): void {
     this.ensureAvailable();
     const remaining = input.deadlineMs - this.now();
     if (!identifierPattern.test(input.connectionId) || isIP(input.remoteAddress) === 0
-      || !Number.isFinite(remaining) || remaining > 60_000 || this.connections.has(input.connectionId)) {
+      || !Number.isFinite(remaining) || remaining > 60_000 || this.connections.has(input.connectionId)
+      || input.exporter !== undefined && (!(input.exporter instanceof Uint8Array) || input.exporter.byteLength !== 32)) {
       throw new AuthError('INVALID_INPUT');
     }
     if (remaining <= 0) throw new AuthError('AUTH_TIMEOUT');
@@ -113,7 +125,8 @@ export class AuthService {
     const connection: Connection = { id: input.connectionId, remoteAddress: input.remoteAddress,
       deadlineMs: input.deadlineMs, timer: null, externalSignal: input.signal,
       onAbort: () => this.invalidate(connection, 'CONNECTION_CLOSED', true), controller: new AbortController(),
-      principal: null, attemptUserId: null, busy: false, invalidReason: null };
+      principal: null, attemptUserId: null, attemptKeyId: null, challenge: null,
+      exporter: input.exporter ? Buffer.from(input.exporter) : null, busy: false, invalidReason: null };
     this.connections.set(connection.id, connection);
     input.signal?.addEventListener('abort', connection.onAbort, { once: true });
     connection.timer = setTimeout(() => this.invalidate(connection, 'AUTH_TIMEOUT', true), remaining);
@@ -122,7 +135,8 @@ export class AuthService {
 
   principal(connectionId: string): Principal | null {
     const connection = this.connections.get(connectionId);
-    if (!connection?.principal || this.barriers.has(connection.principal.userId)) return null;
+    if (!connection?.principal || this.barriers.has(connection.principal.userId)
+      || connection.principal.authMethod === 'ed25519' && this.keyBarriers.has(`${connection.principal.userId}:${connection.principal.keyId}`)) return null;
     return { ...connection.principal };
   }
 
@@ -138,6 +152,7 @@ export class AuthService {
     this.ensureConnection(connection);
     if (connection.principal) throw new AuthError('ALREADY_AUTHENTICATED');
     if (connection.busy) throw new AuthError('AUTH_IN_PROGRESS');
+    connection.challenge = null;
     if (typeof input.username !== 'string' || Buffer.byteLength(input.username) < 1
       || Buffer.byteLength(input.username) > 64 || /[\p{C}]/u.test(input.username)
       || !(input.password instanceof Uint8Array) || input.password.byteLength < 1 || input.password.byteLength > 1024) {
@@ -193,6 +208,115 @@ export class AuthService {
     }
   }
 
+  async beginKey(connectionId: string, input: { username: string; keyId: string }): Promise<KeyChallenge & { username: string; fingerprint: string }> {
+    const { username, keyId } = input;
+    this.ensureAvailable();
+    const connection = this.connections.get(connectionId);
+    if (!connection) throw new AuthError('CONNECTION_CLOSED');
+    this.ensureConnection(connection);
+    if (connection.principal) throw new AuthError('ALREADY_AUTHENTICATED');
+    if (connection.busy) throw new AuthError('AUTH_IN_PROGRESS');
+    // A new attempt invalidates any prior challenge, including rejected new attempts.
+    connection.challenge = null;
+    if (typeof username !== 'string' || Buffer.byteLength(username) < 1 || Buffer.byteLength(username) > 64
+      || /[\p{C}]/u.test(username) || !identifierPattern.test(keyId) || !connection.exporter) throw new AuthError('INVALID_INPUT');
+    this.limit(connection, username);
+    const attemptId = randomUUID(); connection.busy = true; connection.attemptKeyId = keyId;
+    try {
+      return await this.gate.run(async () => {
+        const record = await this.options.database.call('auth.lookupKey', { username, keyId });
+        this.ensureAvailable(); this.ensureConnection(connection);
+        connection.attemptUserId = record?.user.userId ?? null;
+        if (!record || !record.user.enabled || record.key.status !== 'ACTIVE' || record.user.username !== username || record.key.keyId !== keyId
+          || this.barriers.has(record.user.userId) || this.keyBarriers.has(`${record.user.userId}:${keyId}`)) throw new AuthError('AUTH_FAILED');
+        const now = this.now(), deadlineMs = Math.min(now + KEY_AUTH_CHALLENGE_MS, connection.deadlineMs);
+        const value: KeyChallenge = { challengeId: randomUUID(), userId: record.user.userId, keyId: record.key.keyId, connectionId,
+          nonce: randomBytes(32).toString('hex'), expiryUnixSeconds: String(Math.floor((this.wallNow() + deadlineMs - now) / 1000)) };
+        connection.challenge = { value, record, deadlineMs };
+        return { ...value, username: record.user.username, fingerprint: record.key.fingerprint };
+      });
+    } catch (error) {
+      const failure = this.translateFailure(error, connection, 'lookup');
+      if (!(error instanceof DatabaseError)) {
+        try { await this.options.database.call('auth.recordFailure', { attemptId, connectionId }); }
+        catch (auditError) { throw this.storageFailure(auditError); }
+      }
+      throw failure;
+    } finally { connection.busy = false; connection.attemptUserId = null; connection.attemptKeyId = null; }
+  }
+
+  async proveKey(connectionId: string, input: { challengeId: string; signature: string }): Promise<Principal> {
+    this.ensureAvailable();
+    const connection = this.connections.get(connectionId);
+    if (!connection) throw new AuthError('CONNECTION_CLOSED');
+    this.ensureConnection(connection);
+    if (connection.principal) throw new AuthError('ALREADY_AUTHENTICATED');
+    if (connection.busy) throw new AuthError('AUTH_IN_PROGRESS');
+    // Consume synchronously, before validation, queuing, crypto or any await.
+    const pending = connection.challenge; connection.challenge = null;
+    if (!pending) this.limit(connection, `key-proof:${connection.id}`);
+    const attemptId = randomUUID(); let failureRecorded = false;
+    connection.busy = true; connection.attemptUserId = pending?.record.user.userId ?? null; connection.attemptKeyId = pending?.value.keyId ?? null;
+    try {
+      if (!pending || input.challengeId !== pending.value.challengeId || !connection.exporter
+        || typeof input.signature !== 'string' || !/^[a-f0-9]{128}$/.test(input.signature)) throw new AuthError('AUTH_FAILED');
+      const signature = input.signature;
+      return await this.gate.run(async () => {
+        this.checkChallenge(connection, pending);
+        let key: ReturnType<typeof readEd25519PublicKey>;
+        try { key = readEd25519PublicKey(pending.record.publicKey); }
+        catch { throw new DatabaseError('DB_CORRUPT'); }
+        if (key.fingerprint !== pending.record.key.fingerprint) throw new DatabaseError('DB_CORRUPT');
+        if (!verifyKeyProof(key.publicKey, pending.value, connection.exporter!, signature)) throw new AuthError('AUTH_FAILED');
+        const sessions = [...this.connections.values()].filter(item => item.principal?.userId === pending.value.userId).length;
+        if (sessions >= this.resources.maxUserConnections) throw new AuthError('SESSION_LIMIT');
+        const confirmed = await this.options.database.call('auth.confirmKey', { userId: pending.value.userId, keyId: pending.value.keyId,
+          fingerprint: pending.record.key.fingerprint, expectedAuthVersion: pending.record.user.authVersion, attemptId, connectionId });
+        if (!confirmed) { failureRecorded = true; throw new AuthError('AUTH_FAILED'); }
+        this.checkChallenge(connection, pending);
+        connection.principal = Object.freeze({ ...confirmed });
+        if (connection.timer) clearTimeout(connection.timer); connection.timer = null;
+        return { ...confirmed };
+      });
+    } catch (error) {
+      const failure = this.translateFailure(error, connection, 'confirm');
+      if (!failureRecorded && !(error instanceof DatabaseError)) {
+        try { await this.options.database.call('auth.recordFailure', { attemptId, connectionId }); }
+        catch (auditError) { throw this.storageFailure(auditError); }
+      }
+      throw failure;
+    } finally { connection.busy = false; connection.attemptUserId = null; connection.attemptKeyId = null; }
+  }
+
+  private limit(connection: Connection, usernameKey: string): void {
+    const result = this.limiter.consume({ usernameKey, remoteAddress: connection.remoteAddress });
+    if (!result.allowed) throw new AuthError(result.reason === 'CAPACITY' ? 'SERVER_BUSY' : 'RATE_LIMITED', { retryAfterMs: result.retryAfterMs });
+  }
+  private checkChallenge(connection: Connection, pending: PendingChallenge): void {
+    this.ensureAvailable(); this.ensureConnection(connection);
+    if (this.now() >= pending.deadlineMs || BigInt(Math.floor(this.wallNow() / 1000)) >= BigInt(pending.value.expiryUnixSeconds)
+      || this.barriers.has(pending.value.userId) || this.keyBarriers.has(`${pending.value.userId}:${pending.value.keyId}`)) throw new AuthError('AUTH_FAILED');
+  }
+
+  async revokeKey(userId: string, keyId: string): Promise<RegisteredKey> {
+    if (!identifierPattern.test(userId) || !identifierPattern.test(keyId)) throw new AuthError('INVALID_INPUT');
+    this.ensureAvailable();
+    const barrier = `${userId}:${keyId}`; this.keyBarriers.set(barrier, (this.keyBarriers.get(barrier) ?? 0) + 1);
+    for (const connection of this.connections.values()) {
+      if (connection.principal?.authMethod === 'ed25519' && connection.principal.userId === userId && connection.principal.keyId === keyId
+        || connection.attemptUserId === userId && connection.attemptKeyId === keyId
+        || connection.challenge?.value.userId === userId && connection.challenge.value.keyId === keyId) this.invalidate(connection, 'CREDENTIAL_REVOKED', true);
+    }
+    const draining = (async () => { await this.options.onKeyRevoked?.(userId, keyId); })(); void draining.catch(() => undefined);
+    try {
+      const key = await this.gate.run(() => this.options.database.call('keys.revoke', { userId, keyId }));
+      await draining;
+      const pending = this.keyBarriers.get(barrier)! - 1;
+      if (pending === 0) this.keyBarriers.delete(barrier); else this.keyBarriers.set(barrier, pending);
+      return key;
+    } catch (error) { await draining.catch(() => undefined); throw this.storageFailure(error); }
+  }
+
   async setEnabled(userId: string, enabled: boolean): Promise<PublicUser> {
     if (!identifierPattern.test(userId) || typeof enabled !== 'boolean') throw new AuthError('INVALID_INPUT');
     return this.mutateUser(userId, () => this.options.database.call('users.setEnabled', { userId, enabled }));
@@ -217,7 +341,7 @@ export class AuthService {
     this.ensureAvailable();
     this.barriers.set(userId, (this.barriers.get(userId) ?? 0) + 1);
     for (const connection of this.connections.values()) {
-      if (connection.principal?.userId === userId || connection.attemptUserId === userId) {
+      if (connection.principal?.userId === userId || connection.attemptUserId === userId || connection.challenge?.value.userId === userId) {
         this.invalidate(connection, 'AUTH_FAILED', true);
       }
     }
@@ -248,6 +372,7 @@ export class AuthService {
     if (connection.invalidReason) return;
     connection.invalidReason = code;
     connection.principal = null;
+    connection.challenge = null; connection.exporter?.fill(0); connection.exporter = null;
     this.connections.delete(connection.id);
     if (connection.timer) clearTimeout(connection.timer);
     connection.timer = null;
