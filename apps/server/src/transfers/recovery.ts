@@ -7,6 +7,12 @@ import type { HashPool } from '../../../../packages/storage/src/hash-pool.js';
 import { EMPTY_SHA256, type TaskSnapshot } from '../../../../packages/protocol/src/transfer-messages.js';
 import { transferError } from './common.js';
 
+/** The exclusive task owner may supply these persisted facts during startup or
+ * while draining an interrupted online reset. No runtime may access that task.
+ */
+export type RetainedTaskRecord = Pick<TaskRecoveryRecord, 'task' | 'userId' | 'connectionId' | 'expectedAuthVersion'
+  | 'resumable' | 'commitIntent' | 'resetIntent'>;
+
 // Only successful read-only observations produce this marker. Storage, worker,
 // close and DB failures cannot become permission to discard recovery evidence.
 class RecoveryDamage extends Error {
@@ -23,14 +29,14 @@ function unchanged(actual: FileIdentity, expected: FileIdentity): void {
   }
 }
 
-/** Startup-only retained-task verification. No runtime, connection or credit is created here. */
+/** Exclusive retained-task verification. No runtime or network lease is created. */
 export class StartupRecovery {
   constructor(private readonly db: DatabaseClient, private readonly files: ServerFiles, private readonly hashes: HashPool) {}
 
   async expire(): Promise<void> {
     while ((await this.db.call('tasks.expireUnfinished', { limit: 20 })).tasks.length) { /* Bounded transactions; no retained result list. */ }
   }
-  async checkExpiry(record: TaskRecoveryRecord): Promise<void> {
+  async checkExpiry(record: RetainedTaskRecord): Promise<void> {
     if (record.task.expiresAtMs === null) throw new DatabaseError('DB_CORRUPT');
     if (record.task.expiresAtMs <= Date.now()) {
       await this.expire();
@@ -45,14 +51,14 @@ export class StartupRecovery {
     if (error instanceof DatabaseError && error.code === 'TASK_EXPIRED') await this.expire();
     throw error;
   }
-  private async current(record: TaskRecoveryRecord): Promise<void> {
+  private async current(record: RetainedTaskRecord): Promise<void> {
     try { await this.authorizedCurrent(record); }
     catch (error) {
       if (error instanceof DatabaseError && ['AUTH_REQUIRED', 'RESOURCE_NOT_FOUND'].includes(error.code)) throw new RecoveryDamage(error.code);
       throw error;
     }
   }
-  private async authorizedCurrent(record: TaskRecoveryRecord): Promise<void> {
+  private async authorizedCurrent(record: RetainedTaskRecord): Promise<void> {
     await this.checkExpiry(record);
     const actor = { userId: record.userId, expectedAuthVersion: record.expectedAuthVersion }, task = record.task;
     const actual = await this.db.call('tasks.get', { ...actor, transferId: task.transferId });
@@ -78,7 +84,7 @@ export class StartupRecovery {
       unchanged(identity(stat), expected);
     } finally { await file.close(); }
   }
-  private async upload(record: TaskRecoveryRecord, offset: number, sha256: string): Promise<void> {
+  private async upload(record: RetainedTaskRecord, offset: number, sha256: string): Promise<void> {
     const task = record.task, open = () => this.files.openStaging(task.transferId, { readOnly: true });
     let file: FileHandle | undefined;
     try { file = await open(); }
@@ -105,7 +111,7 @@ export class StartupRecovery {
       if (checked.sha256 !== sha256) throw new RecoveryDamage('HASH_MISMATCH');
     } finally { await file?.close(); }
   }
-  private async download(record: TaskRecoveryRecord, offset: number, sha256: string): Promise<void> {
+  private async download(record: RetainedTaskRecord, offset: number, sha256: string): Promise<void> {
     const task = record.task; if (task.direction !== 'download') throw new DatabaseError('DB_CORRUPT');
     const open = () => this.files.openObject(task.file.objectId);
     let file: FileHandle | undefined;
@@ -132,7 +138,7 @@ export class StartupRecovery {
     await this.recheck(open, full.identity, false);
     if (prefix.sha256 !== sha256) throw new RecoveryDamage('HASH_MISMATCH');
   }
-  async retain(record: TaskRecoveryRecord): Promise<TaskSnapshot | null> {
+  async retain(record: RetainedTaskRecord): Promise<TaskSnapshot | null> {
     if (!record.resumable) throw new DatabaseError('DB_CORRUPT');
     const task = record.task, intent = record.resetIntent;
     if (intent && (task.state !== 'PREPARING' || record.commitIntent || intent.transferId !== task.transferId
@@ -158,7 +164,8 @@ export class StartupRecovery {
       // After entering the mutation primitive every error is uncertain. Never
       // terminalize or clean up this intent based on an exception's code.
       if (task.direction === 'upload') {
-        const reset = await this.files.resetStaging(task.transferId, { offset, expectedPrefixSha256: sha256, expectedSize: Number(task.size) });
+        const reset = await this.hashes.runBounded(signal => this.files.resetStaging(task.transferId,
+          { offset, expectedPrefixSha256: sha256, expectedSize: Number(task.size), signal }));
         await reset.file.close();
         await this.recheck(() => this.files.openStaging(task.transferId, { readOnly: true }), reset.identity, true);
       }

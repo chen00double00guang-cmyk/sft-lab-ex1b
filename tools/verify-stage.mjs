@@ -1,0 +1,91 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// Run from a frozen source tree. Logs and the complete source manifest remain
+// private; the reviewable evidence contains their hashes and actual exit status.
+const root = fileURLToPath(new URL('..', import.meta.url));
+const stage = process.argv[2] ?? 'e01c3';
+const evidenceName = process.argv[3] ?? 'G4-E01C3-网络续传回归.json';
+if (!/^[a-z0-9-]{1,32}$/.test(stage) || evidenceName !== basename(evidenceName) || !evidenceName.endsWith('.json')) {
+  throw new Error('Usage: node tools/verify-stage.mjs <stage> <evidence.json>');
+}
+const sha = value => createHash('sha256').update(value).digest('hex');
+const startedAt = new Date().toISOString(), prefix = `.runtime/${stage}-${startedAt.replaceAll(':', '-')}`;
+const checks = [];
+async function snapshot() {
+  const names = [];
+  async function walk(directory) {
+    for (const item of await fs.readdir(join(root, directory), { withFileTypes: true })) {
+      const path = `${directory}/${item.name}`;
+      if (item.isDirectory()) await walk(path);
+      else if (item.isFile() && !path.endsWith('.md')) names.push(path);
+      else if (!item.isFile()) throw new Error('Unexpected source entry');
+    }
+  }
+  for (const path of ['apps', 'packages', 'tests', 'tools', 'deploy']) await walk(path);
+  names.push('package.json', 'package-lock.json', 'tsconfig.json', 'vite.config.ts', 'eslint.config.mjs', '.npmrc', '.gitignore', '.dockerignore');
+  names.sort();
+  const files = [];
+  for (const path of names) { const content = await fs.readFile(join(root, path)); files.push({ path, bytes: content.length, sha256: sha(content) }); }
+  return { files, fileCount: files.length, sha256: sha(JSON.stringify(files)) };
+}
+async function run(name, command, args) {
+  const logPath = `${prefix}-${name}.log`, started = performance.now(), began = new Date().toISOString();
+  const handle = await fs.open(join(root, logPath), 'wx', 0o600);
+  let result;
+  try {
+    result = await new Promise(resolve => {
+      const child = spawn(command, args, { cwd: root, stdio: ['ignore', handle.fd, handle.fd] });
+      child.once('error', error => resolve({ code: null, signal: null, errorCode: error.code ?? 'SPAWN_FAILED' }));
+      child.once('exit', (code, signal) => resolve({ code, signal }));
+    });
+    await handle.sync();
+  } finally { await handle.close(); }
+  const content = await fs.readFile(join(root, logPath));
+  checks.push({ name, command: [command, ...args], startedAt: began, finishedAt: new Date().toISOString(),
+    durationMs: Math.round(performance.now() - started), result, logPath, logSha256: sha(content) });
+  process.stdout.write(`${name}: ${result.code === 0 ? 'PASS' : 'FAIL'} (${checks.at(-1).durationMs} ms)\n`);
+  return { ok: result.code === 0, output: content.toString('utf8') };
+}
+
+await fs.mkdir(join(root, '.runtime'), { recursive: true, mode: 0o700 });
+await fs.mkdir(join(root, 'docs/验收证据'), { recursive: true });
+const before = await snapshot();
+await fs.writeFile(join(root, `${prefix}-source.json`), `${JSON.stringify(before, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+let passed = true, testOutput = '';
+try {
+  for (const name of ['typecheck', 'lint', 'build']) {
+    if (!(await run(name, 'npm', ['run', name])).ok) { passed = false; break; }
+  }
+  if (passed) {
+    const files = (await fs.readdir(join(root, 'tests'))).filter(path => /\.test\.(ts|mjs)$/.test(path)).sort().map(path => `tests/${path}`);
+    const tests = await run('tests', process.execPath, ['--import', 'tsx', '--test', '--test-reporter=tap', ...files]);
+    passed = tests.ok; testOutput = tests.output;
+  }
+  if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
+  if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
+} catch (error) {
+  passed = false; process.stderr.write(`${error.code ?? 'VERIFICATION_FAILED'}\n`);
+}
+const counts = {};
+for (const match of testOutput.matchAll(/^# (tests|suites|pass|fail|cancelled|skipped|todo|duration_ms) ([\d.]+)/gm)) counts[match[1]] = Number(match[2]);
+if (!counts.tests || counts.fail !== 0 || counts.cancelled !== 0 || counts.skipped !== 0 || counts.todo !== 0) passed = false;
+const after = await snapshot(), sourceDigestUnchangedDuringRun = before.sha256 === after.sha256;
+if (!sourceDigestUnchangedDuringRun) passed = false;
+const networkEvidence = [...testOutput.matchAll(/^# NETWORK_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+if (stage === 'e01c3' && networkEvidence.length !== 6) passed = false;
+const evidence = { schemaVersion: 3, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+  node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
+  source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
+  networkEvidence, scope: 'Frozen automated regression and actual platform smoke. Network resume is negotiated only in staged test servers; desktop resume and final operations acceptance remain separate gates.',
+  status: passed ? 'passed' : 'failed' };
+const path = join(root, 'docs/验收证据', evidenceName);
+// Preserve any earlier attempt, including a failure, before writing the new result.
+try { await fs.copyFile(path, `${path}.${startedAt.replaceAll(':', '-')}.previous.json`, 1); }
+catch (error) { if (error.code !== 'ENOENT') throw error; }
+await fs.writeFile(path, `${JSON.stringify(evidence, null, 2)}\n`);
+process.stdout.write(`${JSON.stringify({ status: evidence.status, counts, sourceDigestUnchangedDuringRun, evidence: path })}\n`);
+process.exitCode = passed ? 0 : 1;

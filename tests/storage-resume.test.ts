@@ -127,6 +127,54 @@ test('staging reset verifies both scans, preserves the inode and returns a live 
   assert(captured.opened.every(file => file.fd === -1));
 });
 
+test('object resume rebuilds a bounded live prefix without changing the immutable object', async t => {
+  const f = await fixture(t), { files, staging, data } = await f.server();
+  const content = Buffer.from(Array.from({ length: blockBytes * 2 + 39 }, (_, i) => i % 251));
+  const staged = await staging(content), objectId = randomUUID();
+  await files.publish(staged.id, objectId); await files.removeStaging(staged.id);
+  const path = join(data, 'objects', objectId.slice(0, 2), objectId), before = await fs.stat(path, { bigint: true });
+  const expectedIdentity = { dev: String(before.dev), ino: String(before.ino), size: content.length,
+    mtimeNs: String(before.mtimeNs), ctimeNs: String(before.ctimeNs) };
+  for (const offset of [0, blockBytes + 17, content.length]) {
+    const state = await files.openObjectResumeState(objectId, { offset, expectedSize: content.length, expectedIdentity,
+      expectedPrefixSha256: digest(content.subarray(0, offset)) });
+    try {
+      assert.equal(state.offset, offset); assert.deepEqual(state.identity, expectedIdentity);
+      assert.equal(state.hash.update(content.subarray(offset)).digest('hex'), digest(content));
+      await assert.rejects(state.file.truncate(0), { code: 'EINVAL' });
+    } finally { await state.file.close(); }
+  }
+  const after = await fs.stat(path, { bigint: true });
+  for (const field of ['ino', 'size', 'mtimeNs', 'ctimeNs'] as const) assert.equal(after[field], before[field]);
+  assert.deepEqual(await fs.readFile(path), content);
+  await assert.rejects(files.openObjectResumeState(objectId, { offset: 1, expectedSize: content.length, expectedIdentity,
+    expectedPrefixSha256: 'f'.repeat(64) }), { code: 'STORAGE_HASH_MISMATCH' });
+  await assert.rejects(files.openObjectResumeState(objectId, { offset: 0, expectedSize: content.length,
+    expectedIdentity: { ...expectedIdentity, ino: '0' }, expectedPrefixSha256: digest(Buffer.alloc(0)) }), { code: 'STORAGE_CHANGED' });
+});
+
+test('object resume captures caller inputs and closes a cancelled prefix scan', async t => {
+  const f = await fixture(t), { files, staging } = await f.server(), content = Buffer.alloc(blockBytes * 2, 0x63);
+  const staged = await staging(content), objectId = randomUUID(); await files.publish(staged.id, objectId);
+  const file = await files.openObject(objectId), stat = await file.stat({ bigint: true }); await file.close();
+  const expectedIdentity = { dev: String(stat.dev), ino: String(stat.ino), size: content.length,
+    mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) };
+  const controller = new AbortController(), opened: FileHandle[] = [], original = files.openObject.bind(files);
+  t.mock.method(files, 'openObject', async (id: string) => {
+    const owned = await original(id); opened.push(owned); const read = owned.read.bind(owned);
+    t.mock.method(owned, 'read', async (buffer: Buffer, offset: number, length: number, position: number) => {
+      assert(length <= blockBytes); const result = await read(buffer, offset, length, position); controller.abort(); return result;
+    });
+    return owned;
+  });
+  const options = { offset: content.length, expectedSize: content.length, expectedIdentity,
+    expectedPrefixSha256: digest(content), signal: controller.signal };
+  const pending = files.openObjectResumeState(objectId, options);
+  options.offset = 0; options.expectedIdentity.ino = '0'; options.signal = new AbortController().signal;
+  await assert.rejects(pending, { code: 'STORAGE_ABORTED' });
+  assert(opened.every(owned => owned.fd === -1));
+});
+
 test('staging reset rejects invalid bounds, missing files, short fragments and oversize fragments without expansion', async t => {
   const f = await fixture(t), { files, staging } = await f.server(), bytes = Buffer.from('known durable prefix plus tail');
   const { id, path } = await staging(bytes), captured = captureResetHandles(t, files);

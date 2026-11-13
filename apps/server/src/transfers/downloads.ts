@@ -2,13 +2,13 @@ import { createHash, randomUUID, type Hash } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { DatabaseClient } from '../db/client.js';
-import { DatabaseError, type TaskActor, type TaskLeaseActor } from '../db/types.js';
+import { DatabaseError, type TaskActor, type TaskLeaseActor, type TaskResetCommitResult } from '../db/types.js';
 import { CreditLedger } from '../../../../packages/domain/src/credits.js';
 import { LIMITS } from '../../../../packages/domain/src/limits.js';
 import { MessageType, ProtocolError, EMPTY_SHA256, createSuccessMetadata, validateG2Event, validateG2Response,
   type PauseRequestMetadata, type DownloadBeginRequestMetadata, type DownloadTaskSnapshot, type Frame, type ReceiptProof, type TaskSnapshot } from '../../../../packages/protocol/src/index.js';
 import { HashPool } from '../../../../packages/storage/src/hash-pool.js';
-import { ServerFiles, type FileIdentity } from '../../../../packages/storage/src/server-files.js';
+import { ServerFiles, type FileIdentity, type StagingResetResult } from '../../../../packages/storage/src/server-files.js';
 import { bytes, codeOf, disconnectCode, interruption, uncertain, idOf, leaseKey, terminal, transferError, type TransferPeer } from './common.js';
 
 interface Point { hash: string; written: Promise<void> }
@@ -102,13 +102,7 @@ export class DownloadCoordinator {
       } else await response;
       return;
     }
-    const value: Download = { peer, actor: { ...actor, transferId: task.transferId, leaseEpoch: '0' }, task, creditId: randomUUID(), resumable: this.enableResume && peer.resume === true,
-      pausing: false, pauseReady: false, pauseDeadline: null, pausePromise: null, confirmPoint: null, confirmPromise: null, interrupting: null, persistenceFailure: null, fileClose: null,
-      controller: new AbortController(), file: null, identity: null, hash: createHash('sha256'), points: new Map(),
-      sent: 0, durable: 0, seenDurable: 0, seenHash: EMPTY_SHA256, limit: 0, windowSeen: false,
-      permitted: false, responseReady: false, announced: false, stopping: false, admitted: false, detached: false, finishSent: false, lastProgressAt: performance.now(),
-      lane: Promise.resolve(), preparing: null, pumping: null, retiring: null, finishExchange: null, decision: null,
-      disconnect: () => { void this.stop(value, disconnectCode(peer), true).catch(error => this.log('DOWNLOAD_STOP_FAILED', codeOf(error))); } };
+    const value = this.createDownload(peer, { ...actor, transferId: task.transferId, leaseEpoch: '0' }, task);
     this.downloads.set(task.transferId, value); peer.wire.signal.addEventListener('abort', value.disconnect, { once: true });
     try {
       this.actor(peer); this.credit.admit(value.creditId, actor.connectionId, actor.userId); value.admitted = true;
@@ -118,6 +112,51 @@ export class DownloadCoordinator {
       if (value.stopping) return;
       value.preparing = this.track(this.prepare(value));
     } catch (error) { await this.stop(value, peer.wire.signal.aborted ? disconnectCode(peer) : this.closing ? 'SERVER_SHUTDOWN' : codeOf(error)); if (!value.announced) throw error; }
+  }
+  private createDownload(peer: TransferPeer, actor: TaskLeaseActor, task: DownloadTaskSnapshot, state?: StagingResetResult, creditId: string = randomUUID()): Download {
+    const offset = state?.offset ?? 0;
+    const value: Download = { peer, actor, task, creditId, resumable: this.enableResume && peer.resume === true,
+      pausing: false, pauseReady: false, pauseDeadline: null, pausePromise: null, confirmPoint: null, confirmPromise: null, interrupting: null, persistenceFailure: null, fileClose: null,
+      controller: new AbortController(), file: state?.file ?? null, identity: state?.identity ?? null, hash: state?.hash.copy() ?? createHash('sha256'), points: new Map(),
+      sent: offset, durable: offset, seenDurable: offset, seenHash: state?.sha256 ?? EMPTY_SHA256, limit: offset, windowSeen: false,
+      permitted: false, responseReady: false, announced: false, stopping: false, admitted: false, detached: false, finishSent: false, lastProgressAt: performance.now(),
+      lane: Promise.resolve(), preparing: null, pumping: null, retiring: null, finishExchange: null, decision: null,
+      disconnect: () => { void this.stop(value, disconnectCode(peer), true).catch(error => this.log('DOWNLOAD_STOP_FAILED', codeOf(error))); } };
+    return value;
+  }
+  async handoff(actor: TaskActor, task: TaskSnapshot): Promise<void> {
+    const value = this.downloads.get(task.transferId);
+    if (!value) return;
+    if (!value.resumable || value.actor.userId !== actor.userId || value.actor.expectedAuthVersion !== actor.expectedAuthVersion
+      || value.actor.leaseEpoch !== task.leaseEpoch) throw new DatabaseError('STALE_LEASE');
+    if (value.task.state === 'AWAITING_RECEIPT') throw new DatabaseError('BAD_STATE');
+    this.interrupt(value, 'CONNECTION_CLOSED');
+    await value.interrupting; await value.retiring;
+  }
+  resumeInstalled(peer: TransferPeer, result: TaskResetCommitResult): boolean {
+    const value = this.downloads.get(result.task.transferId);
+    return !!value && !value.detached && !value.stopping && value.actor.connectionId === peer.connectionId
+      && value.actor.leaseEpoch === result.lease?.leaseEpoch;
+  }
+  async installResume(peer: TransferPeer, actor: TaskActor, result: TaskResetCommitResult, state: StagingResetResult, creditId: string): Promise<void> {
+    this.actor(peer);
+    if (!result.lease || this.downloads.has(result.task.transferId)) throw new DatabaseError('STALE_LEASE');
+    const value = this.createDownload(peer, { ...actor, transferId: result.task.transferId, leaseEpoch: result.lease.leaseEpoch }, downloadTask(result.task), state, creditId);
+    value.admitted = true;
+    this.downloads.set(result.task.transferId, value); peer.wire.signal.addEventListener('abort', value.disconnect, { once: true });
+    try {
+      this.remember(value, await this.db.call('tasks.start', value.actor)); this.actor(peer);
+    } catch (error) {
+      await this.stop(value, peer.wire.signal.aborted ? disconnectCode(peer) : this.closing ? 'SERVER_SHUTDOWN' : codeOf(error));
+      await value.interrupting; await value.retiring; throw error;
+    }
+  }
+  async announceResume(peer: TransferPeer, result: TaskResetCommitResult, response: Promise<void>): Promise<void> {
+    const value = this.downloads.get(result.task.transferId);
+    if (!value || value.permitted || !this.resumeInstalled(peer, result)) { await response; return; }
+    value.permitted = true; value.announced = true;
+    await response;
+    if (!value.stopping) { value.responseReady = true; this.kick(value); }
   }
   private async prepare(value: Download): Promise<void> {
     try {

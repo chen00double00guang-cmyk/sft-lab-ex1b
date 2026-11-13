@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, type FileHandle } from 'node:fs/promises'
 import { join, resolve } from 'node:path';
 import { after, before, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
 import Database from 'better-sqlite3';
 import { DatabaseClient } from '../apps/server/src/db/client.js';
@@ -82,6 +83,31 @@ test('upload PAUSE durably retains an incomplete file and releases its running l
   assert.equal(recovered.tasks[0]?.resumable, true); assert.equal(recovered.tasks[0]?.connectionId, null);
   assert.equal((await f.db.call('tasks.usage', { userId: f.user.userId })).reservedBytes, String(f.content.length));
   assert.deepEqual(f.logs, []);
+});
+
+test('disconnect while a durable checkpoint ACK is pending retains P1 without poisoning the writer', { timeout: 10_000 }, async t => {
+  const f = await fixture(t, Buffer.alloc(300_001, 0x73)), entered = gate(), proceed = gate(), part = f.content.subarray(0, 65539);
+  const event = f.peer.wire.event.bind(f.peer.wire); let intercepted = false;
+  t.mock.method(f.peer.wire, 'event', async (...args: Parameters<WireConnection['event']>) => {
+    if (args[0] === MessageType.CHECKPOINT && !intercepted) {
+      intercepted = true; entered.resolve(); await proceed.promise;
+      throw Object.assign(new Error('closed during durable ACK'), { code: 'PEER_ENDED' });
+    }
+    return event(...args);
+  });
+  for (let offset = 0; offset < part.length; offset += 32771) {
+    await f.coordinator.event(f.peer, frame(MessageType.DATA, { leaseEpoch: f.epoch }, f.task.transferId,
+      part.subarray(offset, Math.min(part.length, offset + 32771)), offset));
+  }
+  try {
+    await entered.promise; assert.equal((await f.readTask()).durableOffset, String(part.length));
+    f.controller.abort(Object.assign(new Error('lost'), { code: 'PEER_ENDED' })); proceed.resolve();
+    for (let i = 0; i < 300 && f.coordinator.stats().uploads; i++) await delay(10);
+    assert.equal(f.coordinator.stats().uploads, 0);
+    const task = await f.readTask(); assert.equal(task.state, 'INTERRUPTED'); assert.equal(task.durableOffset, String(part.length));
+    assert.deepEqual(await readFile(join(f.dataDir, 'staging', `${task.transferId}.part`)), part);
+    assert.equal(f.coordinator.stats().reservedBytes, 0); assert.deepEqual(f.logs, []);
+  } finally { proceed.resolve(); }
 });
 
 

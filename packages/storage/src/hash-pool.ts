@@ -34,6 +34,7 @@ interface Slot {
   readyTimer: ReturnType<typeof setTimeout> | undefined; abortTimer: ReturnType<typeof setTimeout> | undefined;
   exited: Promise<void>; resolveExit(): void;
 }
+interface ScanJob { active: boolean; done: Promise<void>; start(): void; cancel(code: HashErrorCode): void }
 const knownErrors = new Set<HashErrorCode>(['HASH_BAD_INPUT', 'HASH_QUEUE_FULL', 'HASH_CLOSED', 'HASH_ABORTED', 'HASH_TIMEOUT',
   'HASH_WORKER_FAILED', 'HASH_FILE_UNSAFE', 'HASH_FILE_CHANGED', 'HASH_SIZE_MISMATCH', 'HASH_IO', 'HASH_CLOSE_TIMEOUT']);
 const size = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= LIMITS.maxFileBytes;
@@ -66,6 +67,8 @@ export class HashPool {
   private readonly jobs = new Set<Job>();
   private readonly owned = new WeakSet<FileHandle>();
   private readonly cleanups = new Set<Promise<void>>();
+  private readonly scans = new Set<ScanJob>();
+  private readonly scanQueue: ScanJob[] = [];
   private readonly workers: number;
   private readonly maxQueued: number;
   private readonly workerUrl: URL;
@@ -88,8 +91,49 @@ export class HashPool {
     if (!(this.workerUrl instanceof URL) || this.workerUrl.protocol !== 'file:') throw new HashPoolError('HASH_BAD_INPUT');
   }
   stats(): { active: number; queued: number; workers: number; pending: number; closing: boolean } {
-    return { active: [...this.slots].filter(slot => slot.job !== null).length, queued: this.queue.length,
-      workers: this.slots.size, pending: this.jobs.size, closing: this.closing };
+    return { active: this.scans.size - this.scanQueue.length, queued: this.scanQueue.length,
+      workers: this.slots.size, pending: this.scans.size, closing: this.closing };
+  }
+  /** Shared admission for worker hashes and rolling-prefix reconstruction.
+   * The operation must drain its owned I/O and honor the supplied signal before
+   * settling. A permit is held until that drain, including after cancellation.
+   */
+  runBounded<T>(operation: (signal: AbortSignal) => Promise<T>, options: Pick<HashOptions, 'signal'> = {}): Promise<T> {
+    if (this.closing) return Promise.reject(new HashPoolError('HASH_CLOSED'));
+    const signal = options.signal;
+    if (typeof operation !== 'function' || (signal !== undefined && !(signal instanceof AbortSignal))) return Promise.reject(new HashPoolError('HASH_BAD_INPUT'));
+    if (signal?.aborted) return Promise.reject(new HashPoolError('HASH_ABORTED'));
+    if (this.scans.size >= this.workers + this.maxQueued) return Promise.reject(new HashPoolError('HASH_QUEUE_FULL'));
+    return new Promise<T>((resolve, reject) => {
+      const controller = new AbortController(); let ended = false, reason: HashErrorCode | undefined;
+      let finishDone!: () => void;
+      const done = new Promise<void>(done => { finishDone = done; });
+      const finish = () => {
+        ended = true; clearTimeout(timer); signal?.removeEventListener('abort', abort);
+        this.scans.delete(job); const index = this.scanQueue.indexOf(job); if (index >= 0) this.scanQueue.splice(index, 1);
+        finishDone(); this.pumpScans();
+      };
+      const job: ScanJob = { active: false, done,
+        start: () => {
+          job.active = true;
+          let running: Promise<T>;
+          try { running = operation(controller.signal); } catch (error) { running = Promise.reject(error); }
+          void running.then(value => { finish(); resolve(value); }, error => { finish(); reject(reason ? new HashPoolError(reason) : error); });
+        },
+        cancel: code => {
+          if (ended || reason) return;
+          reason = code; controller.abort(new HashPoolError(code));
+          if (!job.active) { finish(); reject(new HashPoolError(code)); }
+        } };
+      const abort = () => job.cancel('HASH_ABORTED');
+      const timer = setTimeout(() => job.cancel('HASH_TIMEOUT'), this.timeoutMs);
+      signal?.addEventListener('abort', abort, { once: true });
+      this.scans.add(job); this.scanQueue.push(job); this.pumpScans();
+    });
+  }
+  private pumpScans(): void {
+    if (this.closing) return;
+    while (this.scanQueue.length && this.scans.size - this.scanQueue.length < this.workers) this.scanQueue.shift()!.start();
   }
   hash(file: FileHandle, request: HashRequest, options: HashOptions = {}): Promise<HashResult> {
     if (!file || typeof file !== 'object' || typeof file.close !== 'function' || !Number.isInteger(file.fd)) return Promise.reject(new HashPoolError('HASH_BAD_INPUT'));
@@ -101,6 +145,11 @@ export class HashPool {
       || (options.expectedIdentity !== undefined && !identity(options.expectedIdentity))
       || (options.signal !== undefined && !(options.signal instanceof AbortSignal))) return this.rejectOwned(file, 'HASH_BAD_INPUT');
     if (options.signal?.aborted) return this.rejectOwned(file, 'HASH_ABORTED');
+    const captured = { ...request }, expectedIdentity = options.expectedIdentity ? { ...options.expectedIdentity } : undefined;
+    return this.runBounded(signal => this.hashOwned(file, captured, { signal, ...(expectedIdentity ? { expectedIdentity } : {}) }),
+      options.signal ? { signal: options.signal } : {}).catch(async error => { if (file.fd >= 0) await file.close().catch(() => {}); throw error; });
+  }
+  private hashOwned(file: FileHandle, request: HashRequest, options: HashOptions): Promise<HashResult> {
     const available = this.slots.size < this.workers || [...this.slots].some(slot => !slot.retiring && !slot.job);
     if (this.jobs.size >= this.workers + this.maxQueued || (!available && this.queue.length >= this.maxQueued)) return this.rejectOwned(file, 'HASH_QUEUE_FULL');
     if (this.nextId >= Number.MAX_SAFE_INTEGER) return this.rejectOwned(file, 'HASH_BAD_INPUT');
@@ -230,6 +279,8 @@ export class HashPool {
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closing = true;
+    const scans = [...this.scans];
+    for (const scan of scans) scan.cancel('HASH_CLOSED');
     for (const job of [...this.jobs]) this.cancel(job, 'HASH_CLOSED');
     const slots = [...this.slots];
     for (const slot of slots) if (!slot.job) this.retire(slot, 'HASH_CLOSED');
@@ -237,7 +288,7 @@ export class HashPool {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         await Promise.race([
-          (async () => { await Promise.all(slots.map(slot => slot.exited)); while (this.cleanups.size) await Promise.all([...this.cleanups]); })(),
+          (async () => { await Promise.all([...slots.map(slot => slot.exited), ...scans.map(scan => scan.done)]); while (this.cleanups.size) await Promise.all([...this.cleanups]); })(),
           new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new HashPoolError('HASH_CLOSE_TIMEOUT')), 5_000); }),
         ]);
       } finally { if (timer) clearTimeout(timer); }

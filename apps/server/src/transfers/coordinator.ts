@@ -1,15 +1,17 @@
 import { randomUUID } from 'node:crypto';
 import { statfs } from 'node:fs/promises';
+import type { FileHandle } from 'node:fs/promises';
 import { DatabaseClient } from '../db/client.js';
-import { DatabaseError, type TaskLeaseActor, type TaskRecoveryRecord, type UploadCommitIntent } from '../db/types.js';
+import { DatabaseError, type TaskActor, type TaskLeaseActor, type TaskRecoveryRecord, type TaskResetCommitResult, type UploadCommitIntent } from '../db/types.js';
 import { CreditLedger } from '../../../../packages/domain/src/credits.js';
 import { MessageType, ProtocolError, createSuccessMetadata, validateG2Event, validateG2Request, validateResumeRequest,
   type Frame, type PauseRequestMetadata, type TaskSnapshot, type UploadBeginRequestMetadata } from '../../../../packages/protocol/src/index.js';
-import { ServerFiles, StorageError } from '../../../../packages/storage/src/server-files.js';
+import { ServerFiles, StorageError, type StagingResetResult } from '../../../../packages/storage/src/server-files.js';
 import { HashPool } from '../../../../packages/storage/src/hash-pool.js';
 import { UploadWriter } from './upload-writer.js';
 import { DownloadCoordinator } from './downloads.js';
 import { StartupRecovery } from './recovery.js';
+import { ResumeCoordinator } from './resume.js';
 import { bytes, codeOf, disconnectCode, interruption, uncertain, idOf, leaseKey, terminal, transferError, type TransferPeer } from './common.js';
 export type { TransferPeer } from './common.js';
 export { transferError } from './common.js';
@@ -32,6 +34,7 @@ export class TransferCoordinator {
   private readonly preparingUploads = new Set<string>();
   private readonly credit: CreditLedger;
   private readonly downloads: DownloadCoordinator;
+  private readonly resumes: ResumeCoordinator;
   private readonly retired = new Map<string, RetiredUpload>();
   private readonly pending = new Set<Promise<void>>();
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -47,6 +50,16 @@ export class TransferCoordinator {
     this.credit = new CreditLedger({ activeTasks: db.resources.maxActiveTasks,
       userTasks: Math.min(db.resources.maxActiveTasks, db.resources.maxUserActiveTasks) });
     this.downloads = new DownloadCoordinator({ database: db, files, hashes, credit: this.credit, log, enableResume });
+    this.resumes = new ResumeCoordinator(db, files, hashes, {
+      handoff: (actor, task) => this.handoff(actor, task),
+      reserve: actor => { const id = randomUUID(); this.credit.admit(id, actor.connectionId, actor.userId); return id; },
+      release: id => this.credit.remove(id),
+      install: (peer, actor, result, state, creditId) => this.installResume(peer, actor, result, state, creditId),
+      installed: (peer, result) => result.task.direction === 'download' ? this.downloads.resumeInstalled(peer, result)
+        : this.uploads.get(result.task.transferId)?.actor.connectionId === peer.connectionId
+          && this.uploads.get(result.task.transferId)?.actor.leaseEpoch === result.lease?.leaseEpoch,
+      announce: (peer, result, response) => this.announceResume(peer, result, response),
+    }, log);
   }
 
   static async open(options: { database: DatabaseClient; dataDir: string; hashWorkerUrl?: URL; enableResume?: boolean; log?(event: string, code: string): void }): Promise<TransferCoordinator> {
@@ -63,12 +76,12 @@ export class TransferCoordinator {
   }
 
   handles(type: MessageType): boolean {
-    if (type === MessageType.PAUSE) return this.enableResume;
+    if (type === MessageType.PAUSE || type === MessageType.RESUME) return this.enableResume;
     return [MessageType.UPLOAD_BEGIN, MessageType.DOWNLOAD_BEGIN, MessageType.RECEIPT, MessageType.FINISH,
       MessageType.TASK_STATUS, MessageType.TASK_LIST, MessageType.CANCEL].some(value => value === type);
   }
   stats() { const downloads = this.downloads.stats(); return { ...this.credit.stats(), uploads: this.uploads.size,
-    downloads: downloads.downloads, pending: this.pending.size + downloads.pending }; }
+    downloads: downloads.downloads, pending: this.pending.size + downloads.pending + this.resumes.stats().pending }; }
   private actor(peer: TransferPeer) {
     const principal = peer.principal();
     if (!principal || peer.wire.signal.aborted || this.closing) throw new DatabaseError('AUTH_REQUIRED');
@@ -81,12 +94,12 @@ export class TransferCoordinator {
     return job;
   }
   private async handleRequest(peer: TransferPeer, frame: Frame): Promise<void> {
-    if (frame.header.type === MessageType.PAUSE) {
+    if (frame.header.type === MessageType.PAUSE || frame.header.type === MessageType.RESUME) {
       const message = validateResumeRequest(frame, 'client');
       try {
         this.actor(peer);
         if (!this.enableResume || peer.resume !== true) throw new DatabaseError('UNSUPPORTED_OPERATION');
-        if (message.type !== MessageType.PAUSE) throw new DatabaseError('BAD_STATE');
+        if (message.type === MessageType.RESUME) { await this.resumes.request(peer, frame, message.metadata); return; }
         if (this.downloads.owns(idOf(frame))) await this.downloads.pause(peer, frame, message.metadata);
         else {
           const upload = this.uploads.get(idOf(frame));
@@ -221,26 +234,7 @@ export class TransferCoordinator {
       this.actor(peer);
       const ready = await this.db.call('tasks.ready', { ...actor, transferId: task.transferId }); task = ready.task;
       const leaseActor = { ...actor, transferId: task.transferId, leaseEpoch: ready.lease.leaseEpoch };
-      const current: Upload = { peer, actor: leaseActor, task, writer: null!, creditId, admitted: true, resumable, interrupted: false, pausing: false, pausePromise: null, controller: new AbortController(),
-        durable: 0, limit: 0, lastProgressAt: performance.now(), stopping: false, publishing: null, retiring: null, released: null, terminalDecision: null, announced: false, drainingOffset: null, intent: null,
-        disconnect: () => { void this.fail(current, disconnectCode(peer)).catch(error => this.log('TRANSFER_FAILED', codeOf(error))); } };
-      current.writer = new UploadWriter(file, Number(task.size), {
-        checkpoint: async point => {
-          this.remember(current, await this.db.call('tasks.checkpoint', { ...current.actor, durableOffset: String(point.durableOffset), durablePrefixSha256: point.durablePrefixSha256 }));
-        },
-        committed: async point => {
-          if (current.stopping || this.uploads.get(task.transferId) !== current) return;
-          if (current.admitted) this.credit.release(current.creditId, point.durableOffset - current.durable);
-          current.durable = point.durableOffset; current.lastProgressAt = performance.now();
-          if (current.pausing || peer.wire.signal.aborted) return; // The PAUSE response carries the final durable point.
-          await peer.wire.event(MessageType.CHECKPOINT, { leaseEpoch: current.actor.leaseEpoch, durablePrefixSha256: point.durablePrefixSha256 },
-            { transferId: bytes(task.transferId), offset: BigInt(point.durableOffset) });
-          if (!current.pausing && !current.writer.snapshot().sealed) await this.grant(current);
-        },
-        failed: error => { queueMicrotask(() => {
-          if (!current.stopping && !current.pausing && !terminal(current.task)) void this.fail(current, codeOf(error)).catch(failure => this.log('TRANSFER_FAILED', codeOf(failure)));
-        }); },
-      });
+      const current = this.createUpload(peer, leaseActor, task, file, creditId, resumable);
       file = null; upload = current; this.uploads.set(task.transferId, current);
       peer.wire.signal.addEventListener('abort', current.disconnect, { once: true });
       this.actor(peer);
@@ -280,6 +274,83 @@ export class TransferCoordinator {
       }
       if (!upload?.announced) throw error;
     } finally { this.preparingUploads.delete(task.transferId); }
+  }
+
+  private createUpload(peer: TransferPeer, actor: TaskLeaseActor, task: TaskSnapshot, file: FileHandle,
+    creditId: string, resumable: boolean, initial?: StagingResetResult): Upload {
+    const offset = initial?.offset ?? 0;
+    const current: Upload = { peer, actor, task, writer: null!, creditId, admitted: true, resumable,
+      interrupted: false, pausing: false, pausePromise: null, controller: new AbortController(),
+      durable: offset, limit: offset, lastProgressAt: performance.now(), stopping: false, publishing: null, retiring: null,
+      released: null, terminalDecision: null, announced: false, drainingOffset: null, intent: null,
+      disconnect: () => { void this.fail(current, disconnectCode(peer)).catch(error => this.log('TRANSFER_FAILED', codeOf(error))); } };
+    current.writer = new UploadWriter(file, Number(task.size), {
+      ...(initial ? { initial: { durableOffset: offset, durablePrefixSha256: initial.sha256, hash: initial.hash } } : {}),
+      checkpoint: async point => {
+        this.remember(current, await this.db.call('tasks.checkpoint', { ...current.actor, durableOffset: String(point.durableOffset), durablePrefixSha256: point.durablePrefixSha256 }));
+      },
+      committed: async point => {
+        if (current.stopping || this.uploads.get(task.transferId) !== current) return;
+        if (current.admitted) this.credit.release(current.creditId, point.durableOffset - current.durable);
+        current.durable = point.durableOffset; current.lastProgressAt = performance.now();
+        if (current.pausing || peer.wire.signal.aborted) return;
+        try {
+          await peer.wire.event(MessageType.CHECKPOINT, { leaseEpoch: current.actor.leaseEpoch, durablePrefixSha256: point.durablePrefixSha256 },
+            { transferId: bytes(task.transferId), offset: BigInt(point.durableOffset) });
+          if (!current.pausing && !current.writer.snapshot().sealed) await this.grant(current);
+        } catch (error) {
+          const code = codeOf(error) === 'AUTH_REQUIRED' && peer.wire.signal.aborted ? disconnectCode(peer) : codeOf(error);
+          if (!current.resumable || !interruption(code)) throw error;
+          // Durability succeeded. A lost ACK must not fault the writer lane that
+          // the interruption barrier is draining. Never await that barrier here.
+          queueMicrotask(() => {
+            if (!current.stopping && !current.pausing && !terminal(current.task)) {
+              void this.fail(current, code).catch(failure => this.log('TRANSFER_FAILED', codeOf(failure)));
+            }
+          });
+        }
+      },
+      failed: error => { queueMicrotask(() => {
+        if (!current.stopping && !current.pausing && !terminal(current.task)) void this.fail(current, codeOf(error)).catch(failure => this.log('TRANSFER_FAILED', codeOf(failure)));
+      }); },
+    });
+    return current;
+  }
+  private async handoff(actor: TaskActor, task: TaskSnapshot): Promise<void> {
+    if (task.direction === 'download') { await this.downloads.handoff(actor, task); return; }
+    if (this.preparingUploads.has(task.transferId)) throw new DatabaseError('RESUME_IN_PROGRESS');
+    const upload = this.uploads.get(task.transferId);
+    if (!upload) return;
+    if (!upload.resumable || upload.actor.userId !== actor.userId || upload.actor.expectedAuthVersion !== actor.expectedAuthVersion
+      || upload.actor.leaseEpoch !== task.leaseEpoch) throw new DatabaseError('STALE_LEASE');
+    if (upload.publishing) throw new DatabaseError('BAD_STATE');
+    // Online takeover drains already issued old credit without admitting it to
+    // the writer. Waiting here never holds a DB or writer lane.
+    upload.stopping = true;
+    await this.fail(upload, 'CONNECTION_CLOSED'); await upload.retiring; await upload.released;
+  }
+  private async installResume(peer: TransferPeer, actor: TaskActor, result: TaskResetCommitResult, state: StagingResetResult, creditId: string): Promise<void> {
+    if (result.task.direction === 'download') { await this.downloads.installResume(peer, actor, result, state, creditId); return; }
+    this.actor(peer);
+    if (!result.lease || this.uploads.has(result.task.transferId)) throw new DatabaseError('STALE_LEASE');
+    let upload: Upload | undefined;
+    try {
+      upload = this.createUpload(peer, { ...actor, transferId: result.task.transferId, leaseEpoch: result.lease.leaseEpoch },
+        result.task, state.file, creditId, true, state);
+      this.uploads.set(result.task.transferId, upload); peer.wire.signal.addEventListener('abort', upload.disconnect, { once: true });
+      this.remember(upload, await this.db.call('tasks.start', upload.actor)); this.actor(peer);
+    } catch (error) {
+      if (upload) await this.fail(upload, peer.wire.signal.aborted ? disconnectCode(peer) : this.closing ? 'SERVER_SHUTDOWN' : codeOf(error));
+      else this.credit.remove(creditId);
+      throw error;
+    }
+  }
+  private async announceResume(peer: TransferPeer, result: TaskResetCommitResult, response: Promise<void>): Promise<void> {
+    if (result.task.direction === 'download') { await this.downloads.announceResume(peer, result, response); return; }
+    const upload = this.uploads.get(result.task.transferId);
+    if (!upload || upload.announced || upload.actor.connectionId !== peer.connectionId || upload.actor.leaseEpoch !== result.lease?.leaseEpoch) { await response; return; }
+    upload.announced = true; await response;
+    if (!upload.stopping && !upload.pausing) await this.grant(upload);
   }
 
   private async grant(upload: Upload): Promise<void> {
@@ -543,7 +614,8 @@ export class TransferCoordinator {
       const page = await this.db.call('tasks.recovery', { limit: 20, ...(this.cleanupCursor ? { cursor: this.cleanupCursor } : {}) });
       this.cleanupCursor = page.nextCursor ?? undefined;
       for (const record of page.tasks) {
-        if (terminal(record.task) && record.cleanupPending && !this.uploads.has(record.task.transferId) && !this.preparingUploads.has(record.task.transferId)) {
+        if (terminal(record.task) && record.cleanupPending && !this.uploads.has(record.task.transferId)
+          && !this.preparingUploads.has(record.task.transferId) && !this.resumes.owns(record.task.transferId)) {
           try { await this.cleanup(record.task, record.commitIntent); }
           catch (error) { this.log('TRANSFER_CLEANUP_FAILED', codeOf(error)); }
         }
@@ -556,6 +628,7 @@ export class TransferCoordinator {
     this.drainPromise ??= (async () => {
       const uploads = Promise.allSettled([...this.uploads.values()].map(upload => this.fail(upload, 'SERVER_SHUTDOWN')));
       const downloads = this.downloads.drain();
+      await this.resumes.close();
       await this.maintenance;
       await Promise.allSettled([...this.pending]);
       await uploads;

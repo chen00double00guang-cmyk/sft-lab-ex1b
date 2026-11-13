@@ -329,6 +329,39 @@ export class ServerFiles {
     } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
   }
 
+  /** Reconstruct a live prefix hash on a fixed, read-only object. The caller
+   * supplies the shared preparation budget and an independently checked identity.
+   * No object bytes, timestamps or links are changed, including on failure.
+   */
+  async openObjectResumeState(objectId: string, options: { offset: number; expectedPrefixSha256: string;
+    expectedSize: number; expectedIdentity: FileIdentity; signal?: AbortSignal }): Promise<StagingResetResult> {
+    let file: FileHandle | undefined;
+    try {
+      uuid(objectId);
+      const { offset, expectedPrefixSha256, expectedSize, signal } = options;
+      const expectedIdentity = { ...options.expectedIdentity };
+      if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(expectedSize) || expectedSize < offset
+        || expectedSize > LIMITS.maxFileBytes || !/^[0-9a-f]{64}$/.test(expectedPrefixSha256)
+        || (signal !== undefined && !(signal instanceof AbortSignal))) throw new StorageError('STORAGE_BAD_INPUT');
+      aborted(signal); file = await this.openObject(objectId);
+      const owned = file;
+      const result = await this.inObjectDirectory(objectId, false, async directory => {
+        const path = join(directory.path, objectId), before = await checkFilePath(path, owned, directory.identity.dev);
+        const actual = identity(before);
+        if (actual.size !== expectedSize) throw new StorageError('STORAGE_SIZE_MISMATCH');
+        if (Object.keys(actual).some(key => actual[key as keyof FileIdentity] !== expectedIdentity[key as keyof FileIdentity])) {
+          throw new StorageError('STORAGE_CHANGED');
+        }
+        const rebuilt = await hashFileState(owned, { size: offset, ...(signal ? { signal } : {}) });
+        unchangedFile(before, await checkFilePath(path, owned, directory.identity.dev));
+        if (rebuilt.sha256 !== expectedPrefixSha256) throw new StorageError('STORAGE_HASH_MISMATCH');
+        aborted(signal);
+        return { file: owned, hash: rebuilt.hash, identity: actual, offset, sha256: rebuilt.sha256 };
+      });
+      aborted(signal); file = undefined; return result;
+    } catch (error) { await file?.close().catch(() => undefined); throw translate(error); }
+  }
+
   /** Only physical publication: visibility, permissions and idempotency belong to the DB coordinator. */
   async publish(transferId: string, objectId: string): Promise<void> {
     uuid(transferId); uuid(objectId);

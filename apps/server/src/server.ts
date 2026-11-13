@@ -15,6 +15,7 @@ interface Peer {
   id: string; raw: Socket; wire: WireConnection | null; hello: boolean;
   controller: AbortController; heartbeat: Heartbeat | null; requests: TokenBucket; flowEvents: TokenBucket;
   closed: Promise<void>;
+  resume: boolean;
   handshakeTimer: ReturnType<typeof setTimeout>;
 }
 export interface ServerOptions {
@@ -25,6 +26,8 @@ export interface ServerOptions {
   port?: number;
   dataDir?: string;
   hashWorkerUrl?: URL;
+  /** Staged rollout: production stays off until the desktop resume gate passes. */
+  enableResume?: boolean;
   log?: (entry: { event: string; code: string; connectionId?: string }) => void;
 }
 
@@ -77,6 +80,7 @@ export class SftServer {
     await this.options.database.call('health', {});
     if (this.options.dataDir) this.transfers = await TransferCoordinator.open({ database: this.options.database,
       dataDir: this.options.dataDir, ...(this.options.hashWorkerUrl ? { hashWorkerUrl: this.options.hashWorkerUrl } : {}),
+      enableResume: this.options.enableResume === true,
       log: (event, code) => this.log(event, code) });
     if (this.stopping) throw new Error('Server startup cancelled');
     await new Promise<void>((resolve, reject) => {
@@ -108,7 +112,7 @@ export class SftServer {
     const resources = this.options.database.resources;
     const peer: Peer = { id, raw, wire: null, hello: false, controller: new AbortController(), heartbeat: null,
       requests: new TokenBucket(resources.controlRequestRate, resources.controlRequestBurst),
-      flowEvents: new TokenBucket(resources.flowEventRate, resources.flowEventBurst), closed, handshakeTimer };
+      flowEvents: new TokenBucket(resources.flowEventRate, resources.flowEventBurst), closed, handshakeTimer, resume: false };
     this.peers.set(id, peer); this.socketKeys.set(key, id);
     raw.on('error', () => {});
     raw.once('close', () => {
@@ -138,7 +142,7 @@ export class SftServer {
         if ((frame.header.type === MessageType.CHECKPOINT || frame.header.type === MessageType.WINDOW)
           && !peer.flowEvents.take()) { peer.wire?.close('RATE_LIMITED'); return; }
         if (!peer.hello || !this.transfers || !peer.wire) throw new ProtocolError('BAD_FRAME', 'Unexpected client event');
-        return this.transfers.event({ connectionId: peer.id, wire: peer.wire, principal: () => this.auth.principal(peer.id) }, frame);
+        return this.transfers.event({ connectionId: peer.id, wire: peer.wire, principal: () => this.auth.principal(peer.id), resume: peer.resume }, frame);
       },
       onClose: code => { peer.heartbeat?.stop(); this.auth.disconnect(peer.id); peer.controller.abort(); peer.raw.destroy(); this.log('CONNECTION_CLOSED', code, peer.id); },
     });
@@ -152,7 +156,7 @@ export class SftServer {
     if (!peer.requests.take()) { await wire.respond(frame, this.error('RATE_LIMITED'), { type: MessageType.ERROR }); wire.close('RATE_LIMITED'); return; }
     if (frame.header.type === MessageType.LIST) { await this.listDirectory(peer, frame); return; }
     if (peer.hello && this.transfers?.handles(frame.header.type)) {
-      await this.transfers.request({ connectionId: peer.id, wire, principal: () => this.auth.principal(peer.id) }, frame); return;
+      await this.transfers.request({ connectionId: peer.id, wire, principal: () => this.auth.principal(peer.id), resume: peer.resume }, frame); return;
     }
     // Known future operations receive an explicit error, not a fabricated success.
     if (![MessageType.HELLO, MessageType.AUTH_PASSWORD, MessageType.PING, MessageType.LOGOUT].some(type => type === frame.header.type)) {
@@ -163,8 +167,9 @@ export class SftServer {
       if (message.type === MessageType.HELLO) {
         if (peer.hello) throw new AuthError('INVALID_INPUT');
         peer.hello = true;
+        peer.resume = this.options.enableResume === true && !!this.transfers && message.metadata.capabilities.includes('resume');
         await wire.respond(frame, { ...successMetadata('连接已建立。'), version: 1, connectionId: peer.id,
-          capabilities: ['password', 'directory_listing', ...(this.transfers ? ['file_transfer'] : [])],
+          capabilities: ['password', 'directory_listing', ...(this.transfers ? ['file_transfer'] : []), ...(peer.resume ? ['resume'] : [])],
           limits: { ...G1_DEFAULT_LIMITS, metadataBytes: this.options.database.resources.maxInboundMetadataBytes,
             payloadBytes: this.options.database.resources.maxPayloadBytes }, heartbeat: { ...G1_HEARTBEAT } });
         if (!wire.stats().closed) peer.heartbeat = new Heartbeat(wire, 'client');

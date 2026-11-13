@@ -88,6 +88,26 @@ test('invalid request and pre-aborted or closed admission consume and close the 
   await assert.rejects(pool.hash(closed.path, { mode: 'full' }), { code: 'HASH_BAD_INPUT' });
 });
 
+test('rolling scans share worker admission and retain permits until cancelled I/O drains', async () => {
+  const pool = poolFor({ workers: 1, maxQueued: 1 });
+  let release!: () => void, entered = false;
+  const drain = new Promise<void>(resolve => { release = resolve; }), controller = new AbortController();
+  const prefix = pool.runBounded(async signal => {
+    entered = true; await drain;
+    if (signal.aborted) throw new Error('drained');
+    return 1;
+  }, { signal: controller.signal }).then(() => 'unexpected', (error: { code: string }) => error.code);
+  assert(entered); const input = await source();
+  const hash = pool.hash(input.file, { mode: 'full' });
+  assert.deepEqual(pool.stats(), { active: 1, queued: 1, workers: 0, pending: 2, closing: false });
+  await assert.rejects(pool.runBounded(async () => 2), { code: 'HASH_QUEUE_FULL' });
+  controller.abort();
+  assert.equal(pool.stats().active, 1); assert.equal(pool.stats().queued, 1);
+  release(); assert.equal(await prefix, 'HASH_ABORTED');
+  assert.equal((await hash).sha256, digest(Buffer.from('content'))); assert.equal(input.file.fd, -1);
+  await pool.close(); assert.equal(pool.stats().pending, 0);
+});
+
 test('pool admits exactly two active and eight queued jobs; cancellation frees one bounded slot', async () => {
   const fixture = await fixtureWorker(frozenWorker);
   const pool = poolFor({ workerUrl: fixture.url, abortGraceMs: 30 });
