@@ -51,19 +51,28 @@ import {
   type SelectionScope,
   type TaskCommand,
   type SmokeBootstrap,
+  type AgentShutdownResult,
 } from "./shared.js";
 
 const APP_URL = "app://bundle/index.html";
 const APP_ORIGIN = "app://bundle";
 const outputDirectory = path.dirname(fileURLToPath(import.meta.url));
 const rendererDirectory = path.join(outputDirectory, "renderer");
-const runtimeSmoke = process.env.SFT_SMOKE === "1";
+const instanceSmoke = process.env.SFT_SMOKE === "g4-instance";
+const agentCrashSmoke = process.env.SFT_SMOKE === "g4-agent-crash";
+const runtimeSmoke = process.env.SFT_SMOKE === "1" || instanceSmoke || agentCrashSmoke;
 const loginSmoke = process.env.SFT_SMOKE === "g1";
 const directorySmoke = process.env.SFT_SMOKE === "g2-directory";
 const uploadSmoke = process.env.SFT_SMOKE === "g2-upload";
 const downloadSmoke = process.env.SFT_SMOKE === "g2-download";
 const sessionSmoke = loginSmoke || directorySmoke || uploadSmoke || downloadSmoke;
 const smokeMode = runtimeSmoke || sessionSmoke;
+app.setName("SFT 安全文件传输");
+const instanceLock = app.requestSingleInstanceLock();
+if (!instanceLock) {
+  if (smokeMode) process.stdout.write('SFT_SINGLE_INSTANCE {"result":"secondary-refused"}\n');
+  app.exit(0);
+}
 const smokeFlow = downloadSmoke ? "g2-download" : uploadSmoke ? "g2-upload" : directorySmoke ? "g2-directory" : "g1";
 const directorySmokeTracker = new DirectorySmokeTracker();
 const uploadSmokeTracker = new UploadSmokeTracker();
@@ -94,6 +103,7 @@ let shuttingDown = false;
 let shutdownComplete = false;
 let rendererReady = false;
 let smokeReported = false;
+let crashedAgentPid: number | null = null;
 let revision = 0;
 let dialogOpen = false;
 let exitCode = 0;
@@ -109,6 +119,7 @@ let currentSession = emptySession();
 let profileGrant: { profile: ClientProfile; summary: ProfileSummary } | null = null;
 const pendingRequests = new Map<string, { timer: ReturnType<typeof setTimeout>; resolve: (result: ActionResult) => void }>();
 const terminations = new Map<UtilityProcess, Promise<TerminationResult>>();
+const shutdownResults = new Map<UtilityProcess, AgentShutdownResult>();
 let smokeCredentialsIssued = false;
 let smokeVerifiedReload = false;
 let smokeExpected: Extract<SmokeBootstrap, { phase: "verify" }> | null = null;
@@ -173,16 +184,25 @@ function publishStatus(): void {
 
 function finishSmokeIfReady(): void {
   if (!runtimeSmoke || smokeReported || !rendererReady || agentRuntime.state !== "ready") return;
+  if (agentCrashSmoke) {
+    if (crashedAgentPid === null) {
+      if (!agent?.pid || agent.pid !== agentRuntime.pid) return;
+      crashedAgentPid = agent.pid;
+      process.stdout.write(`SFT_AGENT_CRASH ${JSON.stringify({ originalAgentPid: crashedAgentPid })}\n`);
+      process.kill(crashedAgentPid, "SIGKILL"); return;
+    }
+    if (agentRuntime.pid === crashedAgentPid || agentRuntime.restartCount < 1) return;
+  }
   smokeReported = true;
   if (smokeTimer) clearTimeout(smokeTimer);
   process.stdout.write(`SFT_SMOKE ${JSON.stringify({
-    result: "g0-runtime-ready",
+    result: instanceSmoke ? "single-instance-primary-ready" : agentCrashSmoke ? "g4-agent-restarted" : "g0-runtime-ready",
     rendererReady: true,
     connection: "not-connected",
     transfersStarted: 0,
     runtime: snapshot(),
   })}\n`);
-  app.quit();
+  if (!instanceSmoke) app.quit();
 }
 
 function failSmoke(code: string, detail?: ReturnType<UploadSmokeTracker["diagnostics"]> | ReturnType<DownloadSmokeTracker["diagnostics"]>): void {
@@ -371,8 +391,8 @@ function terminateAgent(child: UtilityProcess, reason: string, graceful = false)
     onExit: listener => { child.once("exit", listener); return () => child.removeListener("exit", listener); },
   }, {
     forceKill: pid => { process.kill(pid, "SIGKILL"); },
-    graceMs: graceful ? 7_000 : 1_000,
-    confirmMs: 2_000,
+    graceMs: graceful ? 9_250 : 1_000,
+    confirmMs: graceful ? 750 : 2_000,
   }).then(outcome => {
     terminations.delete(child);
     if (!outcome.exited) {
@@ -734,7 +754,13 @@ function startAgent(): void {
     if (agent === child && agentRuntime.state !== "ready") void terminateAgent(child, "STARTUP_TIMEOUT");
   }, 10_000);
   child.on("message", (message: unknown) => {
-    if (agent !== child || shuttingDown || terminations.has(child) || typeof message !== "object" || message === null) return;
+    if (agent !== child || typeof message !== "object" || message === null) return;
+    const stopped = message as Partial<AgentShutdownResult>;
+    if (stopped.version === 1 && stopped.type === "shutdown-result" && stopped.pid === child.pid && typeof stopped.saved === "boolean"
+      && (stopped.code === null || typeof stopped.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(stopped.code))) {
+      shutdownResults.set(child, stopped as AgentShutdownResult); return;
+    }
+    if (shuttingDown || terminations.has(child)) return;
     const reply = message as Partial<AgentReply>;
     if (reply.version === 1 && reply.type === "reply" && typeof reply.requestId === "string") {
       const pending = pendingRequests.get(reply.requestId);
@@ -779,6 +805,7 @@ function startAgent(): void {
     }
   });
   child.on("exit", () => {
+    if (!shuttingDown) shutdownResults.delete(child);
     if (agent !== child) return;
     agent = null;
     rejectPending("AGENT_UNAVAILABLE");
@@ -816,7 +843,11 @@ async function shutdownAndQuit(): Promise<void> {
   const child = agent;
   if (child) {
     const outcome = await terminateAgent(child, "APP_QUIT", true);
-    if (!outcome.exited) exitCode = 1;
+    const saved = shutdownResults.get(child); shutdownResults.delete(child);
+    if (!outcome.exited || outcome.forced || !saved?.saved) {
+      exitCode = 1;
+      process.stderr.write(`SFT_CHECKPOINT_SHUTDOWN ${JSON.stringify({ saved: false, code: saved?.code ?? "SAVE_UNCONFIRMED" })}\n`);
+    }
   }
   if (smokeFixtureDirectory) await rm(smokeFixtureDirectory, { recursive: true, force: true }).catch(() => { exitCode = 1; });
   shutdownComplete = true;
@@ -908,7 +939,10 @@ async function createWindow(): Promise<void> {
   await window.loadURL(APP_URL);
 }
 
-app.setName("SFT 安全文件传输");
+app.on("second-instance", () => {
+  if (instanceSmoke) { process.stdout.write('SFT_SINGLE_INSTANCE {"result":"primary-received-secondary"}\n'); app.quit(); return; }
+  if (window && !window.isDestroyed()) { if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
+});
 app.on("before-quit", (event) => {
   if (shutdownComplete) return;
   event.preventDefault();
@@ -919,6 +953,7 @@ process.on("SIGINT", () => app.quit());
 process.on("SIGTERM", () => app.quit());
 
 void app.whenReady().then(async () => {
+  if (!instanceLock) return;
   await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
   taskIndexRoot = path.join(await realpath(app.getPath("userData")), "sft-task-state");
   Menu.setApplicationMenu(Menu.buildFromTemplate([

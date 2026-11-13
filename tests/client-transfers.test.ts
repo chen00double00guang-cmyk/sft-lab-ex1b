@@ -202,6 +202,58 @@ async function input(bytes = Buffer.from('upload content')) {
 }
 function upload(fixture: Fixture, source: SourceFile): UploadHandle { return fixture.client.upload(source, dirId, 'content.bin', { hashPool }); }
 
+test('upload persists its normalized hashed request before BEGIN and binding before coalesced WINDOW can send DATA', async () => {
+  const fixture = new Fixture({ coalescedBegin: true }), { source, observations } = await input();
+  let prepared = false, bound = false, releasePrepared!: () => void, releaseBinding!: () => void;
+  const preparedGate = new Promise<void>(resolve => { releasePrepared = resolve; });
+  const bindingGate = new Promise<void>(resolve => { releaseBinding = resolve; });
+  const handle = fixture.client.upload(source, dirId, 'e\u0301.bin', { hashPool,
+    onPrepared: async request => {
+      assert.equal(request.clientOperationId, handle.clientOperationId); assert.equal(request.name, 'é.bin');
+      assert.equal(request.sha256, digest(Buffer.from('upload content'))); assert.equal(request.size, String(source.size));
+      assert(Object.isFrozen(request)); prepared = true; await preparedGate;
+    },
+    onBinding: async task => { assert.equal(task.name, 'é.bin'); assert(Object.isFrozen(task)); bound = true; await bindingGate; },
+  });
+  try {
+    await until(() => prepared); assert.deepEqual(fixture.requests, []); assert.equal(observations.reads, 0);
+    releasePrepared(); await until(() => bound); await delay(20);
+    assert.deepEqual(fixture.requests, [MessageType.UPLOAD_BEGIN]); assert.equal(observations.reads, 0); assert.equal(fixture.offsets.length, 0);
+    releaseBinding(); assert.equal((await handle.done).state, 'COMPLETED'); assert(fixture.offsets.length > 0);
+  } finally { releasePrepared(); releaseBinding(); }
+});
+
+test('upload preparation persistence failure sends no BEGIN and closes the owned source', async () => {
+  const fixture = new Fixture(), { source, observations } = await input();
+  const handle = fixture.client.upload(source, dirId, 'content.bin', { hashPool,
+    onPrepared: async () => { throw Object.assign(new Error('disk failure'), { code: 'TASK_INDEX_UNAVAILABLE' }); },
+  });
+  await assert.rejects(handle.done, { code: 'TASK_INDEX_UNAVAILABLE' });
+  assert.deepEqual(fixture.requests, []); assert.equal(observations.reads, 0); assert.equal(observations.closes, 1);
+});
+
+test('upload binding persistence failure cancels the known task without sending source DATA', async () => {
+  const fixture = new Fixture({ coalescedBegin: true }), { source, observations } = await input();
+  const handle = fixture.client.upload(source, dirId, 'content.bin', { hashPool,
+    onBinding: async () => { throw Object.assign(new Error('disk failure'), { code: 'TASK_INDEX_UNAVAILABLE' }); },
+  });
+  await assert.rejects(handle.done, { code: 'TASK_INDEX_UNAVAILABLE' });
+  assert.deepEqual(fixture.requests, [MessageType.UPLOAD_BEGIN, MessageType.CANCEL]);
+  assert.equal(fixture.first().state, 'CANCELLED'); assert.equal(fixture.offsets.length, 0); assert.equal(observations.reads, 0);
+});
+
+test('cancellation while staging is durable prevents BEGIN after staging finishes', async () => {
+  const fixture = new Fixture(), { source } = await input();
+  let staging = false, release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+  const handle = fixture.client.upload(source, dirId, 'content.bin', { hashPool,
+    onPrepared: async () => { staging = true; await gate; },
+  });
+  try { await until(() => staging); const cancelling = handle.cancel(); release();
+    assert.equal((await cancelling).phase, 'CANCELLED'); await assert.rejects(handle.done, { code: 'TRANSFER_CANCELLED' });
+    assert.deepEqual(fixture.requests, []);
+  } finally { release(); }
+});
+
 test('empty and binary uploads use real workers, bounded frames and authoritative completion', async () => {
   for (const size of [0, 2 * 1024 * 1024 + 117]) {
     let peakPrefixes = 0;

@@ -17,7 +17,7 @@ try {
   if (!indexRoot) throw Object.assign(new Error("Missing private task index"), { code: "TASK_INDEX_UNAVAILABLE" });
   downloadIndex = await DownloadTaskIndex.open(indexRoot);
 } catch (error) { downloadIndexCode = safeCode(error, "TASK_INDEX_UNAVAILABLE"); }
-const controller = new AgentSessionController(() => publishStatus(), { ...(downloadIndex ? { downloadIndex } : {}),
+const controller = new AgentSessionController(() => publishStatus(), { ...(downloadIndex ? { downloadIndex, uploadIndex: downloadIndex } : {}),
   ...(downloadIndexCode ? { downloadIndexCode } : {}) });
 
 function publishStatus(): void {
@@ -29,9 +29,17 @@ const statusTimer = setInterval(publishStatus, 2_000);
 async function shutdown(): Promise<void> {
   if (stopping) return;
   stopping = true; clearInterval(statusTimer);
-  const deadline = setTimeout(() => { controller.disconnect("APP_QUIT"); process.exit(0); }, 6_500);
-  try { await controller.logout(); } catch { /* A disconnected peer cannot acknowledge shutdown. */ }
-  finally { controller.disconnect("APP_QUIT"); await controller.close().catch(() => undefined); clearTimeout(deadline); process.exit(0); }
+  let result = { saved: false, code: "SAVE_UNCONFIRMED" as string | null };
+  const report = (): void => parentPort!.postMessage({ version: 1, type: "shutdown-result", pid: process.pid, ...result });
+  const deadline = setTimeout(() => {
+    result = { saved: false, code: "SAVE_TIMEOUT" }; report(); controller.disconnect("APP_QUIT"); process.exit(1);
+  }, 9_000);
+  try {
+    result = await controller.saveForExit();
+    try { await controller.logout(); } catch { /* Durable pauses remain valid if LOGOUT cannot be acknowledged. */ }
+    controller.disconnect("APP_QUIT"); await controller.close();
+  } catch (error) { result = { saved: false, code: safeCode(error, "SAVE_UNCONFIRMED") }; }
+  finally { clearTimeout(deadline); report(); process.exit(result.saved ? 0 : 1); }
 }
 async function request(command: AgentRequest): Promise<void> {
   if (stopping || !parentPort) return;

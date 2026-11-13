@@ -55,7 +55,7 @@ await fs.mkdir(join(root, '.runtime'), { recursive: true, mode: 0o700 });
 await fs.mkdir(join(root, 'docs/验收证据'), { recursive: true });
 const before = await snapshot();
 await fs.writeFile(join(root, `${prefix}-source.json`), `${JSON.stringify(before, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
-let passed = true, testOutput = '';
+let passed = true, testOutput = '', instanceOutput = '';
 try {
   for (const name of ['typecheck', 'lint', 'build']) {
     if (!(await run(name, 'npm', ['run', name])).ok) { passed = false; break; }
@@ -67,6 +67,10 @@ try {
   }
   if (passed) passed = (await run('preflight', 'npm', ['run', 'server:preflight'])).ok;
   if (passed) passed = (await run('desktop', 'npm', ['run', 'test:desktop'])).ok;
+  if (passed && stage === 'e01d3') {
+    const instance = await run('desktop-instance-agent', process.execPath, ['tools/verify-desktop-instance.mjs']);
+    passed = instance.ok; instanceOutput = instance.output;
+  }
 } catch (error) {
   passed = false; process.stderr.write(`${error.code ?? 'VERIFICATION_FAILED'}\n`);
 }
@@ -78,15 +82,32 @@ if (!sourceDigestUnchangedDuringRun) passed = false;
 const networkEvidence = [...testOutput.matchAll(/^# NETWORK_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const clientUploadEvidence = [...testOutput.matchAll(/^# CLIENT_UPLOAD_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const clientDownloadEvidence = [...testOutput.matchAll(/^# CLIENT_DOWNLOAD_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const desktopUploadEvidence = [...testOutput.matchAll(/^# DESKTOP_UPLOAD_INDEX_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const desktopDownloadEvidence = [...testOutput.matchAll(/^# DESKTOP_DOWNLOAD_INDEX_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const desktopProcessEvidence = [...testOutput.matchAll(/^# DESKTOP_PROCESS_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const desktopInstanceEvidence = [...instanceOutput.matchAll(/^DESKTOP_INSTANCE_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 if (stage === 'e01c3' && networkEvidence.length !== 6) passed = false;
 if (stage === 'e01d1' && clientUploadEvidence.length !== 5) passed = false;
 if (stage === 'e01d2' && (clientDownloadEvidence.length !== 7 || clientDownloadEvidence.some(value =>
   value.startOffset !== Math.min(value.localDurableOffset, value.remoteDurableOffset)
   || value.resumedDataBytes !== value.totalBytes - value.startOffset || value.state !== 'COMPLETED'))) passed = false;
-const evidence = { schemaVersion: 5, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+if (stage === 'e01d3') {
+  const boundaries = ['upload-stage', 'upload-bound', 'upload-data', 'download-stage', 'download-bound', 'download-checkpoint'];
+  if (desktopUploadEvidence.length !== 1 || desktopDownloadEvidence.length !== 1 || desktopProcessEvidence.length !== 6
+    || boundaries.some(boundary => desktopProcessEvidence.filter(value => value.boundary === boundary).length !== 1)
+    || [...desktopUploadEvidence, ...desktopDownloadEvidence, ...desktopProcessEvidence].some(value => value.state !== 'COMPLETED'
+      || value.resumedDataBytes !== value.totalBytes - value.durableOffset || !/^[a-f0-9]{64}$/.test(value.independentSha256))
+    || desktopProcessEvidence.some(value => !value.originalExitConfirmed || value.signal !== 'SIGKILL' || value.originalPid === value.recoveredPid)
+    || desktopProcessEvidence.find(value => value.boundary === 'upload-data')?.durableOffset <= 0
+    || desktopInstanceEvidence.length !== 1 || desktopInstanceEvidence[0]?.result !== 'passed') passed = false;
+}
+const evidence = { schemaVersion: 6, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
-  networkEvidence, clientUploadEvidence, clientDownloadEvidence, scope: stage === 'e01d2'
+  networkEvidence, clientUploadEvidence, clientDownloadEvidence, desktopUploadEvidence, desktopDownloadEvidence, desktopProcessEvidence, desktopInstanceEvidence,
+  scope: stage === 'e01d3'
+    ? 'Frozen regression of persistent desktop controllers, original-operation discovery, initialization intent, cancellation, checkpoint shutdown and real TLS resume. Six SIGKILL boundaries use separate Node business processes with the desktop controllers; actual Electron tests cover single-instance exclusion and idle utility-Agent SIGKILL/restart. Active Electron GUI business resume remains D4; production resume stays disabled.'
+    : stage === 'e01d2'
     ? 'Frozen regression of opt-in download pause, retained interruption, bounded data reset and receipt/publication recovery over real TLS, plus actual platform smoke. Persistent task discovery, Agent lifecycle and GUI resume acceptance remain D3/D4; production resume stays disabled.'
     : stage === 'e01d1'
     ? 'Frozen regression of opt-in SessionClient and upload engine resume over real TLS, plus actual platform smoke. Desktop download resume, persistent index wiring and GUI resume acceptance remain separate gates; production resume stays disabled.'

@@ -9,7 +9,7 @@ import type { FileIdentity } from "../../../packages/storage/src/server-files.js
 import { validDirectoryId, validUploadName } from "./shared.js";
 
 export interface DownloadIdentity { profileId: string; serverIdentity: string; userId: string }
-export type IndexedDownloadState = "STAGED" | "BOUND" | "LOCAL_COMMITTED" | "ACKNOWLEDGED" | "FAILED" | "CANCELLED" | "RECOVERY_REQUIRED";
+export type IndexedDownloadState = "STAGED" | "INITIALIZING" | "BOUND" | "PAUSED" | "INTERRUPTED" | "LOCAL_COMMITTED" | "ACKNOWLEDGED" | "FAILED" | "CANCELLED" | "RECOVERY_REQUIRED";
 export interface IndexedDownload extends DownloadIdentity {
   operationId: string; selection: DownloadSelection; file: TransferFile; binding: DownloadBinding | null;
   state: IndexedDownloadState; code: string | null; createdAtMs: number; updatedAtMs: number;
@@ -17,7 +17,7 @@ export interface IndexedDownload extends DownloadIdentity {
 export interface DownloadIndexPort {
   list(identity: DownloadIdentity): Promise<IndexedDownload[]>;
   stage(entry: IndexedDownload): Promise<void>;
-  bind(operationId: string, binding: DownloadBinding): Promise<void>;
+  bind(operationId: string, binding: DownloadBinding, state?: "BOUND" | "INITIALIZING"): Promise<void>;
   finish(operationId: string, state: IndexedDownloadState, code: string | null): Promise<void>;
   remove(operationId: string): Promise<void>;
   close(): Promise<void>;
@@ -72,7 +72,7 @@ export function validIndexedDownload(value: unknown): value is IndexedDownload {
   const entry = value as unknown as IndexedDownload, file = entry.file, selected = entry.selection;
   if (![entry.operationId, entry.profileId, entry.userId].every(uuid) || !digest(entry.serverIdentity)
     || !integer(entry.createdAtMs) || !integer(entry.updatedAtMs) || entry.updatedAtMs < entry.createdAtMs
-    || !["STAGED", "BOUND", "LOCAL_COMMITTED", "ACKNOWLEDGED", "FAILED", "CANCELLED", "RECOVERY_REQUIRED"].includes(entry.state)
+    || !["STAGED", "INITIALIZING", "BOUND", "PAUSED", "INTERRUPTED", "LOCAL_COMMITTED", "ACKNOWLEDGED", "FAILED", "CANCELLED", "RECOVERY_REQUIRED"].includes(entry.state)
     || entry.code !== null && !(typeof entry.code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(entry.code))) return false;
   if (!object(selected, ["destinationPath", "parentIdentity"]) || typeof selected.destinationPath !== "string"
     || selected.destinationPath.length > 4096 || selected.destinationPath.includes("\0") || !path.isAbsolute(selected.destinationPath)
@@ -272,11 +272,12 @@ export class DownloadTaskIndex implements TaskIndexPort {
       const next = new Map(this.entries); next.set(staged.operationId, { ...staged, direction: "download" }); await this.persist(next);
     });
   }
-  async bind(operationId: string, binding: DownloadBinding): Promise<void> {
+  async bind(operationId: string, binding: DownloadBinding, state: "BOUND" | "INITIALIZING" = "BOUND"): Promise<void> {
     const selectedBinding = structuredClone(binding);
     return this.run(async () => {
       const existing = this.entries.get(operationId); if (!existing || existing.direction !== "download" || existing.binding !== null) fail("TASK_INDEX_CONFLICT");
-      const entry = { ...existing, binding: selectedBinding, state: "BOUND" as const, updatedAtMs: Math.max(Date.now(), existing.updatedAtMs) };
+      if (!["BOUND", "INITIALIZING"].includes(state)) fail("TASK_INDEX_CONFLICT");
+      const entry = { ...existing, binding: selectedBinding, state, updatedAtMs: Math.max(Date.now(), existing.updatedAtMs) };
       if (!validStored(entry)) fail("TASK_INDEX_CONFLICT");
       const next = new Map(this.entries); next.set(operationId, entry); await this.persist(next);
     });

@@ -2,8 +2,9 @@ import { SessionClient, type SessionSnapshot, type TransferSession } from "../..
 import { TransferClient } from "../../../packages/client/src/transfers.js";
 import { DesktopUploadController } from "./upload-controller.js";
 import { DesktopDownloadController } from "./download-controller.js";
+import { saveCheckpoints, type CheckpointResult } from "./checkpoint-shutdown.js";
 import { HashPool } from "../../../packages/storage/src/hash-pool.js";
-import type { DownloadIdentity, DownloadIndexPort } from "./download-index.js";
+import type { DownloadIdentity, DownloadIndexPort, UploadIndexPort } from "./download-index.js";
 import type { ClientProfile } from "../../../packages/config/src/config.js";
 import { loadClientTrust, type ClientTrust, type VerifiedTlsConnectionOptions } from "../../../packages/security/src/tls.js";
 import type { ListRequestMetadata, ListResponseMetadata } from "../../../packages/protocol/src/index.js";
@@ -25,6 +26,8 @@ export interface ControllerOptions {
   setTimer?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
   downloadIndex?: DownloadIndexPort;
+  uploadIndex?: UploadIndexPort;
+  enableResume?: boolean;
   downloadIndexCode?: string;
 }
 const retryable = new Set(["ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EHOSTUNREACH",
@@ -62,25 +65,32 @@ export class AgentSessionController {
   private transfer: TransferClient | null = null;
   private hashPool: HashPool | null = null;
   private transferPublishTimer: ReturnType<typeof setTimeout> | null = null;
+  private stoppingTransfers = false;
+  private savePromise: Promise<CheckpointResult> | null = null;
 
   constructor(private readonly onState: (snapshot: DesktopSession) => void, private readonly options: ControllerOptions = {}) {
     this.now = options.now ?? Date.now; this.random = options.random ?? Math.random;
     this.setTimer = options.setTimer ?? setTimeout; this.clearTimer = options.clearTimer ?? clearTimeout;
     this.trust = options.loadTrust ?? loadClientTrust;
-    this.session = (options.createSession ?? (listener => new SessionClient(listener)))(snapshot => this.changed(snapshot));
+    this.session = (options.createSession ?? (listener => new SessionClient(listener, { enableResume: options.enableResume === true })))(snapshot => this.changed(snapshot));
     if (this.session.acquireTransferChannel && this.session.attachTransferHandler) {
       const transferSession: TransferSession = { acquireTransferChannel: this.session.acquireTransferChannel.bind(this.session),
         attachTransferHandler: this.session.attachTransferHandler.bind(this.session) };
       const hashPool = new HashPool(); this.hashPool = hashPool;
       this.uploads = new DesktopUploadController({ scope: () => this.uploadScope(), onChange: () => this.publishTransfers(),
-        hashPool: { hash: hashPool.hash.bind(hashPool), close: async () => undefined },
+        identity: () => this.downloadIdentity(), resumeEnabled: () => this.resumeEnabled(),
+        ...(options.uploadIndex ? { index: options.uploadIndex } : {}),
+        hashPool: { hash: hashPool.hash.bind(hashPool), runBounded: hashPool.runBounded.bind(hashPool), close: async () => undefined },
         createEngine: onProgress => {
           const transfer = new TransferClient(transferSession, { onProgress, onDownloadProgress: value => this.downloads?.progress(value) });
           this.transfer = transfer;
-          return { upload: transfer.upload.bind(transfer), close: async () => undefined };
+          return { upload: transfer.upload.bind(transfer), resumeUpload: transfer.resumeUpload.bind(transfer),
+            listTasks: transfer.listTasks.bind(transfer), taskStatus: transfer.taskStatus.bind(transfer),
+            cancelStoredTask: transfer.cancelStoredTask.bind(transfer), close: async () => undefined };
         } });
       if (options.downloadIndex) this.downloads = new DesktopDownloadController({ scope: () => this.uploadScope(),
         identity: () => this.downloadIdentity(), engine: this.transfer!, index: options.downloadIndex, hashPool,
+        resumeEnabled: () => this.resumeEnabled(),
         onChange: () => this.publishTransfers() });
     }
   }
@@ -88,7 +98,7 @@ export class AgentSessionController {
     const value = this.session.snapshot();
     return { ...value, state: this.connecting && value.state === "disconnected" ? "connecting" : value.state,
       code: this.code ?? value.code, retry: { ...this.retry }, requiresLoginAgain: this.requiresLoginAgain,
-      directory: structuredClone(this.directory), uploads: this.uploads?.snapshot() ?? [], uploadAvailable: this.uploads !== null,
+      directory: structuredClone(this.directory), uploads: this.uploads?.snapshot() ?? [], uploadAvailable: this.uploads?.available() ?? false,
       downloads: this.downloads?.snapshot() ?? [], downloadAvailable: this.downloads?.available() ?? false,
       downloadRecoveryCode: this.options.downloadIndexCode ?? this.downloads?.code() ?? null };
   }
@@ -101,11 +111,11 @@ export class AgentSessionController {
   private changed(value: SessionSnapshot): void {
     const key = value.state === "authenticated" && value.user && value.connectionId ? `${value.connectionId}:${value.user.userId}` : null;
     if (key !== this.directorySessionKey) {
-      this.resetDirectory(); this.uploads?.reset(); this.downloads?.reset(); this.directorySessionKey = key;
-      if (key) void this.downloads?.restore();
+      this.resetDirectory(); this.uploads?.reset(this.options.enableResume === true); this.downloads?.reset(this.options.enableResume === true); this.directorySessionKey = key;
+      if (key) { void this.uploads?.restore(); void this.downloads?.restore(); }
     }
     if (value.state === "authenticated") { this.loggedInBefore = true; this.requiresLoginAgain = false; }
-    if (value.state === "disconnected" && this.profile && !this.connecting) {
+    if (value.state === "disconnected" && this.profile && !this.connecting && !this.stoppingTransfers) {
       this.code = safeCode(value.code, "CONNECTION_CLOSED");
       if (retryable.has(this.code)) this.schedule();
     }
@@ -115,6 +125,10 @@ export class AgentSessionController {
     const session = this.session.snapshot();
     return this.profile && session.state === "authenticated" && session.user && session.connectionId
       ? { profileId: this.profile.id, connectionId: session.connectionId, userId: session.user.userId, agentPid: process.pid } : null;
+  }
+  private resumeEnabled(): boolean {
+    try { return this.options.enableResume === true && this.session.acquireTransferChannel?.().resume === true; }
+    catch { return false; }
   }
   private downloadIdentity(): DownloadIdentity | null {
     const scope = this.uploadScope();
@@ -130,12 +144,14 @@ export class AgentSessionController {
     if (queued >= 20) throw failure("TRANSFER_QUEUE_FULL");
   }
   acceptUpload(input: AuthorizedUpload): void {
+    if (this.stoppingTransfers) throw failure("APP_EXITING");
     if (!this.uploads) throw failure("UPLOAD_UNAVAILABLE");
     if (this.directory.state !== "ready" || this.directory.dirId !== input.dirId || !this.directory.actions.includes("WRITE")) throw failure("INVALID_UPLOAD");
     this.checkTransferQueue();
     this.uploads.accept(input);
   }
   acceptDownload(input: AuthorizedDownload): void {
+    if (this.stoppingTransfers) throw failure("APP_EXITING");
     if (!this.downloads) throw failure("DOWNLOAD_UNAVAILABLE");
     const entry = this.directory.entries.find(entry => entry.kind === "file" && entry.file.fileId === input?.file?.fileId);
     if (this.directory.state !== "ready" || entry?.kind !== "file" || !entry.actions.includes("READ")
@@ -152,10 +168,16 @@ export class AgentSessionController {
     this.uploads.command(command);
   }
   async close(): Promise<void> {
-    try { await this.transfer?.close(); await Promise.all([this.uploads?.close(), this.downloads?.close()]); }
+    try {
+      if (this.options.enableResume) {
+        this.session.disconnect("CONNECTION_CLOSED");
+        await Promise.all([this.uploads?.close(true), this.downloads?.close(true)]); await this.transfer?.close();
+      } else { await this.transfer?.close(); await Promise.all([this.uploads?.close(), this.downloads?.close()]); }
+    }
     finally {
       if (this.transferPublishTimer) clearTimeout(this.transferPublishTimer); this.transferPublishTimer = null;
       await this.hashPool?.close(); await this.options.downloadIndex?.close();
+      if (!Object.is(this.options.uploadIndex, this.options.downloadIndex)) await this.options.uploadIndex?.close();
     }
   }
   private resetDirectory(): void {
@@ -246,6 +268,7 @@ export class AgentSessionController {
     if (this.connecting || this.loginPending || this.session.snapshot().state !== "disconnected") throw failure("BAD_STATE");
     this.cancelTimer(); this.cancelRecovery(); this.resetDirectory(); this.generation += 1; this.profile = profile;
     this.retry = emptySession().retry; this.loggedInBefore = false; this.requiresLoginAgain = false;
+    this.stoppingTransfers = false; this.savePromise = null;
     await this.open(this.generation, false);
   }
   private async open(generation: number, automatic: boolean): Promise<void> {
@@ -310,17 +333,29 @@ export class AgentSessionController {
     finally { if (generation === this.generation) { this.loginPending = false; this.publish(); } }
   }
   disconnect(code = "USER_DISCONNECT"): void {
-    this.resetDirectory(); this.uploads?.reset(); this.downloads?.reset();
+    this.stoppingTransfers = true;
+    this.resetDirectory(); this.uploads?.reset(this.options.enableResume === true); this.downloads?.reset(this.options.enableResume === true);
     this.profile = null; this.generation += 1; this.cancelTimer(); this.cancelRecovery(); this.connecting = false; this.loginPending = false;
     this.retry = emptySession().retry; this.requiresLoginAgain = false; this.loggedInBefore = false; this.code = code;
-    this.session.disconnect(code); this.publish();
+    this.session.disconnect(this.options.enableResume === true ? "CONNECTION_CLOSED" : code); this.publish();
   }
   async logout(): Promise<void> {
-    this.resetDirectory(); this.uploads?.reset(); this.downloads?.reset(); this.publish();
+    if (this.options.enableResume) await this.saveForExit();
+    this.resetDirectory(); this.uploads?.reset(this.options.enableResume === true); this.downloads?.reset(this.options.enableResume === true); this.publish();
     this.profile = null; this.cancelTimer(); this.cancelRecovery(); this.retry = emptySession().retry;
     if (this.connecting || this.loginPending || this.session.snapshot().state === "disconnected") { this.disconnect("LOGOUT"); return; }
     const generation = this.generation;
     try { await this.session.logout(); }
     finally { if (generation === this.generation) this.disconnect("LOGOUT"); }
+  }
+  saveForExit(): Promise<CheckpointResult> {
+    if (this.savePromise) return this.savePromise;
+    this.stoppingTransfers = true; this.cancelTimer(); this.cancelRecovery();
+    this.savePromise = this.options.enableResume === true ? saveCheckpoints(async () => {
+      const outcomes = await Promise.allSettled([this.uploads?.quiesce(), this.downloads?.quiesce()]);
+      const failed = outcomes.find(result => result.status === "rejected");
+      if (failed?.status === "rejected") throw failed.reason;
+    }, () => this.session.disconnect("CONNECTION_CLOSED"), { timeoutMs: 8_500 }) : Promise.resolve({ saved: true, code: null });
+    return this.savePromise;
   }
 }

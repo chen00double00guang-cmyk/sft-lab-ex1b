@@ -88,7 +88,7 @@ export interface AuthorizedUpload {
 export interface UploadTaskView {
   operationId: string; transferId: string | null; direction: "upload"; name: string; dirId: string;
   phase: "QUEUED" | "OPENING" | "HASHING" | "PREPARING" | "TRANSFERRING" | "VERIFYING" | "COMMITTING"
-    | "PAUSING" | "PAUSED" | "INTERRUPTED" | "CANCELLING" | "COMPLETED" | "CANCELLED" | "FAILED";
+    | "PAUSING" | "PAUSED" | "INTERRUPTED" | "RECOVERY_REQUIRED" | "CANCELLING" | "COMPLETED" | "CANCELLED" | "FAILED" | "EXPIRED";
   sizeBytes: string; durableBytes: string; sentBytes: string; speedBytesPerSecond: number;
   code: string | null; commandCode: string | null; canCancel: boolean; canRefresh: boolean; refreshing: boolean;
 }
@@ -134,8 +134,9 @@ export type AgentRequest = { version: 1; type: "request"; requestId: string } & 
   | { operation: "task"; command: TaskCommand }
   | { operation: "logout" | "disconnect" });
 export type AgentReply = { version: 1; type: "reply"; requestId: string; result: ActionResult };
+export interface AgentShutdownResult { version: 1; type: "shutdown-result"; pid: number; saved: boolean; code: string | null }
 export type AgentCommand = AgentRequest | { version: 1; type: "probe" | "shutdown" };
-export type AgentMessage = AgentStatusMessage | AgentReply;
+export type AgentMessage = AgentStatusMessage | AgentReply | AgentShutdownResult;
 
 export function isAgentStatusMessage(value: unknown): value is AgentStatusMessage {
   if (typeof value !== "object" || value === null) return false;

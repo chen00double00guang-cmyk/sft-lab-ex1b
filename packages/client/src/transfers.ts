@@ -1,7 +1,7 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
 import { LIMITS } from '../../domain/src/limits.js';
 import { EMPTY_SHA256, MessageType, ProtocolError, normalizeName, parseTaskSnapshot, validateG2Event, validateG2Response, validateResumeResponse,
-  type Frame, type JsonObject, type G2Response, type ResumeResponse, type TransferLease, type TransferFile, type DownloadTaskSnapshot, type UploadTaskSnapshot } from '../../protocol/src/index.js';
+  type Frame, type JsonObject, type G2Response, type ResumeResponse, type TransferLease, type TransferFile, type TaskSnapshot, type DownloadTaskSnapshot, type UploadTaskSnapshot } from '../../protocol/src/index.js';
 import type { HashPool } from '../../storage/src/hash-pool.js';
 import type { SourceFile, DownloadBinding, DownloadSelection } from '../../storage/src/client-files.js';
 import type { RequestOptions } from '../../transport/src/connection.js';
@@ -41,6 +41,18 @@ export interface UploadRecovery {
   readonly serverIdentity: string;
   readonly task: UploadTaskSnapshot;
 }
+export interface UploadPrepared {
+  readonly clientOperationId: string; readonly dirId: string; readonly name: string;
+  readonly size: string; readonly sha256: string;
+}
+export interface UploadOptions {
+  readonly hashPool: OwnedHashPool; readonly clientOperationId?: string;
+  /** Persist the original request after hashing and before the first BEGIN. */
+  readonly onPrepared?: (request: Readonly<UploadPrepared>) => Promise<void>;
+  /** Persist the validated task after synchronous routing, before any DATA. */
+  readonly onBinding?: (task: Readonly<UploadTaskSnapshot>) => Promise<void>;
+}
+export type UploadResumeOptions = Omit<UploadOptions, 'clientOperationId' | 'onPrepared'> & { readonly resumeOperationId?: string };
 export interface TransferClientOptions {
   readonly onProgress?: (progress: UploadProgress) => void;
   readonly onDownloadProgress?: (progress: DownloadProgress) => void;
@@ -58,6 +70,7 @@ interface Job {
   wake: (() => void) | null; lastProgressAt: number; nextPollAt: number;
   statusPending: Promise<UploadTaskSnapshot> | null; active: boolean; settling: boolean; settled: boolean;
   recovery: UploadRecovery | null; resumeOperationId: string; pauseRequested: boolean; finishSent: boolean;
+  options: UploadOptions;
   done: Promise<UploadTaskSnapshot>; resolve(task: UploadTaskSnapshot): void; reject(error: ClientTransferError): void;
   onDisconnect(): void;
 }
@@ -125,19 +138,66 @@ export class TransferClient {
       prefixDigests: [...this.jobs.values()].reduce((sum, job) => sum + job.prefixes.size, 0), closed: this.closing };
   }
 
+  /** Bounded discovery on one authenticated generation; it never installs a DATA route. */
+  async listTasks(): Promise<TaskSnapshot[]> {
+    if (this.closing) problem('TRANSFER_CLOSED');
+    const channel = this.session.acquireTransferChannel(), tasks: TaskSnapshot[] = [], seen = new Set<string>(), cursors = new Set<string>();
+    let cursor: string | undefined;
+    try {
+      for (let page = 0; page < 50; page++) {
+        const response = validateG2Response(await channel.request(MessageType.TASK_LIST, { limit: 20, ...(cursor ? { cursor } : {}) }), 'server');
+        if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+        if (response.type !== MessageType.TASK_LIST || response.metadata.tasks.length > 20) invalid('Unexpected task list');
+        for (const task of response.metadata.tasks) {
+          if (seen.has(task.transferId)) invalid('Duplicate discovered task');
+          seen.add(task.transferId); tasks.push(task);
+        }
+        if (!response.metadata.nextCursor) return tasks;
+        cursor = response.metadata.nextCursor;
+        if (cursors.has(cursor)) invalid('Repeated task cursor');
+        cursors.add(cursor);
+      }
+      problem('TASK_LIST_LIMIT');
+    } catch (error) { if (error instanceof ProtocolError) channel.close('BAD_FRAME'); throw error; }
+  }
+  async taskStatus(transferId: string): Promise<TaskSnapshot> {
+    if (this.closing) problem('TRANSFER_CLOSED');
+    if (!identifier(transferId)) problem('TRANSFER_BAD_INPUT');
+    const channel = this.session.acquireTransferChannel();
+    try {
+      const response = validateG2Response(await channel.request(MessageType.TASK_STATUS, {}, { transferId: taskBytes(transferId) }), 'server');
+      if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+      if (response.type !== MessageType.TASK_STATUS || response.metadata.task.transferId !== transferId) invalid('Unexpected discovered task');
+      return response.metadata.task;
+    } catch (error) { if (error instanceof ProtocolError) channel.close('BAD_FRAME'); throw error; }
+  }
+  /** Explicit cancellation of a detached task; it never acquires a DATA lease. */
+  async cancelStoredTask(transferId: string): Promise<TaskSnapshot> {
+    if (this.closing) problem('TRANSFER_CLOSED');
+    if (!identifier(transferId)) problem('TRANSFER_BAD_INPUT');
+    const channel = this.session.acquireTransferChannel();
+    if (channel.resume !== true) problem('RESUME_DISABLED');
+    try {
+      const response = validateG2Response(await channel.request(MessageType.CANCEL, {}, { transferId: taskBytes(transferId) }), 'server');
+      if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+      if (response.type !== MessageType.CANCEL || response.metadata.task.transferId !== transferId) invalid('Unexpected stored cancellation');
+      return response.metadata.task;
+    } catch (error) { if (error instanceof ProtocolError) channel.close('BAD_FRAME'); throw error; }
+  }
+
   upload(source: SourceFile, dirId: string, name: string,
-    options: { hashPool: OwnedHashPool; clientOperationId?: string }): UploadHandle {
+    options: UploadOptions): UploadHandle {
     return this.admitUpload(source, dirId, name, options);
   }
   resumeUpload(source: SourceFile, recovery: UploadRecovery,
-    options: { hashPool: OwnedHashPool; resumeOperationId?: string }): UploadHandle {
+    options: UploadResumeOptions): UploadHandle {
     const task = parseTaskSnapshot(recovery?.task);
     if (task.direction !== 'upload' || !identifier(recovery.userId) || !/^[a-f0-9]{64}$/.test(recovery.serverIdentity)) problem('TRANSFER_BAD_INPUT');
     return this.admitUpload(source, task.dirId, task.name, { ...options, clientOperationId: task.clientOperationId,
       recovery: { userId: recovery.userId, serverIdentity: recovery.serverIdentity, task } });
   }
   private admitUpload(source: SourceFile, dirId: string, name: string,
-    options: { hashPool: OwnedHashPool; clientOperationId?: string; recovery?: UploadRecovery; resumeOperationId?: string }): UploadHandle {
+    options: UploadOptions & { recovery?: UploadRecovery; resumeOperationId?: string }): UploadHandle {
     if (this.closing) problem('TRANSFER_CLOSED');
     if (!source || typeof source.openReader !== 'function' || typeof source.close !== 'function'
       || !Number.isSafeInteger(source.size) || source.size < 0 || source.size > LIMITS.maxFileBytes
@@ -163,7 +223,7 @@ export class TransferClient {
       lastProgressAt: performance.now(), nextPollAt: performance.now() + this.pollMs,
       statusPending: null, active: false, settling: false, settled: false, done, resolve, reject,
       recovery: options.recovery ? structuredClone(options.recovery) : null, resumeOperationId: options.resumeOperationId ?? randomUUID(),
-      pauseRequested: false, finishSent: false,
+      pauseRequested: false, finishSent: false, options,
       onDisconnect: () => {
         const reason = safeError(channel.signal.reason);
         job.failure ??= new ClientTransferError(channel.resume === true && !interruption(reason.code) ? reason.code : 'CONNECTION_CLOSED');
@@ -191,6 +251,11 @@ export class TransferClient {
     if (this.closing) problem('TRANSFER_CLOSED');
     if (this.jobs.has(binding.clientOperationId)) problem('TRANSFER_DUPLICATE');
     return this.downloads.resume(selection, binding, options);
+  }
+  cancelStoredDownload(selection: DownloadSelection, binding: DownloadBinding, options: Omit<DownloadOptions, 'clientOperationId'>): DownloadHandle {
+    if (this.closing) problem('TRANSFER_CLOSED');
+    if (this.jobs.has(binding.clientOperationId)) problem('TRANSFER_DUPLICATE');
+    return this.downloads.cancelRecovery(selection, binding, options);
   }
   cancel(clientOperationId: string): Promise<UploadProgress | DownloadProgress> {
     const job = this.jobs.get(clientOperationId);
@@ -251,6 +316,9 @@ export class TransferClient {
       job.sha256 = hashed.sha256; job.phase = 'PREPARING'; job.lastProgressAt = performance.now(); this.publish(job);
       if (job.recovery) await this.resume(job);
       else {
+        await job.options.onPrepared?.(Object.freeze({ clientOperationId: job.operationId, dirId: job.dirId,
+          name: job.name, size: String(job.size), sha256: job.sha256 }));
+        this.check(job);
         await this.begin(job);
         while (!job.lease && !completed(job)) {
           this.check(job); await this.pollOrWait(job, job.lastProgressAt + this.progressTimeoutMs);
@@ -309,6 +377,7 @@ export class TransferClient {
     } });
     if (!response) invalid('Missing upload BEGIN response');
     if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+    await job.options.onBinding?.(Object.freeze(structuredClone(job.task!)));
     this.check(job);
   }
 
@@ -323,6 +392,7 @@ export class TransferClient {
     } });
     if (!snapshot) invalid('Missing recovery status');
     if (snapshot.type === MessageType.ERROR) throw new RemoteError(snapshot.metadata);
+    await job.options.onBinding?.(Object.freeze(structuredClone(job.task!)));
     this.check(job);
     if (completed(job)) return;
     const occupied = this.routes.get(expected.transferId);
@@ -357,6 +427,7 @@ export class TransferClient {
       } });
       if (!response) invalid('Missing upload recovery response');
       if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+      await job.options.onBinding?.(Object.freeze(structuredClone(job.task!)));
       this.check(job);
       if (!job.lease && !completed(job)) {
         if (['VERIFYING', 'COMMITTING'].includes(job.task!.state)) return;
