@@ -185,6 +185,30 @@ test('download maintenance keeps an active lease alive across transient database
 const pause = async (f: Awaited<ReturnType<typeof fixture>>, metadata: PauseRequestMetadata) => f.coordinator.pause(f.peer,
   frame(MessageType.PAUSE, metadata, f.value.task.transferId, FrameFlag.REQUEST, 4n), metadata);
 
+async function acknowledgeEof(f: Awaited<ReturnType<typeof fixture>>): Promise<void> {
+  await f.value.pumping;
+  const event = frame(MessageType.CHECKPOINT, { leaseEpoch: f.value.actor.leaseEpoch, durablePrefixSha256: hash(f.content) }, f.value.task.transferId);
+  await f.coordinator.event(f.peer, { ...event, header: { ...event.header, offset: BigInt(f.content.length) } });
+}
+
+test('P1 EOF socket success without a durable ACK remains resumable after disconnect', { timeout: 10_000 }, async t => {
+  const f = await fixture(t, true); await f.start(); await f.value.pumping;
+  assert.equal(f.data.reduce((size, frame) => size + frame.payload.length, 0), f.content.length);
+  assert.equal(f.finishes.length, 0); assert.equal((await f.read()).state, 'TRANSFERRING');
+  assert.equal((await f.read()).durableOffset, '0');
+  f.peer.principal = () => null; f.controller.abort(Object.assign(new Error('closed'), { code: 'SOCKET_CLOSED' }));
+  await f.coordinator.close();
+  assert.equal((await f.read()).state, 'INTERRUPTED'); assert.equal(f.credit.stats().activeTasks, 0);
+});
+
+test('P1 final durable ACK wakes EOF completion and releases outstanding DATA credit', { timeout: 10_000 }, async t => {
+  const f = await fixture(t, true); await f.start(); await f.value.pumping;
+  assert.equal(f.finishes.length, 0);
+  await acknowledgeEof(f); await f.finishEntered.promise;
+  assert.equal((await f.read()).state, 'AWAITING_RECEIPT'); assert.equal((await f.read()).durableOffset, String(f.content.length));
+  assert.equal(f.credit.stats().reservedBytes, 0); assert.equal(f.finishes.length, 1);
+});
+
 test('download PAUSE fences new DATA and waits for the actual pending DATA write before responding', { timeout: 10_000 }, async t => {
   const f = await fixture(t, true), entered = gate(), release = gate(), event = f.peer.wire.event.bind(f.peer.wire);
   f.peer.wire.event = async (...args: Parameters<WireConnection['event']>) => {
@@ -204,7 +228,7 @@ test('download PAUSE fences new DATA and waits for the actual pending DATA write
 });
 
 test('download rejects pause after AWAITING_RECEIPT without waiting for FINISH response', { timeout: 10_000 }, async t => {
-  const f = await fixture(t, true); await f.start(); await f.finishEntered.promise;
+  const f = await fixture(t, true); await f.start(); await acknowledgeEof(f); await f.finishEntered.promise;
   await assert.rejects(pause(f, { phase: 'request', leaseEpoch: f.value.actor.leaseEpoch }), { code: 'BAD_STATE' });
   assert.equal(f.finishResponses(), 0); assert.equal((await f.read()).state, 'AWAITING_RECEIPT');
 });
@@ -309,7 +333,7 @@ test('real WireConnection serializes pending DATA before PAUSING and frees its s
 });
 
 test('controlled download drain preserves receipt flow without waiting for the remote FINISH exchange', { timeout: 10_000 }, async t => {
-  const f = await fixture(t, true); await f.start(); await f.finishEntered.promise;
+  const f = await fixture(t, true); await f.start(); await acknowledgeEof(f); await f.finishEntered.promise;
   await f.coordinator.drain();
   assert.equal((await f.read()).state, 'AWAITING_RECEIPT'); assert.equal(f.finishResponses(), 0);
   assert.equal(f.credit.stats().activeTasks, 0); assert.equal(f.view.downloads.size, 0);

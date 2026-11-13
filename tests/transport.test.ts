@@ -89,6 +89,64 @@ function decodeWrites(socket: MemorySocket): Frame[] {
   return result;
 }
 
+function gate(): { promise: Promise<void>; release: () => void } {
+  let release!: () => void;
+  return { promise: new Promise<void>(resolve => { release = resolve; }), release: () => release() };
+}
+
+test('receive barrier captures active and queued task handlers before a response hook', { timeout: 3000 }, async () => {
+  const [a, b] = pair(), first = gate(), second = gate();
+  const task = new Uint8Array(16).fill(1); let calls = 0, settled = false;
+  const client = wire(a, 'client', { maxHandlers: 1, onEvent: async () => {
+    calls++; await (calls === 1 ? first.promise : second.promise);
+  } });
+  let barrier: Promise<void> | undefined;
+  const request = client.request(MessageType.PING, {}, { onResponse: () => {
+    barrier = client.receiveBarrier(task).then(() => { settled = true; });
+  } });
+  b.write(Buffer.concat([
+    serialized(MessageType.TASK_EVENT, FrameFlag.EVENT, 0n, {}, task),
+    serialized(MessageType.TASK_EVENT, FrameFlag.EVENT, 0n, {}, task),
+    serialized(MessageType.PING, FrameFlag.RESPONSE, 1n),
+  ]));
+  await request;
+  assert.equal(calls, 1); assert.equal(client.stats().queuedHandlers, 1); assert.equal(settled, false);
+  first.release(); await until(() => calls === 2); assert.equal(settled, false);
+  second.release(); await barrier; assert.equal(settled, true);
+});
+
+test('receive barrier excludes other tasks and frames parsed after capture', { timeout: 3000 }, async () => {
+  const [a, b] = pair(), first = gate(), other = gate(), later = gate();
+  const task = new Uint8Array(16).fill(1), foreign = new Uint8Array(16).fill(2); let calls = 0;
+  const client = wire(a, 'client', { onEvent: async frame => {
+    calls++; await (frame.header.transferId[0] === 2 ? other.promise : calls === 1 ? first.promise : later.promise);
+  } });
+  let barrier: Promise<void> | undefined;
+  const request = client.request(MessageType.PING, {}, { onResponse: () => { barrier = client.receiveBarrier(task); } });
+  b.write(Buffer.concat([
+    serialized(MessageType.TASK_EVENT, FrameFlag.EVENT, 0n, {}, task),
+    serialized(MessageType.TASK_EVENT, FrameFlag.EVENT, 0n, {}, foreign),
+    serialized(MessageType.PING, FrameFlag.RESPONSE, 1n),
+    serialized(MessageType.TASK_EVENT, FrameFlag.EVENT, 0n, {}, task),
+  ]));
+  await request; await until(() => calls === 3);
+  first.release(); await barrier;
+  assert.equal(client.stats().activeHandlers, 2);
+  other.release(); later.release(); await until(() => client.stats().activeHandlers === 0);
+});
+
+test('closing a wire rejects a captured receive barrier without waiting on abandoned handlers', { timeout: 3000 }, async () => {
+  const [a, b] = pair(), held = gate(), task = new Uint8Array(16).fill(1);
+  const client = wire(a, 'client', { maxHandlers: 1, onEvent: () => held.promise });
+  b.write(Buffer.concat([serialized(MessageType.TASK_EVENT, FrameFlag.EVENT, 0n, {}, task),
+    serialized(MessageType.TASK_EVENT, FrameFlag.EVENT, 0n, {}, task)]));
+  await until(() => client.stats().queuedHandlers === 1);
+  const rejected = assert.rejects(client.receiveBarrier(task), { code: 'BARRIER_CLOSED' });
+  client.close('BARRIER_CLOSED'); await rejected; held.release();
+  await assert.rejects(client.receiveBarrier(task), { code: 'BARRIER_CLOSED' });
+  assert.equal(client.stats().activeHandlers + client.stats().queuedHandlers, 0);
+});
+
 test('tightened inbound lengths reject an L+1 header before allocating or dispatching its absent body', async () => {
   for (const field of ['metadata', 'payload'] as const) {
     const [a, b] = pair(); let handled = 0;

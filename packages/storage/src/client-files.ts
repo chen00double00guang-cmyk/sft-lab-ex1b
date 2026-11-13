@@ -874,28 +874,47 @@ export class LocalDownload {
     if (!this.acceptingData && this.record.state !== 'LOCAL_COMMITTED') return Promise.reject(new LocalFileError(this.closing || this.closed ? 'LOCAL_CLOSED' : 'LOCAL_RECOVERY_REQUIRED'));
     const suppliedHasher = options.hash;
     if (suppliedHasher !== undefined && typeof suppliedHasher !== 'function') return Promise.reject(new LocalFileError('LOCAL_BAD_INPUT'));
-    return this.run(async () => {
-      if (this.record.state === 'LOCAL_COMMITTED') return proof(this.record)!;
-      if (this.record.state === 'CANCELLED') fail('LOCAL_CANCELLED');
-      if (this.faulted) fail('LOCAL_RECOVERY_REQUIRED');
-      this.ensureNotExpired();
-      if (this.record.receivedBytes !== this.record.binding.size) fail('LOCAL_SIZE_MISMATCH');
-      this.hasher = suppliedHasher ?? this.hasher;
-      const hasher = this.hasher;
-      if (this.record.state === 'COMMITTING' && await this.existingFinal()) return this.finishExisting(hasher);
-      const before = await this.checkedPart(true);
-      await this.verifyContent(before, hasher);
-      await this.part.sync(); unchanged(before, await this.checkedPart(true));
-      this.ensureNotExpired();
-      // Keep the in-memory terminal barrier and receipt even if intent fsync
-      // fails. A retry must never return to data reception or mint a new ID.
-      this.transitionUnpersisted = true; this.record.state = 'COMMITTING'; this.record.receiptId ??= randomUUID();
-      await this.persist({ ...this.record, durableOffset: this.record.binding.size,
-        durablePrefixSha256: this.record.binding.sha256 });
-      unchanged(before, await this.checkedPart(true));
-      this.ensureNotExpired();
-      return this.linkAndCommit(before);
-    });
+    return this.run(() => this.publishContent(suppliedHasher));
+  }
+
+  /** Publish complete recovered evidence only after the caller proves a current
+   * AWAITING_RECEIPT task and READ authorization. DATA admission stays closed.
+   */
+  publishRecovered(): Promise<ReceiptProof> {
+    if (this.publicationPending) return this.publicationPending;
+    if (this.persistenceFaulted || !this.recoveryInstance || this.resetRequested || this.acceptingData || this.publicationInstance
+      || !['RECEIVING', 'SUSPENDED'].includes(this.record.state) || this.record.resetIntent !== null
+      || this.record.durableOffset !== this.record.binding.size || this.record.durablePrefixSha256 !== this.record.binding.sha256) {
+      return Promise.reject(new LocalFileError('LOCAL_RECOVERY_REQUIRED'));
+    }
+    if (this.closing || this.closed) return Promise.reject(new LocalFileError('LOCAL_CLOSED'));
+    if (this.cancellationRequested) return Promise.reject(new LocalFileError('LOCAL_CANCELLED'));
+    this.publicationInstance = true;
+    this.publicationPending = this.run(() => this.publishContent()).then(receipt => Object.freeze(receipt));
+    return this.publicationPending;
+  }
+
+  private async publishContent(suppliedHasher?: LocalFileHasher): Promise<ReceiptProof> {
+    if (this.record.state === 'LOCAL_COMMITTED') return proof(this.record)!;
+    if (this.record.state === 'CANCELLED') fail('LOCAL_CANCELLED');
+    if (this.faulted) fail('LOCAL_RECOVERY_REQUIRED');
+    this.ensureNotExpired();
+    if (this.record.receivedBytes !== this.record.binding.size) fail('LOCAL_SIZE_MISMATCH');
+    this.hasher = suppliedHasher ?? this.hasher;
+    const hasher = this.hasher;
+    if (this.record.state === 'COMMITTING' && await this.existingFinal()) return this.finishExisting(hasher);
+    const before = await this.checkedPart(true);
+    await this.verifyContent(before, hasher);
+    await this.part.sync(); unchanged(before, await this.checkedPart(true));
+    this.ensureNotExpired();
+    // Keep the in-memory terminal barrier and receipt even if intent fsync
+    // fails. A retry must never return to data reception or mint a new ID.
+    this.transitionUnpersisted = true; this.record.state = 'COMMITTING'; this.record.receiptId ??= randomUUID();
+    await this.persist({ ...this.record, durableOffset: this.record.binding.size,
+      durablePrefixSha256: this.record.binding.sha256 });
+    unchanged(before, await this.checkedPart(true));
+    this.ensureNotExpired();
+    return this.linkAndCommit(before);
   }
 
   /** Complete the original publish intent, after the caller has checked the current remote task and READ authorization. */

@@ -77,12 +77,18 @@ const after = await snapshot(), sourceDigestUnchangedDuringRun = before.sha256 =
 if (!sourceDigestUnchangedDuringRun) passed = false;
 const networkEvidence = [...testOutput.matchAll(/^# NETWORK_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 const clientUploadEvidence = [...testOutput.matchAll(/^# CLIENT_UPLOAD_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
+const clientDownloadEvidence = [...testOutput.matchAll(/^# CLIENT_DOWNLOAD_RESUME_EVIDENCE (.+)$/gm)].map(match => JSON.parse(match[1]));
 if (stage === 'e01c3' && networkEvidence.length !== 6) passed = false;
 if (stage === 'e01d1' && clientUploadEvidence.length !== 5) passed = false;
-const evidence = { schemaVersion: 4, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
+if (stage === 'e01d2' && (clientDownloadEvidence.length !== 7 || clientDownloadEvidence.some(value =>
+  value.startOffset !== Math.min(value.localDurableOffset, value.remoteDurableOffset)
+  || value.resumedDataBytes !== value.totalBytes - value.startOffset || value.state !== 'COMPLETED'))) passed = false;
+const evidence = { schemaVersion: 5, stage, startedAt, finishedAt: new Date().toISOString(), environment: {
   node: process.version, platform: process.platform, architecture: process.arch }, checks, counts,
   source: { fileCount: before.fileCount, sha256: before.sha256, manifestPath: `${prefix}-source.json` }, sourceDigestUnchangedDuringRun,
-  networkEvidence, clientUploadEvidence, scope: stage === 'e01d1'
+  networkEvidence, clientUploadEvidence, clientDownloadEvidence, scope: stage === 'e01d2'
+    ? 'Frozen regression of opt-in download pause, retained interruption, bounded data reset and receipt/publication recovery over real TLS, plus actual platform smoke. Persistent task discovery, Agent lifecycle and GUI resume acceptance remain D3/D4; production resume stays disabled.'
+    : stage === 'e01d1'
     ? 'Frozen regression of opt-in SessionClient and upload engine resume over real TLS, plus actual platform smoke. Desktop download resume, persistent index wiring and GUI resume acceptance remain separate gates; production resume stays disabled.'
     : 'Frozen automated regression and actual platform smoke. Network resume is negotiated only in staged test servers; desktop resume and final operations acceptance remain separate gates.',
   status: passed ? 'passed' : 'failed' };

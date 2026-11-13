@@ -32,6 +32,8 @@ export interface AuthenticatedTransferChannel {
   request(type: TransferRequestType, metadata: JsonObject, options?: RequestOptions): Promise<Frame>;
   event(type: TransferEventType, metadata: JsonObject, options: FrameOptions & { payload?: Uint8Array }): Promise<void>;
   respond?(request: Frame, metadata: JsonObject, error?: boolean): Promise<void>;
+  /** Capture parsed task handlers at a control response boundary. */
+  receiveBarrier?(transferId: Uint8Array): Promise<void>;
   close(code: string): void;
 }
 export interface TransferSession {
@@ -248,6 +250,7 @@ export class SessionClient {
           return wire.respond(request, metadata, error ? { type: MessageType.ERROR } : {});
         } catch (failure) { return Promise.reject(failure); }
       },
+      receiveBarrier: async (transferId: Uint8Array) => { check(); await wire.receiveBarrier(transferId); check(); },
       close: (code: string) => { if (wire === this.wire && generation === this.generation) wire.close(code); },
     });
   }

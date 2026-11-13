@@ -202,6 +202,7 @@ async function downloadAction(command: DownloadCommand): Promise<void> {
 function downloadPhase(task: DownloadTaskView): string {
   if (task.localCommitted) return task.receiptAcknowledged ? "已保存 · 回执已确认" : "已保存 · 回执待确认";
   return { QUEUED: "等待处理", PREPARING: "检查下载条件", TRANSFERRING: "下载中", VERIFYING: "校验内容",
+    PAUSING: "正在保存断点", PAUSED: "已暂停", INTERRUPTED: "连接中断 · 断点已保存",
     COMMITTING: "保存文件", CANCELLING: "正在取消", LOCAL_COMMITTED: "本地已保存", COMPLETED: "下载成功",
     CANCELLED: "已取消", FAILED: "下载未完成", RECOVERY_REQUIRED: "待核实本地结果" }[task.phase];
 }

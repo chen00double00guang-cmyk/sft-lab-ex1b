@@ -51,6 +51,25 @@ function lease(local: LocalDownload, targetOffset: number, targetPrefixSha256: s
     targetOffset, targetPrefixSha256, createdAtMs: snapshot.createdAtMs!, expiresAtMs: snapshot.expiresAtMs };
 }
 
+test('complete recovered evidence can publish with DATA admission kept closed, while incomplete evidence is refused', async t => {
+  const f = await fixture(t);
+  for (const bytes of [Buffer.alloc(0), Buffer.alloc(65539, 0x48)]) {
+    const entry = await f.create(bytes);
+    await append(entry.local, bytes); await entry.local.suspend();
+    const recovered = f.keep(await LocalDownload.openRecovery(entry.selection, entry.binding));
+    await assert.rejects(recovered.publish(), { code: 'LOCAL_RECOVERY_REQUIRED' });
+    const publishing = recovered.publishRecovered(); assert.equal(recovered.publishRecovered(), publishing);
+    await assert.rejects(recovered.write(bytes.length, Buffer.from('x')), { code: 'LOCAL_RECOVERY_REQUIRED' });
+    const proof = await publishing; assert.equal(proof.sha256, digest(bytes));
+    assert.deepEqual(await fs.readFile(entry.selection.destinationPath), bytes);
+    assert.equal(recovered.snapshot().state, 'LOCAL_COMMITTED');
+  }
+  const entry = await f.create(Buffer.from('incomplete')); await entry.local.write(0, Buffer.from('in')); await entry.local.suspend();
+  const recovered = f.keep(await LocalDownload.openRecovery(entry.selection, entry.binding));
+  await assert.rejects(recovered.publishRecovered(), { code: 'LOCAL_RECOVERY_REQUIRED' });
+  await assert.rejects(fs.access(entry.selection.destinationPath));
+});
+
 test('suspend fences new admission immediately, drains copied FIFO DATA and persists its checkpoint before closing', { timeout: 10_000 }, async t => {
   const f = await fixture(t), bytes = Buffer.from('first and second'), entry = await f.create(bytes), part = internals(entry.local).part;
   const original = part.write.bind(part); let entered!: () => void, release!: () => void;

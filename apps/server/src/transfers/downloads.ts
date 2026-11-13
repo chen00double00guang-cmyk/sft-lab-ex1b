@@ -242,9 +242,11 @@ export class DownloadCoordinator {
     value.pumping = this.track(this.pump(value).finally(() => {
       value.pumping = null;
       if ((value.stopping && !value.interrupting) || value.task.state === 'AWAITING_RECEIPT') this.retire(value);
-      else if (!value.pausing && this.downloads.get(value.task.transferId) === value && value.sent < Number(value.task.size)
-        && value.sent + Math.min(this.chunkBytes, Number(value.task.size) - value.sent) <= value.limit
-        && value.admitted && this.credit.available(value.creditId) >= Math.min(this.chunkBytes, Number(value.task.size) - value.sent)) this.kick(value);
+      else if (!value.pausing && this.downloads.get(value.task.transferId) === value && value.admitted
+        && (value.sent === Number(value.task.size) && value.durable === value.sent
+          || value.sent < Number(value.task.size)
+          && value.sent + Math.min(this.chunkBytes, Number(value.task.size) - value.sent) <= value.limit
+          && this.credit.available(value.creditId) >= Math.min(this.chunkBytes, Number(value.task.size) - value.sent))) this.kick(value);
     }));
   }
   private async current(value: Download): Promise<void> {
@@ -284,7 +286,9 @@ export class DownloadCoordinator {
     } catch (error) { await this.stop(value, codeOf(error), value.peer.wire.signal.aborted); }
   }
   private async finish(value: Download): Promise<void> {
-    if (value.finishSent || value.stopping || value.pausing) return;
+    // P1 must remain recoverable until the client has persisted every byte.
+    // A successful socket write alone cannot establish AWAITING_RECEIPT.
+    if (value.finishSent || value.stopping || value.pausing || value.resumable && value.durable !== Number(value.task.size)) return;
     await this.current(value);
     if (value.hash.copy().digest('hex') !== value.task.sha256) throw new DatabaseError('HASH_MISMATCH');
     checkIdentity(await value.file!.stat({ bigint: true }), value.identity!);

@@ -2,14 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { basename, isAbsolute } from 'node:path';
 import { LIMITS } from '../../domain/src/limits.js';
 import { EMPTY_SHA256, MessageType, ProtocolError, createErrorMetadata, createSuccessMetadata, normalizeName,
-  validateG2Event, validateG2Request, validateG2Response, type DownloadTaskSnapshot, type Frame,
-  type G2Response, type ReceiptProof, type TransferFile, type TransferLease } from '../../protocol/src/index.js';
+  validateG2Event, validateG2Request, validateG2Response, validateResumeResponse, type DownloadTaskSnapshot, type Frame,
+  type G2Response, type JsonObject, type ResumeResponse, type ReceiptProof, type TransferFile, type TransferLease } from '../../protocol/src/index.js';
 import { LocalDownload, type DownloadBinding, type DownloadSelection, type LocalFileHasher } from '../../storage/src/client-files.js';
 import type { HashPool } from '../../storage/src/hash-pool.js';
-import { RemoteError, transferPayloadBytes, type AuthenticatedTransferChannel, type TransferSession } from './session.js';
+import type { RequestOptions } from '../../transport/src/connection.js';
+import { RemoteError, transferPayloadBytes, type AuthenticatedTransferChannel, type TransferSession, type TransferRequestType } from './session.js';
 
 export type DownloadPhase = 'QUEUED' | 'PREPARING' | 'TRANSFERRING' | 'VERIFYING' | 'COMMITTING'
-  | 'CANCELLING' | 'LOCAL_COMMITTED' | 'COMPLETED' | 'CANCELLED' | 'FAILED';
+  | 'PAUSING' | 'PAUSED' | 'INTERRUPTED' | 'CANCELLING' | 'LOCAL_COMMITTED' | 'COMPLETED' | 'CANCELLED' | 'FAILED';
 export interface DownloadProgress {
   readonly clientOperationId: string; readonly transferId: string | null; readonly phase: DownloadPhase;
   readonly name: string; readonly size: number; readonly receivedBytes: number; readonly durableOffset: number;
@@ -22,13 +23,17 @@ export interface DownloadResult {
 export interface DownloadHandle {
   readonly clientOperationId: string; readonly done: Promise<DownloadResult>;
   snapshot(): DownloadProgress; cancel(): Promise<DownloadProgress>; status(): Promise<DownloadTaskSnapshot>;
+  /** done rejects DOWNLOAD_PAUSED after a durable pause; it never fabricates a receipt. */
+  pause(): Promise<DownloadProgress>;
 }
 export interface DownloadOptions {
-  readonly hashPool: Pick<HashPool, 'hash'>; readonly profileId: string; readonly serverIdentity: string;
+  readonly hashPool: Pick<HashPool, 'hash'> & Partial<Pick<HashPool, 'runBounded'>>;
+  readonly profileId: string; readonly serverIdentity: string;
   readonly clientOperationId?: string;
   /** Persist the trusted selection/binding index before local files or receive credit exist. */
   readonly onBinding?: (binding: Readonly<DownloadBinding>) => Promise<void>;
 }
+export type DownloadResumeOptions = Omit<DownloadOptions, 'clientOperationId'> & { readonly resumeOperationId?: string };
 export interface DownloadManagerOptions {
   readonly onProgress?: (progress: DownloadProgress) => void;
   readonly pollMs: number; readonly progressTimeoutMs: number; readonly finalTimeoutMs: number;
@@ -43,6 +48,8 @@ interface Job {
   phase: DownloadPhase; code: string | null; received: number; written: number; durable: number; limit: number;
   receipt: ReceiptProof | null; acknowledged: boolean; finishSeen: boolean; publishing: boolean;
   failure: DownloadError | null; cancelRequested: boolean; remotePossible: boolean; preserveRemote: boolean;
+  pauseRequested: boolean; localSuspended: boolean;
+  resumeOperationId: string | null; localWritable: boolean; controller: AbortController;
   active: boolean; settling: boolean; settled: boolean; nextPollAt: number; lastProgressAt: number;
   writes: Set<Promise<unknown>>; writeTail: Promise<void>; checkpoint: Promise<void> | null; checkpointTimer: ReturnType<typeof setTimeout> | null;
   statusPending: Promise<DownloadTaskSnapshot> | null; wake: (() => void) | null;
@@ -53,6 +60,8 @@ interface Retired {
   connectionId: string; lease: TransferLease | null; file: TransferFile | null; receipt: ReceiptProof | null;
 }
 const terminal = (task: DownloadTaskSnapshot): boolean => ['COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED'].includes(task.state);
+const interruption = (code: string): boolean => ['CONNECTION_CLOSED', 'SOCKET_CLOSED', 'SOCKET_ERROR', 'PEER_ENDED',
+  'WRITE_FAILED', 'WRITE_TIMEOUT', 'READ_FAILED', 'HEARTBEAT_TIMEOUT', 'SERVER_SHUTDOWN', 'TRANSFER_STALLED', 'REQUEST_TIMEOUT'].includes(code);
 const uuid = (value: unknown): value is string => typeof value === 'string'
   && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value) && value !== '00000000-0000-0000-0000-000000000000';
 const hash = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
@@ -79,7 +88,7 @@ function sameFile(a: TransferFile, b: TransferFile): boolean {
     && a.name === b.name && a.size === b.size && a.sha256 === b.sha256 && a.committedAtMs === b.committedAtMs;
 }
 
-/** Internal download half of the sole TransferClient wire owner. No receive-data resume. */
+/** Internal download half of the sole TransferClient wire owner. */
 export class DownloadManager {
   private readonly jobs = new Map<string, Job>();
   private readonly routes = new Map<string, Job>();
@@ -97,13 +106,20 @@ export class DownloadManager {
     if (!fileValid(file)) fail('DOWNLOAD_BAD_INPUT');
     return this.admit(structuredClone(file), selection, options, null);
   }
-  recover(selection: DownloadSelection, binding: DownloadBinding, options: Omit<DownloadOptions, 'clientOperationId'>): DownloadHandle {
+  resume(selection: DownloadSelection, binding: DownloadBinding, options: DownloadResumeOptions): DownloadHandle {
+    const operationId = options.resumeOperationId ?? randomUUID();
+    if (!uuid(operationId) || typeof options.hashPool?.runBounded !== 'function') fail('DOWNLOAD_BAD_INPUT');
+    return this.recover(selection, binding, options, operationId);
+  }
+  recover(selection: DownloadSelection, binding: DownloadBinding, options: Omit<DownloadOptions, 'clientOperationId'>,
+    resumeOperationId: string | null = null): DownloadHandle {
     if (!binding || ![binding.profileId, binding.userId, binding.transferId, binding.clientOperationId, binding.objectId].every(uuid)
       || binding.profileId !== options.profileId || binding.serverIdentity !== options.serverIdentity || !hash(binding.sha256)
       || !Number.isSafeInteger(binding.size) || binding.size < 0 || binding.size > LIMITS.maxFileBytes) fail('DOWNLOAD_BAD_INPUT');
-    return this.admit(null, selection, { ...options, clientOperationId: binding.clientOperationId }, structuredClone(binding));
+    return this.admit(null, selection, { ...options, clientOperationId: binding.clientOperationId }, structuredClone(binding), resumeOperationId);
   }
-  private admit(file: TransferFile | null, selection: DownloadSelection, options: DownloadOptions, binding: DownloadBinding | null): DownloadHandle {
+  private admit(file: TransferFile | null, selection: DownloadSelection, options: DownloadOptions, binding: DownloadBinding | null,
+    resumeOperationId: string | null = null): DownloadHandle {
     if (this.closing) fail('TRANSFER_CLOSED');
     if (!selection || typeof selection.destinationPath !== 'string' || !isAbsolute(selection.destinationPath)
       || selection.destinationPath.includes('\0') || selection.destinationPath.length > 4096 || !selection.parentIdentity
@@ -116,6 +132,7 @@ export class DownloadManager {
     if (this.active + this.options.otherActive() >= 4 && this.queue.length + this.options.otherQueued() >= 20) fail('TRANSFER_QUEUE_FULL');
     const channel = this.session.acquireTransferChannel();
     if (channel.signal.aborted) fail('CONNECTION_CLOSED');
+    if (resumeOperationId && channel.resume !== true) fail('RESUME_DISABLED');
     if (!channel.respond) fail('DOWNLOAD_UNAVAILABLE');
     if (channel.serverIdentity !== options.serverIdentity) fail('DOWNLOAD_SCOPE');
     if (binding && binding.userId !== channel.userId) fail('DOWNLOAD_SCOPE');
@@ -125,17 +142,22 @@ export class DownloadManager {
       recovery: binding !== null, name: file?.name ?? basename(selection.destinationPath), size: file ? Number(file.size) : binding!.size,
       task: null, lease: null, local: null, phase: 'QUEUED', code: null, received: 0, written: 0, durable: 0, limit: 0,
       receipt: null, acknowledged: false, finishSeen: false, publishing: false, failure: null, cancelRequested: false,
+      pauseRequested: false, localSuspended: false,
+      resumeOperationId, localWritable: false, controller: new AbortController(),
       remotePossible: false, preserveRemote: binding !== null, active: false, settling: false, settled: false,
       nextPollAt: performance.now() + this.options.pollMs, lastProgressAt: performance.now(), writes: new Set(), writeTail: Promise.resolve(),
       checkpoint: null, checkpointTimer: null, statusPending: null, wake: null, done, resolve, reject,
       disconnect: () => {
-        if (!job.finishSeen && !job.receipt && !job.recovery) job.failure ??= new DownloadError('CONNECTION_CLOSED');
+        if (!job.finishSeen && !job.receipt && (!job.recovery || job.resumeOperationId)) {
+          const reason = safe(channel.signal.reason);
+          job.failure ??= new DownloadError(channel.resume === true && !interruption(reason.code) ? reason.code : 'CONNECTION_CLOSED');
+        }
         this.wake(job); if (!job.active) void this.settle(job, new DownloadError('CONNECTION_CLOSED'));
       } };
     channel.signal.addEventListener('abort', job.disconnect, { once: true });
     this.jobs.set(operationId, job); this.queue.push(job); this.publish(job); this.pump();
     return Object.freeze({ clientOperationId: operationId, done, snapshot: () => this.progress(job),
-      cancel: () => this.cancelJob(job), status: () => this.query(job) });
+      cancel: () => this.cancelJob(job), status: () => this.query(job), pause: () => this.pauseJob(job) });
   }
   pump(): void {
     while (!this.closing && this.active + this.options.otherActive() < 4 && this.queue.length) {
@@ -157,6 +179,13 @@ export class DownloadManager {
   }
   private publish(job: Job): void { try { this.options.onProgress?.(this.progress(job)); } catch { /* Observer isolation. */ } }
   private wake(job: Job): void { job.wake?.(); }
+  private sendRequest(job: Job, type: TransferRequestType, metadata: JsonObject,
+    options: RequestOptions = {}): Promise<Frame> {
+    const onResponse = options.onResponse;
+    return job.channel.request(type, metadata, { ...options, ...(onResponse ? { onResponse: frame => {
+      try { onResponse(frame); } catch (error) { job.failure ??= safe(error); throw error; }
+    } } : {}) });
+  }
   private wait(job: Job, ms: number): Promise<void> {
     return new Promise(resolve => {
       const done = (): void => { clearTimeout(timer); if (job.wake === done) job.wake = null; resolve(); };
@@ -192,7 +221,9 @@ export class DownloadManager {
     let failure: DownloadError | undefined;
     try {
       this.check(job); job.phase = 'PREPARING'; this.publish(job);
-      if (job.recovery) await this.prepareRecovery(job);
+      if (job.recovery) {
+        if (job.resumeOperationId) await this.prepareResume(job); else await this.prepareRecovery(job);
+      }
       else {
         await this.begin(job);
         while (!job.lease) {
@@ -204,28 +235,45 @@ export class DownloadManager {
           transferId: job.task!.transferId, clientOperationId: job.operationId, objectId: job.file!.objectId,
           version: job.file!.version, size: job.size, sha256: job.file!.sha256 };
         await job.options.onBinding?.(Object.freeze({ ...job.binding })); this.check(job);
-        job.local = await LocalDownload.create({ ...job.selection, binding: job.binding, hash: this.hasher(job) });
+        job.local = await LocalDownload.create({ ...job.selection, binding: job.binding, hash: this.hasher(job),
+          ...(job.channel.resume === true ? { resumeContext: { leaseEpoch: job.lease!.leaseEpoch,
+            createdAtMs: job.task!.createdAtMs, expiresAtMs: job.task!.expiresAtMs! } } : {}) });
+        job.localWritable = true;
+      }
+      if (!job.receipt) {
         this.check(job); job.phase = 'TRANSFERRING'; job.lastProgressAt = performance.now(); this.publish(job);
         await this.grant(job);
-        while (!job.finishSeen) { this.check(job); await this.pollOrWait(job, job.lastProgressAt + this.options.progressTimeoutMs); }
-        this.clearCheckpointTimer(job); await this.drain(job); this.check(job, true);
-        job.phase = 'VERIFYING'; job.publishing = true; this.publish(job);
-        job.receipt = await job.local.publish(); job.publishing = false; job.durable = job.size;
-        job.phase = 'LOCAL_COMMITTED'; this.publish(job);
+        while (!job.finishSeen) {
+          this.check(job);
+          if (job.pauseRequested) { await this.pauseRemote(job); break; }
+          await this.pollOrWait(job, job.lastProgressAt + this.options.progressTimeoutMs);
+        }
+        if (job.task!.state !== 'PAUSED') {
+          this.clearCheckpointTimer(job); await this.drain(job); this.check(job, true);
+          job.phase = 'VERIFYING'; job.publishing = true; this.publish(job);
+          job.receipt = await job.local!.publish(); job.publishing = false; job.durable = job.size;
+          job.phase = 'LOCAL_COMMITTED'; this.publish(job);
+        }
       }
       await this.confirm(job);
     } catch (error) {
-      failure = job.cancelRequested && !job.failure ? new DownloadError('TRANSFER_CANCELLED') : safe(error);
+      failure = job.failure ?? (job.cancelRequested ? new DownloadError('TRANSFER_CANCELLED') : safe(error));
       // Fence incoming DATA/checkpoints before draining and cancelling the local
       // writer. Late in-credit frames must not replace the original failure.
       // Explicit cancellation already has its own synchronous admission fence.
       if (failure.code !== 'TRANSFER_CANCELLED') job.failure ??= failure;
       this.clearCheckpointTimer(job); await this.drain(job);
-      if (job.local && !job.receipt) {
+      const retain = job.channel.resume === true && !job.cancelRequested && interruption(failure.code);
+      if (retain) { job.preserveRemote = true; if (!job.channel.signal.aborted) job.channel.close('CONNECTION_CLOSED'); }
+      if (job.local && !job.receipt && !job.localSuspended) {
         try {
-          const local = await job.local.cancel();
+          const stored = job.local.snapshot();
+          const keep = job.recovery && !job.localWritable || job.channel.resume === true && stored.state === 'COMMITTING';
+          if (job.channel.resume === true && stored.state === 'COMMITTING') job.preserveRemote = true;
+          const local = keep ? stored : retain ? await job.local.suspend() : await job.local.cancel();
+          if (retain) { job.localSuspended = true; job.durable = local.durableOffset; }
           if (local.receipt) { job.receipt = local.receipt; job.durable = job.size; job.phase = 'LOCAL_COMMITTED'; }
-        } catch (cleanupError) { failure = safe(cleanupError); job.preserveRemote = true; }
+        } catch (cleanupError) { failure = safe(cleanupError); job.failure = failure; job.preserveRemote = true; }
       }
       if (job.receipt) { job.code = failure.code; await this.confirm(job); }
       else if (job.task && !terminal(job.task) && !job.preserveRemote && !job.channel.signal.aborted) {
@@ -233,13 +281,16 @@ export class DownloadManager {
         catch { job.failure ??= new DownloadError(job.cancelRequested ? 'CANCEL_UNCONFIRMED' : failure.code); job.channel.close('CANCEL_UNCONFIRMED'); }
       } else if (!job.task && job.remotePossible && !job.channel.signal.aborted) {
         job.failure ??= new DownloadError('DOWNLOAD_BEGIN_UNCONFIRMED'); job.channel.close('DOWNLOAD_BEGIN_UNCONFIRMED');
+      } else if (job.resumeOperationId && job.remotePossible && !job.lease && !job.channel.signal.aborted
+        && job.task?.state !== 'AWAITING_RECEIPT' && !(job.task && terminal(job.task))) {
+        job.channel.close('CONNECTION_CLOSED');
       }
     }
     await this.settle(job, failure);
   }
   private async begin(job: Job): Promise<void> {
     this.check(job); let response: G2Response | undefined; job.remotePossible = true;
-    await job.channel.request(MessageType.DOWNLOAD_BEGIN, { clientOperationId: job.operationId, fileId: job.file!.fileId }, {
+    await this.sendRequest(job, MessageType.DOWNLOAD_BEGIN, { clientOperationId: job.operationId, fileId: job.file!.fileId }, {
       onResponse: frame => {
         response = validateG2Response(frame, 'server');
         if (response.type === MessageType.ERROR) { if (!job.task) job.remotePossible = false; return; }
@@ -261,8 +312,15 @@ export class DownloadManager {
     this.check(job);
   }
   private async prepareRecovery(job: Job): Promise<void> {
+    await this.recoveryStatus(job);
+    job.local = await LocalDownload.reopenCommitted(job.selection, job.binding!, { hash: this.hasher(job) });
+    const local = job.local.snapshot(); job.receipt = local.receipt!;
+    job.acknowledged = local.receiptAcknowledged && job.task?.state === 'COMPLETED';
+    job.received = job.size; job.written = job.size; job.durable = job.size; job.phase = 'LOCAL_COMMITTED'; this.publish(job);
+  }
+  private async recoveryStatus(job: Job): Promise<void> {
     let response: G2Response | undefined;
-    await job.channel.request(MessageType.TASK_STATUS, {}, { transferId: taskBytes(job.binding!.transferId), onResponse: frame => {
+    await this.sendRequest(job, MessageType.TASK_STATUS, {}, { transferId: taskBytes(job.binding!.transferId), onResponse: frame => {
       response = validateG2Response(frame, 'server');
       if (response.type === MessageType.ERROR) return;
       if (response.type !== MessageType.TASK_STATUS || response.metadata.task.direction !== 'download') invalid('Invalid receipt recovery status');
@@ -277,13 +335,73 @@ export class DownloadManager {
     } });
     if (!response) invalid('Missing receipt recovery status');
     if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
-    job.local = await LocalDownload.reopenCommitted(job.selection, job.binding!, { hash: this.hasher(job) });
-    const local = job.local.snapshot(); job.receipt = local.receipt!;
-    job.acknowledged = local.receiptAcknowledged && job.task?.state === 'COMPLETED';
-    job.received = job.size; job.written = job.size; job.durable = job.size; job.phase = 'LOCAL_COMMITTED'; this.publish(job);
+  }
+  private async prepareResume(job: Job): Promise<void> {
+    await this.recoveryStatus(job); this.check(job);
+    const signal = AbortSignal.any([job.controller.signal, job.channel.signal]);
+    try {
+      job.local = await job.options.hashPool.runBounded!(scanSignal => LocalDownload.openRecovery(job.selection, job.binding!,
+        { hash: this.hasher(job), signal: scanSignal }), { signal });
+    } catch (error) {
+      if (safe(error).code !== 'LOCAL_RECOVERY_REQUIRED') throw error;
+      try { job.local = await LocalDownload.openPublication(job.selection, job.binding!, { hash: this.hasher(job) }); }
+      catch (publicationError) {
+        if (safe(publicationError).code !== 'LOCAL_RECOVERY_REQUIRED') throw publicationError;
+        job.local = await LocalDownload.reopenCommitted(job.selection, job.binding!, { hash: this.hasher(job) });
+        const committed = job.local.snapshot(); job.receipt = committed.receipt!;
+        job.acknowledged = committed.receiptAcknowledged && job.task?.state === 'COMPLETED';
+        job.received = job.written = job.durable = job.size; this.publish(job); return;
+      }
+    }
+    const local = job.local.snapshot(); job.received = job.written = job.durable = local.durableOffset; this.publish(job);
+    this.check(job);
+    if (local.state === 'COMMITTING' && job.task!.state !== 'AWAITING_RECEIPT') fail('DOWNLOAD_RECOVERY_REQUIRED');
+    if (terminal(job.task!)) fail('DOWNLOAD_RECOVERY_REQUIRED');
+    const metadata = { direction: 'download', resumeOperationId: job.resumeOperationId!, expectedLeaseEpoch: job.task!.leaseEpoch,
+      clientOperationId: job.operationId, objectId: job.binding!.objectId, version: job.binding!.version,
+      size: String(job.size), sha256: job.binding!.sha256, durableOffset: String(local.durableOffset),
+      durablePrefixSha256: local.durablePrefixSha256 };
+    const deadline = performance.now() + this.options.finalTimeoutMs;
+    while (!job.lease) {
+      this.check(job); if (performance.now() >= deadline) fail('TRANSFER_STALLED');
+      let response: ResumeResponse | undefined; job.remotePossible = true;
+      await this.sendRequest(job, MessageType.RESUME, metadata, { transferId: taskBytes(job.binding!.transferId), onResponse: frame => {
+        response = validateResumeResponse(frame, 'server');
+        if (response.type === MessageType.ERROR) { job.remotePossible = false; return; }
+        if (response.type !== MessageType.RESUME || response.metadata.resumeOperationId !== job.resumeOperationId
+          || response.metadata.task.direction !== 'download') invalid('Unexpected download recovery response');
+        const { task, lease } = response.metadata;
+        if (lease) {
+          if (lease.connectionId !== job.channel.connectionId || BigInt(lease.leaseEpoch) <= BigInt(metadata.expectedLeaseEpoch)
+            || Number(lease.startOffset) > local.durableOffset || job.lease) invalid('Foreign download recovery lease');
+          job.lease = { ...lease };
+          job.preserveRemote = false;
+        }
+        this.applyTask(job, task, true);
+      } });
+      if (!response) invalid('Missing download recovery response');
+      if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
+      this.check(job);
+      if (!job.lease) {
+        if (job.task!.state === 'AWAITING_RECEIPT') {
+          if (local.durableOffset !== job.size || local.durablePrefixSha256 !== job.binding!.sha256) fail('LOCAL_SIZE_MISMATCH');
+          job.phase = local.state === 'COMMITTING' ? 'COMMITTING' : 'VERIFYING'; job.publishing = true; this.publish(job);
+          job.receipt = local.state === 'COMMITTING' ? await job.local.resumePublication() : await job.local.publishRecovered();
+          job.publishing = false; job.received = job.written = job.durable = job.size; this.publish(job); return;
+        }
+        if (terminal(job.task!)) fail('DOWNLOAD_RECOVERY_REQUIRED');
+        await this.wait(job, this.options.pollMs);
+      }
+    }
+    const reset = await job.options.hashPool.runBounded!(scanSignal => job.local!.resetForLease({
+      resumeOperationId: job.resumeOperationId!, oldLeaseEpoch: local.leaseEpoch!, newLeaseEpoch: job.lease!.leaseEpoch,
+      targetOffset: Number(job.lease!.startOffset), targetPrefixSha256: job.task!.durablePrefixSha256,
+      createdAtMs: job.task!.createdAtMs, expiresAtMs: job.task!.expiresAtMs!,
+    }, { signal: scanSignal }), { signal });
+    this.check(job); job.localWritable = true; job.received = job.written = job.durable = job.limit = reset.durableOffset;
   }
   private async grant(job: Job): Promise<void> {
-    if (job.finishSeen || job.cancelRequested || job.failure || job.channel.signal.aborted) return;
+    if (job.finishSeen || job.pauseRequested || job.cancelRequested || job.failure || job.channel.signal.aborted) return;
     const limit = Math.min(job.size, job.durable + LIMITS.taskWindowBytes);
     job.limit = limit;
     await job.channel.event(MessageType.WINDOW, { leaseEpoch: job.lease!.leaseEpoch, sendLimit: String(limit) }, { transferId: taskBytes(job.task!.transferId) });
@@ -312,14 +430,14 @@ export class DownloadManager {
     // Return each queued operation to the bounded wire handler pool, while
     // submitting only one write at a time to the smaller local-storage queue.
     const write = job.writeTail.then(() => {
-      if (job.failure) throw job.failure;
+      if (job.failure && !(job.channel.resume === true && interruption(job.failure.code))) throw job.failure;
       return job.local!.write(offset, message.payload);
     });
     job.writeTail = write.then(() => undefined, () => undefined);
     job.writes.add(write);
     return write.then(written => {
       job.written = written; job.lastProgressAt = performance.now(); this.publish(job); this.wake(job);
-      if (job.finishSeen || job.cancelRequested || job.failure) return;
+      if (job.finishSeen || job.pauseRequested || job.cancelRequested || job.failure) return;
       if (written - job.durable >= LIMITS.checkpointBytes || written === job.size) return this.checkpoint(job);
       this.armCheckpoint(job);
     }, error => { job.failure ??= safe(error); this.wake(job); }).finally(() => { job.writes.delete(write); });
@@ -358,14 +476,14 @@ export class DownloadManager {
   }
   private clearCheckpointTimer(job: Job): void { if (job.checkpointTimer) clearTimeout(job.checkpointTimer); job.checkpointTimer = null; }
   private armCheckpoint(job: Job): void {
-    if (job.checkpointTimer || job.checkpoint || job.finishSeen) return;
+    if (job.checkpointTimer || job.checkpoint || job.finishSeen || job.pauseRequested) return;
     job.checkpointTimer = setTimeout(() => { job.checkpointTimer = null; void this.checkpoint(job); }, LIMITS.checkpointMs);
   }
   private checkpoint(job: Job): Promise<void> {
     if (job.checkpoint) return job.checkpoint;
     this.clearCheckpointTimer(job);
     const pending = (async () => {
-      if (job.cancelRequested || job.failure || !job.local) return;
+      if (job.pauseRequested || job.cancelRequested || job.failure || !job.local) return;
       const local = await job.local.checkpoint(); job.durable = local.durableOffset; this.publish(job);
       if (job.channel.signal.aborted) return;
       try {
@@ -388,7 +506,7 @@ export class DownloadManager {
         { leaseEpoch: job.lease.leaseEpoch, durablePrefixSha256: job.receipt.sha256 },
         { transferId: taskBytes(job.task.transferId), offset: BigInt(job.size) });
       let response: G2Response | undefined;
-      await job.channel.request(MessageType.RECEIPT, { ...job.receipt }, { transferId: taskBytes(job.task.transferId), onResponse: frame => {
+      await this.sendRequest(job, MessageType.RECEIPT, { ...job.receipt }, { transferId: taskBytes(job.task.transferId), onResponse: frame => {
         response = validateG2Response(frame, 'server');
         if (response.type === MessageType.ERROR) return;
         if (response.type !== MessageType.RECEIPT) invalid('Expected receipt confirmation');
@@ -412,9 +530,9 @@ export class DownloadManager {
       if (job.task.state === 'AWAITING_RECEIPT' && ['PREPARING', 'READY', 'TRANSFERRING'].includes(task.state)) invalid('Download state regressed');
     }
     if (job.lease && (terminal(task) ? BigInt(task.leaseEpoch) < BigInt(job.lease.leaseEpoch) : task.leaseEpoch !== job.lease.leaseEpoch)) invalid('Download snapshot lease mismatch');
-    if (!initial && Number(task.durableOffset) > job.durable) invalid('Server advanced unacknowledged download progress');
+    if (!initial && !(job.resumeOperationId && !job.localWritable) && Number(task.durableOffset) > job.durable) invalid('Server advanced unacknowledged download progress');
     if (!initial && task.state === 'COMPLETED' && !job.receipt) invalid('Download completed before local publication');
-    if (['PAUSING', 'PAUSED', 'INTERRUPTED', 'VERIFYING', 'COMMITTING'].includes(task.state)) invalid('Unsupported download state');
+    if (job.channel.resume !== true && ['PAUSING', 'PAUSED', 'INTERRUPTED', 'VERIFYING', 'COMMITTING'].includes(task.state)) invalid('Unsupported download state');
     job.task = structuredClone(task); this.wake(job); this.publish(job);
   }
   private query(job: Job): Promise<DownloadTaskSnapshot> {
@@ -424,7 +542,7 @@ export class DownloadManager {
     if (job.statusPending) return job.statusPending;
     const pending = (async () => {
       let response: G2Response | undefined;
-      await job.channel.request(MessageType.TASK_STATUS, {}, { transferId: taskBytes(job.task!.transferId), onResponse: frame => {
+      await this.sendRequest(job, MessageType.TASK_STATUS, {}, { transferId: taskBytes(job.task!.transferId), onResponse: frame => {
         response = validateG2Response(frame, 'server');
         if (response.type === MessageType.ERROR) return;
         if (response.type !== MessageType.TASK_STATUS || response.metadata.task.direction !== 'download') invalid('Unexpected download status');
@@ -447,7 +565,7 @@ export class DownloadManager {
   }
   private async cancelRemote(job: Job): Promise<void> {
     let response: G2Response | undefined;
-    await job.channel.request(MessageType.CANCEL, job.lease ? { leaseEpoch: job.lease.leaseEpoch } : {},
+    await this.sendRequest(job, MessageType.CANCEL, job.lease ? { leaseEpoch: job.lease.leaseEpoch } : {},
       { transferId: taskBytes(job.task!.transferId), onResponse: frame => {
         response = validateG2Response(frame, 'server');
         if (response.type === MessageType.ERROR) return;
@@ -460,9 +578,58 @@ export class DownloadManager {
   private async cancelJob(job: Job): Promise<DownloadProgress> {
     if (!job.settled && !job.settling && !job.receipt) {
       job.cancelRequested = true; job.phase = 'CANCELLING'; this.clearCheckpointTimer(job); this.wake(job); this.publish(job);
+      job.preserveRemote = false;
+      job.controller.abort();
       if (!job.active) void this.settle(job, new DownloadError('TRANSFER_CANCELLED'));
     }
     await job.done.catch(() => undefined); return this.progress(job);
+  }
+  private async pauseJob(job: Job): Promise<DownloadProgress> {
+    if (job.channel.resume !== true) fail('RESUME_DISABLED');
+    if (job.settled && job.phase === 'PAUSED') return this.progress(job);
+    if (!job.channel.receiveBarrier) fail('RESUME_UNAVAILABLE');
+    if (job.settled || job.settling || job.finishSeen || job.receipt || job.publishing || !job.local || !job.lease || !job.task
+      || job.cancelRequested || job.task.state === 'AWAITING_RECEIPT') fail('BAD_STATE');
+    job.pauseRequested = true; job.phase = 'PAUSING'; this.clearCheckpointTimer(job); this.wake(job); this.publish(job);
+    try { await job.done; } catch (error) { if (safe(error).code !== 'DOWNLOAD_PAUSED') throw error; }
+    const result = this.progress(job);
+    if (result.phase !== 'PAUSED') fail('BAD_STATE');
+    return result;
+  }
+  private async pauseRemote(job: Job): Promise<void> {
+    this.check(job); const transferId = taskBytes(job.task!.transferId);
+    let response: ResumeResponse | undefined, barrier: Promise<void> | undefined;
+    await this.sendRequest(job, MessageType.PAUSE, { phase: 'request', leaseEpoch: job.lease!.leaseEpoch }, {
+      transferId, onResponse: frame => {
+        response = validateResumeResponse(frame, 'server');
+        if (response.type === MessageType.ERROR) return;
+        if (response.type !== MessageType.PAUSE || response.metadata.task.direction !== 'download') invalid('Unexpected download pause');
+        barrier = job.channel.receiveBarrier!(transferId); void barrier.catch(() => undefined);
+        this.applyTask(job, response.metadata.task);
+      },
+    });
+    if (!response) invalid('Missing download pause');
+    if (response.type === MessageType.ERROR) {
+      if (response.metadata.code === 'BAD_STATE') {
+        job.pauseRequested = false;
+        const current = await this.query(job);
+        if (job.finishSeen || current.state === 'AWAITING_RECEIPT') return;
+      }
+      throw new RemoteError(response.metadata);
+    }
+    await barrier; await this.drain(job); this.check(job);
+    const local = await job.local!.suspend(); job.localSuspended = true; job.durable = local.durableOffset; this.publish(job);
+    this.check(job); let confirmation: ResumeResponse | undefined;
+    await this.sendRequest(job, MessageType.PAUSE, { phase: 'confirm', leaseEpoch: job.lease!.leaseEpoch,
+      durableOffset: String(local.durableOffset), durablePrefixSha256: local.durablePrefixSha256 }, { transferId, onResponse: frame => {
+      confirmation = validateResumeResponse(frame, 'server');
+      if (confirmation.type === MessageType.ERROR) return;
+      if (confirmation.type !== MessageType.PAUSE || confirmation.metadata.task.direction !== 'download') invalid('Unexpected download pause confirmation');
+      this.applyTask(job, confirmation.metadata.task);
+    } });
+    if (!confirmation) invalid('Missing download pause confirmation');
+    if (confirmation.type === MessageType.ERROR) throw new RemoteError(confirmation.metadata);
+    this.check(job); if (job.task!.state !== 'PAUSED') fail('PAUSE_UNCONFIRMED');
   }
   private async settle(job: Job, error?: DownloadError): Promise<void> {
     if (job.settled || job.settling) return;
@@ -481,11 +648,13 @@ export class DownloadManager {
     if (job.receipt && job.task) {
       job.phase = job.acknowledged ? 'COMPLETED' : 'LOCAL_COMMITTED';
       job.resolve({ task: structuredClone(job.task), receipt: { ...job.receipt }, receiptAcknowledged: job.acknowledged });
+    } else if (job.pauseRequested && job.task?.state === 'PAUSED' && !error && !job.failure) {
+      job.phase = 'PAUSED'; job.code = null; job.reject(new DownloadError('DOWNLOAD_PAUSED'));
     } else {
       const cancelled = !job.failure && ((job.task?.state === 'CANCELLED' && (!error || error.code === 'TRANSFER_CANCELLED'))
         || (!job.task && !job.remotePossible && job.cancelRequested));
-      job.phase = cancelled ? 'CANCELLED' : 'FAILED';
       job.code = cancelled ? 'TRANSFER_CANCELLED' : job.failure?.code ?? error?.code ?? job.task?.error?.code ?? 'DOWNLOAD_FAILED';
+      job.phase = cancelled ? 'CANCELLED' : job.channel.resume === true && interruption(job.code) ? 'INTERRUPTED' : 'FAILED';
       job.reject(new DownloadError(job.code));
     }
     this.publish(job); this.options.schedule();

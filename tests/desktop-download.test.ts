@@ -83,6 +83,7 @@ function fixture(t: { after(fn: () => Promise<void>): void }, index = new Index(
         else done.reject(failure(code));
       },
       handle: { clientOperationId: operationId, done: done.promise, snapshot: () => structuredClone(job.value),
+        pause: async () => { throw failure('RESUME_DISABLED'); },
         cancel: async () => { if (!job.holdCancel) job.finish(false); await done.promise.catch(() => undefined); return job.handle.snapshot(); },
         status: async () => { job.queries++; return job.statusGate ? job.statusGate : task(job); } },
     };

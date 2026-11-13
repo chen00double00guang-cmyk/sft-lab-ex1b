@@ -6,8 +6,8 @@ import type { HashPool } from '../../storage/src/hash-pool.js';
 import type { SourceFile, DownloadBinding, DownloadSelection } from '../../storage/src/client-files.js';
 import type { RequestOptions } from '../../transport/src/connection.js';
 import { RemoteError, transferPayloadBytes, type AuthenticatedTransferChannel, type TransferRequestType, type TransferSession } from './session.js';
-import { DownloadManager, type DownloadHandle, type DownloadOptions, type DownloadProgress } from './download-manager.js';
-export type { DownloadHandle, DownloadOptions, DownloadProgress, DownloadResult, DownloadPhase } from './download-manager.js';
+import { DownloadManager, type DownloadHandle, type DownloadOptions, type DownloadProgress, type DownloadResumeOptions } from './download-manager.js';
+export type { DownloadHandle, DownloadOptions, DownloadProgress, DownloadResult, DownloadPhase, DownloadResumeOptions } from './download-manager.js';
 
 export class ClientTransferError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'ClientTransferError'; }
@@ -186,6 +186,11 @@ export class TransferClient {
     if (this.closing) problem('TRANSFER_CLOSED');
     if (this.jobs.has(binding.clientOperationId)) problem('TRANSFER_DUPLICATE');
     return this.downloads.recover(selection, binding, options);
+  }
+  resumeDownload(selection: DownloadSelection, binding: DownloadBinding, options: DownloadResumeOptions): DownloadHandle {
+    if (this.closing) problem('TRANSFER_CLOSED');
+    if (this.jobs.has(binding.clientOperationId)) problem('TRANSFER_DUPLICATE');
+    return this.downloads.resume(selection, binding, options);
   }
   cancel(clientOperationId: string): Promise<UploadProgress | DownloadProgress> {
     const job = this.jobs.get(clientOperationId);

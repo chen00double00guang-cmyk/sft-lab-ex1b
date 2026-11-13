@@ -74,8 +74,11 @@ interface PendingReply {
   readonly deadlineMs: number;
 }
 
-interface HandlerJob { readonly frame: Frame; readonly bytes: number }
-interface ActiveHandler { readonly bytes: number; readonly timer: ReturnType<typeof setTimeout> }
+interface HandlerJob {
+  readonly frame: Frame; readonly bytes: number;
+  readonly done: Promise<void>; readonly settle: () => void;
+}
+interface ActiveHandler { readonly job: HandlerJob; readonly timer: ReturnType<typeof setTimeout> }
 
 // Includes the decoder's transfer-id copy and its persistent empty header buffer
 // after handing a complete frame to a handler.
@@ -230,6 +233,19 @@ export class WireConnection {
     } catch (error) { return Promise.reject(error); }
   }
 
+  /** Capture this task's already parsed handlers, including those still queued.
+   * Call synchronously in onResponse to preserve the response's wire boundary.
+   * Later frames are excluded. Business storage must still drain its own writes.
+   */
+  async receiveBarrier(transferId: Uint8Array): Promise<void> {
+    this.assertOpen();
+    if (transferId.byteLength !== 16) throw new TransportError('INVALID_TRANSFER_ID');
+    const jobs = [...this.handlers.values()].map(active => active.job).concat(this.queuedHandlers);
+    const captured = jobs.filter(job => job.frame.header.transferId.every((byte, index) => byte === transferId[index]));
+    await Promise.all(captured.map(job => job.done));
+    this.assertOpen();
+  }
+
   close(code = 'CONNECTION_CLOSED'): void {
     if (this.closedCode !== null) return;
     this.closedCode = code;
@@ -246,7 +262,8 @@ export class WireConnection {
     this.controls.length = 0;
     this.data.length = 0;
     this.activeWrite = null;
-    for (const handler of this.handlers.values()) clearTimeout(handler.timer);
+    for (const handler of this.handlers.values()) { clearTimeout(handler.timer); handler.job.settle(); }
+    for (const job of this.queuedHandlers) job.settle();
     this.handlers.clear();
     this.queuedHandlers.length = 0;
     this.queuedBytes = 0;
@@ -392,7 +409,9 @@ export class WireConnection {
       this.ledger!.acceptRequest(frame.header);
       this.respondable.add(frame);
     }
-    const job = { frame, bytes: HEADER_BYTES + 16 + frame.header.metadataLength + frame.header.payloadLength };
+    let settle!: () => void;
+    const done = new Promise<void>(resolve => { settle = resolve; });
+    const job: HandlerJob = { frame, bytes: HEADER_BYTES + 16 + frame.header.metadataLength + frame.header.payloadLength, done, settle };
     if (this.handlers.size < this.config.maxHandlers) this.startHandler(job);
     else { this.queuedHandlers.push(job); this.queuedBytes += job.bytes; }
   }
@@ -400,7 +419,7 @@ export class WireConnection {
   private startHandler(job: HandlerJob): void {
     const id = ++this.nextHandler;
     const timer = setTimeout(() => this.close('HANDLER_TIMEOUT'), this.config.handlerTimeoutMs);
-    this.handlers.set(id, { bytes: job.bytes, timer });
+    this.handlers.set(id, { job, timer });
     this.activeBytes += job.bytes;
     const handler = job.frame.header.flags === FrameFlag.REQUEST ? this.options.onRequest : this.options.onEvent;
     try {
@@ -417,7 +436,8 @@ export class WireConnection {
     if (!active || this.closedCode !== null) return;
     clearTimeout(active.timer);
     this.handlers.delete(id);
-    this.activeBytes -= active.bytes;
+    this.activeBytes -= active.job.bytes;
+    active.job.settle();
     while (this.handlers.size < this.config.maxHandlers && this.queuedHandlers.length && this.closedCode === null) {
       const next = this.queuedHandlers.shift()!;
       this.queuedBytes -= next.bytes;
