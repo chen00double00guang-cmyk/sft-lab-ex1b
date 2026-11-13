@@ -167,6 +167,23 @@ export class MetadataStore {
         const row = this.getUser(identifier(data.userId));
         return row ? publicUser(row) : null;
       }
+      case 'users.list': {
+        const data = object(input, [], ['afterId', 'limit']), limit = integer(data.limit ?? 20, 1, 20);
+        const after = data.afterId === undefined ? '' : identifier(data.afterId);
+        const rows = this.db.prepare('SELECT * FROM users WHERE id>? ORDER BY id LIMIT ?').all(after, limit + 1) as UserRow[];
+        return { users: rows.slice(0, limit).map(publicUser), nextId: rows.length > limit ? rows[limit - 1]!.id : null };
+      }
+      case 'users.setQuota': {
+        const data = object(input, ['userId', 'quotaBytes']), userId = identifier(data.userId), quota = integer(data.quotaBytes, 0, 32 * 1024 ** 3);
+        return this.db.transaction(() => {
+          if (!this.getUser(userId)) throw new DatabaseError('DB_NOT_FOUND');
+          const usage = this.tasks.usage({ userId });
+          if (BigInt(usage.usedBytes) + BigInt(usage.reservedBytes) > BigInt(quota)) throw new DatabaseError('QUOTA_IN_USE');
+          this.db.prepare('UPDATE users SET quota_bytes=? WHERE id=?').run(quota, userId);
+          this.audit('QUOTA_CHANGED', userId, 'OK');
+          return publicUser(this.getUser(userId)!);
+        }).immediate();
+      }
       case 'users.setBandwidth': {
         const data = object(input, ['userId', 'uploadBps', 'downloadBps']), userId = identifier(data.userId);
         const upload = integer(data.uploadBps, 65536, 64 * 1024 ** 2), download = integer(data.downloadBps, 65536, 64 * 1024 ** 2);
@@ -275,6 +292,12 @@ export class MetadataStore {
         }).immediate();
       }
       case 'directories.create': return this.catalog.create(input);
+      case 'directories.list': {
+        const data = object(input, [], ['afterId', 'limit']), limit = integer(data.limit ?? 20, 1, 20);
+        const after = data.afterId === undefined ? '' : identifier(data.afterId);
+        const rows = this.db.prepare('SELECT id,parent_id,name FROM directories WHERE id>? ORDER BY id LIMIT ?').all(after, limit + 1) as { id: string; parent_id: string | null; name: string }[];
+        return { directories: rows.slice(0, limit).map(row => ({ dirId: row.id, parentId: row.parent_id, name: row.name })), nextId: rows.length > limit ? rows[limit - 1]!.id : null };
+      }
       case 'acl.replace': return publicUser(this.getUser(this.catalog.replace(input))!);
       case 'catalog.roots': return this.catalog.roots(input);
       case 'catalog.list': return this.catalog.list(input);

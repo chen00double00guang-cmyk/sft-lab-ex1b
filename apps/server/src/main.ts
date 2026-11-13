@@ -10,6 +10,7 @@ import { AdminSocket } from './admin/socket.js';
 import { AdminError } from './admin/protocol.js';
 import { adminSocketPath } from './admin/location.js';
 import { RuntimeHealth } from './admin/health.js';
+import { MaintenanceOperations } from './admin/operations.js';
 import { ShutdownDeadline } from './lifecycle.js';
 
 async function runService(configFile: string): Promise<void> {
@@ -23,23 +24,21 @@ async function runService(configFile: string): Promise<void> {
       const initial = await health.sample();
       if (stopping) throw new AdminError('SERVICE_MAINTENANCE');
       if ((initial.checks as { database?: string; storage?: string }).database !== 'ok' || (initial.checks as { storage?: string }).storage !== 'ok') throw new AdminError('STARTUP_HEALTH_FAILED');
-      admin = new AdminSocket(async request => {
-        if (!['health', 'status'].includes(request.command)) throw new AdminError('ADMIN_UNKNOWN_COMMAND');
-        if (Object.keys(request.input).length !== 0) throw new AdminError('ADMIN_BAD_INPUT');
-        return health.sample();
-      });
+      admin = new AdminSocket((request, signal) => operations.dispatch(request, signal));
       await admin.start(await adminSocketPath(config));
       process.stdout.write(`${JSON.stringify({ event: 'ADMIN_READY', code: 'OK' })}\n`);
     },
     log: entry => process.stdout.write(`${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`) });
   const health = new RuntimeHealth(database, config.dataDir, service);
+  const operations = new MaintenanceOperations(database, service, () => health.sample());
   let stopping = false;
   const shutdown = new ShutdownDeadline(() => {
     writeSync(2, `${JSON.stringify({ event: 'SHUTDOWN_DEADLINE', code: 'RECOVERY_REQUIRED', timeoutMs: 20000 })}\n`); process.exit(1);
   });
   const stop = (): Promise<void> => { stopping = true; return shutdown.stop(async () => {
     try {
-      const results = await Promise.allSettled([admin?.close(), service.stop()]);
+      const results = await Promise.allSettled([admin?.close(), operations.close()]);
+      try { await service.stop(); } catch { throw new AdminError('SHUTDOWN_FAILED'); }
       if (results.some(value => value.status === 'rejected')) throw new AdminError('SHUTDOWN_FAILED');
     } finally { try { await database.close(); } finally { identity.key.fill(0); health.close(); } }
   }).catch(() => {

@@ -11,6 +11,7 @@ import { WireConnection } from '../../../packages/transport/src/connection.js';
 import { Heartbeat } from '../../../packages/transport/src/heartbeat.js';
 import { MessageType, ProtocolError, G1_DEFAULT_LIMITS, G1_HEARTBEAT, createSuccessMetadata as successMetadata, validateG1Request, validateG2Request, type Frame, type JsonObject } from '../../../packages/protocol/src/index.js';
 import type { UserRates } from '../../../packages/domain/src/bandwidth.js';
+import type { PublicUser } from './db/types.js';
 
 interface Peer {
   id: string; raw: Socket; wire: WireConnection | null; hello: boolean;
@@ -283,6 +284,17 @@ export class SftServer {
     await this.transfers.setBandwidth(userId, rates);
   }
   bandwidthSnapshot(userId: string) { return this.transfers?.bandwidthSnapshot(userId) ?? null; }
+  async createUser(input: { username: string; password: Uint8Array; quotaBytes?: number; uploadBps?: number; downloadBps?: number }): Promise<PublicUser> {
+    if (this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');
+    const { password, ...publicInput } = input, credential = await this.passwords.hash(password);
+    try { return await this.options.database.call('users.create', { ...publicInput, credential }); }
+    finally { credential.hash.fill(0); credential.salt.fill(0); }
+  }
+  enterMaintenance(): void {
+    this.ready = false; this.admission.drain(); this.auth.enterMaintenance();
+    for (const peer of this.peers.values()) { peer.wire?.close('SERVICE_MAINTENANCE'); peer.raw.destroy(); }
+    this.log('SERVICE_MAINTENANCE', 'RECOVERY_REQUIRED');
+  }
   operationalStats() { return { database: this.options.database.stats(), kdf: this.passwords.getStats(), transfers: this.transfers?.operationalStats() ?? null }; }
 
   stop(): Promise<void> {

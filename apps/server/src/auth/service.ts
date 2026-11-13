@@ -337,6 +337,11 @@ export class AuthService {
     for (const connection of this.connections.values()) this.invalidate(connection, 'SERVICE_CLOSED', true);
   }
 
+  enterMaintenance(): void {
+    this.maintenance = true;
+    for (const connection of this.connections.values()) this.invalidate(connection, 'SERVICE_MAINTENANCE', true);
+  }
+
   private async mutateUser(userId: string, action: () => Promise<PublicUser>): Promise<PublicUser> {
     this.ensureAvailable();
     this.barriers.set(userId, (this.barriers.get(userId) ?? 0) + 1);

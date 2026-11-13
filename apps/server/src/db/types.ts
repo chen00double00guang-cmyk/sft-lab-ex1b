@@ -96,6 +96,8 @@ export interface DbCommands {
   'maintenance.inspect': { input: Record<string, never>; output: MaintenanceInspection };
   'users.create': { input: { username: string; credential: PasswordCredential; quotaBytes?: number; uploadBps?: number; downloadBps?: number }; output: PublicUser };
   'users.get': { input: { userId: string }; output: PublicUser | null };
+  'users.list': { input: { afterId?: string; limit?: number }; output: { users: PublicUser[]; nextId: string | null } };
+  'users.setQuota': { input: { userId: string; quotaBytes: number }; output: PublicUser };
   'users.setPassword': { input: { userId: string; credential: PasswordCredential }; output: PublicUser };
   'users.setEnabled': { input: { userId: string; enabled: boolean }; output: PublicUser };
   'users.setBandwidth': { input: { userId: string; uploadBps: number; downloadBps: number }; output: PublicUser };
@@ -108,6 +110,7 @@ export interface DbCommands {
   'auth.lookupKey': { input: { username: string; keyId: string }; output: KeyRecord | null };
   'auth.confirmKey': { input: { userId: string; keyId: string; fingerprint: string; expectedAuthVersion: number; attemptId: string; connectionId: string }; output: Principal | null };
   'directories.create': { input: { parentId: string | null; name: string }; output: CatalogDirectory };
+  'directories.list': { input: { afterId?: string; limit?: number }; output: { directories: CatalogDirectory[]; nextId: string | null } };
   'acl.replace': { input: { userId: string; rules: AccessRule[]; expectedAclVersion?: number }; output: PublicUser };
   'catalog.roots': { input: CatalogActor; output: CatalogRoots };
   'catalog.list': { input: CatalogActor & { dirId: string; cursor?: string; limit?: number }; output: CatalogPage };
