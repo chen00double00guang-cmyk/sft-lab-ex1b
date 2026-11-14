@@ -136,7 +136,8 @@ test('a close-uncertain snapshot Worker fails the online window without reopenin
   assert.equal(f.server.stats().ready, false); assert.equal(f.operations.writes.stats().maintenance, true);
   assert.equal(f.repository.stats().failed, true); assert.equal((await f.call('health')).phase, 'MAINTENANCE');
   await assert.rejects(f.call('cleanup.run'), { code: 'ADMIN_MAINTENANCE_REQUIRED' }); await assert.rejects(f.connect());
-  assert((await fs.readdir(f.config.backupDir!)).every(name => name.startsWith('.partial-')));
+  assert((await fs.readdir(f.config.backupDir!)).filter(name => name !== 'owner.mutex').every(name => name.startsWith('.partial-')));
+  assert.equal((await fs.stat(join(f.config.backupDir!, 'owner.mutex'))).size, 0);
   t.diagnostic('ONLINE_BACKUP_EVIDENCE {"scenario":"unknown-close","workerExited":true,"partialUnpublished":true,"publicAndMaintenanceRemainClosed":true}');
 });
 

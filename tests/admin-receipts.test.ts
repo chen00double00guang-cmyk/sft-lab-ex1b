@@ -114,7 +114,7 @@ test('actual head write failure never acknowledges applied state; a complete tai
   await fs.chmod(join(directory, 'head.json'), 0o600); const reopened = await SecurityReceipts.open(directory);
   assert.equal(reopened.checkpoint().sequence, 2); assert.equal(reopened.stats().recoveredTail, true); assert.equal(reopened.stats().maintenanceRequired, true); await reopened.close();
 });
-test('real SIGKILL reclaims only a dead receipt owner and preserves its durable intent', async t => {
+test('real SIGKILL reclaims a dead receipt owner despite PID reuse and preserves its durable intent', async t => {
   const parent = await root(), directory = join(parent, 'receipts'), outfile = join(parent, 'receipts.mjs');
   t.after(() => fs.rm(parent, { recursive: true, force: true }));
   await build({ entryPoints: ['apps/server/src/admin/receipts.ts'], outfile, bundle: true, platform: 'node', format: 'esm', target: 'node24', packages: 'external' });
@@ -126,6 +126,8 @@ test('real SIGKILL reclaims only a dead receipt owner and preserves its durable 
     const end = performance.now() + 5000; while (!output.includes('DURABLE') && performance.now() < end) await delay(5);
     assert(output.includes('DURABLE')); await assert.rejects(SecurityReceipts.open(directory), { code: 'RECEIPT_IN_USE' });
     child.kill('SIGKILL'); assert.equal((await exit).signal, 'SIGKILL');
+    const lockPath = join(directory, 'owner.lock'), oldOwner = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+    await fs.writeFile(lockPath, JSON.stringify({ ...oldOwner, pid: process.pid }));
     const reopened = await SecurityReceipts.open(directory, { create: false });
     try { assert.equal(reopened.stats().pendingIntents, 1); assert.equal(reopened.stats().maintenanceRequired, true); assert.equal(reopened.checkpoint().sequence, 1); }
     finally { await reopened.close(); }
@@ -143,6 +145,17 @@ test('only explicit nonsecret safety changes are recordable, including a copied 
   const record = ledger.since(origin)[0]!; assert.equal(record.change.kind, 'ACL_REPLACED');
   if (record.change.kind === 'ACL_REPLACED') assert.equal(record.change.rules.length, 1);
   assert(!JSON.stringify(ledger.since(origin)).includes('never-persist'));
+});
+test('legacy live PID locks and unsupported lock versions remain closed during kernel-lease migration', async t => {
+  const directory = await root(); t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const ledger = await SecurityReceipts.open(directory); await ledger.close();
+  const path = join(directory, 'owner.lock'), owner = { pid: process.pid, token: randomUUID() };
+  await fs.writeFile(path, JSON.stringify(owner), { mode: 0o600 });
+  await assert.rejects(SecurityReceipts.open(directory), { code: 'RECEIPT_IN_USE' });
+  assert.deepEqual(JSON.parse(await fs.readFile(path, 'utf8')), owner);
+  await fs.writeFile(path, JSON.stringify({ ...owner, version: 3 }));
+  await assert.rejects(SecurityReceipts.open(directory), { code: 'RECEIPT_CORRUPT' });
+  assert.equal(JSON.parse(await fs.readFile(path, 'utf8')).version, 3);
 });
 test('business-volume reference requires its original independent ledger and rejects overlapping or replaced state', async t => {
   const parent = await root(); t.after(() => fs.rm(parent, { recursive: true, force: true }));

@@ -68,7 +68,7 @@ async function snapshotManifest(f: Fixture, id: string) {
   const entries = records.map(({ kind: _kind, ...entry }) => entry);
   return { directory, bytes, value: { ...header, entries } as unknown as SnapshotManifest };
 }
-async function completed(f: Fixture) { return (await fs.readdir(f.repositoryRoot)).filter(name => !name.startsWith('.partial-') && name !== 'owner.lock'); }
+async function completed(f: Fixture) { return (await fs.readdir(f.repositoryRoot)).filter(name => !name.startsWith('.partial-') && name !== 'owner.lock' && name !== 'owner.mutex'); }
 
 test('API snapshot includes committed WAL, immutable object and only the confirmed upload prefix with private independent hashes', async t => {
   const f = await fixture(t), plain = join(f.directory, 'negative-main-copy.db'); await fs.copyFile(f.databasePath, plain);
@@ -189,6 +189,8 @@ test('a real SIGKILL before the completion marker never publishes a valid snapsh
   child.stdout!.on('data', bytes => { output += bytes; }); child.stderr!.on('data', bytes => { errors += bytes; });
   const result = await new Promise(resolveExit => child.once('exit', (code, signal) => resolveExit({ code, signal })));
   assert.deepEqual(result, { code: null, signal: 'SIGKILL' }, errors); assert(output.includes('SNAPSHOT_BEFORE_COMPLETE'));
+  const lockPath = join(f.repositoryRoot, 'owner.lock'), oldOwner = JSON.parse(await fs.readFile(lockPath, 'utf8'));
+  await fs.writeFile(lockPath, JSON.stringify({ ...oldOwner, pid: process.pid }));
   const partial = (await fs.readdir(f.repositoryRoot)).find(name => name.startsWith('.partial-')); assert(partial);
   await assert.rejects(fs.stat(join(f.repositoryRoot, partial, 'COMPLETE.json')), { code: 'ENOENT' });
   assert.deepEqual(await f.repository.prune(), { pruned: 0, blocked: false }); assert((await fs.readdir(f.repositoryRoot)).includes(partial));

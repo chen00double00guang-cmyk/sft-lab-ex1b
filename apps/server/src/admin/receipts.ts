@@ -6,6 +6,7 @@ import { validateRule, type AccessRule } from '../../../../packages/domain/src/a
 import { parseStrictJson } from '../../../../packages/protocol/src/strict-json.js';
 import { fields, id, number } from './input.js';
 import { AdminError } from './protocol.js';
+import { MUTEX_FILE, PrivateFileMutex } from '../file-mutex.js';
 
 export type SecurityChange = { kind: 'USER_DISABLED' | 'USER_ENABLED' | 'PASSWORD_RESET'; userId: string }
   | { kind: 'KEY_REVOKED'; userId: string; keyId: string }
@@ -63,14 +64,19 @@ async function acquireLock(directory: string): Promise<FileHandle> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const file = await fs.open(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
-      try { await file.writeFile(JSON.stringify({ pid: process.pid, token: randomUUID() })); await file.sync(); await syncDirectory(directory); return file; }
+      try { await file.writeFile(JSON.stringify({ pid: process.pid, token: randomUUID(), version: 2 })); await file.sync(); await syncDirectory(directory); return file; }
       catch (error) { await file.close(); throw error; }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const before = await fs.lstat(path), owner = fields(parseStrictJson(await readPrivate(path, 256)), ['pid', 'token']);
+      const before = await fs.lstat(path), owner = fields(parseStrictJson(await readPrivate(path, 256)), ['pid', 'token'], ['version']);
       const pid = number(owner.pid, 1, 0x7fffffff); id(owner.token);
-      try { process.kill(pid, 0); throw new AdminError('RECEIPT_IN_USE'); }
-      catch (probe) { if ((probe as NodeJS.ErrnoException).code !== 'ESRCH') throw probe; }
+      if (owner.version !== undefined && owner.version !== 2) throw new AdminError('RECEIPT_CORRUPT');
+      // Version 2 owners always hold the kernel lease acquired by open().
+      // Legacy live or ambiguous PID locks stay closed during migration.
+      if (owner.version === undefined) {
+        try { process.kill(pid, 0); throw new AdminError('RECEIPT_IN_USE'); }
+        catch (probe) { if ((probe as NodeJS.ErrnoException).code !== 'ESRCH') throw probe; }
+      }
       const after = await fs.lstat(path);
       if (after.ino !== before.ino || after.dev !== before.dev) throw new AdminError('RECEIPT_IN_USE');
       await fs.unlink(path); await syncDirectory(directory);
@@ -91,7 +97,7 @@ export class SecurityReceipts {
   private lane: Promise<void> = Promise.resolve();
   private closePromise: Promise<void> | null = null;
   private ledgerId = '';
-  private constructor(readonly directory: string, private readonly lock: FileHandle, private readonly limits: { records: number; bytes: number }) {}
+  private constructor(readonly directory: string, private readonly lock: FileHandle, private readonly limits: { records: number; bytes: number }, private readonly mutex: PrivateFileMutex) {}
 
   static async forData(dataDir: string, directory: string): Promise<SecurityReceipts> {
     const inside = (parent: string, child: string) => { const path = relative(parent, child); return path === '' || path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path); };
@@ -122,9 +128,17 @@ export class SecurityReceipts {
     const limits = { records: number(options.maxRecords ?? maxRecords, 2, maxRecords), bytes: number(options.maxBytes ?? maxBytes, 512, maxBytes) };
     if (options.create === false) await fs.access(join(directory, 'identity.json'));
     await privateDirectory(directory);
-    const value = new SecurityReceipts(directory, await acquireLock(directory), limits);
-    try { await value.load(options.create !== false); return value; }
-    catch (error) { await value.releaseLock(); throw error instanceof AdminError ? error : new AdminError('RECEIPT_CORRUPT'); }
+    let mutex: PrivateFileMutex;
+    try { mutex = PrivateFileMutex.acquire(join(directory, MUTEX_FILE)); }
+    catch (error) { throw new AdminError((error as { code?: string }).code === 'MUTEX_IN_USE' ? 'RECEIPT_IN_USE' : 'RECEIPT_UNSAFE_PATH'); }
+    let value: SecurityReceipts | undefined;
+    try {
+      value = new SecurityReceipts(directory, await acquireLock(directory), limits, mutex);
+      await value.load(options.create !== false); return value;
+    } catch (error) {
+      if (value) await value.releaseLock(); else mutex.close();
+      throw error instanceof AdminError ? error : new AdminError('RECEIPT_CORRUPT');
+    }
   }
   private async atomic(name: string, value: unknown, replace = false): Promise<number> {
     const bytes = Buffer.from(JSON.stringify(value) + '\n');
@@ -151,7 +165,7 @@ export class SecurityReceipts {
     }
     names = names.filter(name => !/^\.pending-[a-f0-9-]{36}$/.test(name));
     if (!names.includes('identity.json')) {
-      if (!create || names.some(name => name !== 'owner.lock')) throw new AdminError('RECEIPT_CORRUPT');
+      if (!create || names.some(name => name !== 'owner.lock' && name !== MUTEX_FILE)) throw new AdminError('RECEIPT_CORRUPT');
       this.ledgerId = randomUUID(); await this.atomic('identity.json', { version: 1, ledgerId: this.ledgerId });
       await this.atomic('head.json', { ...this.checkpoint(), bytes: 0 });
       return;
@@ -162,7 +176,7 @@ export class SecurityReceipts {
     if (head.ledgerId !== this.ledgerId) throw new AdminError('RECEIPT_CORRUPT');
     const savedSequence = number(head.sequence, 0, this.limits.records), savedBytes = number(head.bytes, 0, this.limits.bytes); validHash(head.hash);
     const files = names.filter(name => /^\d{8}\.json$/.test(name)).sort();
-    if (names.some(name => !['identity.json', 'head.json', 'owner.lock'].includes(name) && !files.includes(name)) || files.length > this.limits.records) throw new AdminError('RECEIPT_CORRUPT');
+    if (names.some(name => !['identity.json', 'head.json', 'owner.lock', MUTEX_FILE].includes(name) && !files.includes(name)) || files.length > this.limits.records) throw new AdminError('RECEIPT_CORRUPT');
     let anchored = savedSequence === 0 && head.hash === zero && savedBytes === 0;
     for (const [index, name] of files.entries()) {
       if (name !== sequenceName(index + 1)) throw new AdminError('RECEIPT_CORRUPT');
@@ -235,7 +249,7 @@ export class SecurityReceipts {
     try { const own = await this.lock.stat(), current = await fs.lstat(join(this.directory, 'owner.lock'));
       if (own.ino !== current.ino || own.dev !== current.dev) throw new AdminError('RECEIPT_IN_USE');
       await fs.unlink(join(this.directory, 'owner.lock')); await syncDirectory(this.directory);
-    } finally { await this.lock.close(); }
+    } finally { try { await this.lock.close(); } finally { this.mutex.close(); } }
   }
   close(): Promise<void> { this.closed = true; this.closePromise ??= this.lane.finally(() => this.releaseLock()); return this.closePromise; }
 }

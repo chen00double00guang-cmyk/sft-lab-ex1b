@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { MUTEX_FILE, PrivateFileMutex } from '../file-mutex.js';
 import { lstatSync, renameSync, rmdirSync, type Stats } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { parseStrictJson } from '../../../../packages/protocol/src/strict-json.js';
@@ -106,22 +107,36 @@ function openRepository(path: string): PrivateTree {
   try { return new PrivateTree(path, true); }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; return new PrivateTree(path); }
 }
+function mutexFor(root: PrivateTree): PrivateFileMutex {
+  root.check();
+  try { return PrivateFileMutex.acquire(join(root.path, MUTEX_FILE)); }
+  catch (error) {
+    if ((error as { code?: string }).code === 'MUTEX_IN_USE') throw new BackupError('BACKUP_IN_USE');
+    return unsafe();
+  }
+}
+function closeMutex(mutex: PrivateFileMutex | undefined): void {
+  try { mutex?.close(); } catch { throw new BackupError('BACKUP_CLOSE_UNCERTAIN'); }
+}
 function acquire(root: PrivateTree): Stats {
   for (let attempt = 0; attempt < 2; attempt++) {
-    try { root.write('owner.lock', json({ pid: process.pid, token: randomUUID() })); return root.identity('owner.lock'); }
+    try { root.write('owner.lock', json({ pid: process.pid, token: randomUUID(), version: 2 })); return root.identity('owner.lock'); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      const before = root.identity('owner.lock'), value = object(parseStrictJson(root.read('owner.lock', 256)), ['pid', 'token']); identifier(value.token);
+      const before = root.identity('owner.lock'), value = object(parseStrictJson(root.read('owner.lock', 256)), ['pid', 'token'], ['version']); identifier(value.token);
       const pid = integer(value.pid, 1, 0x7fffffff);
-      try { process.kill(pid, 0); throw new BackupError('BACKUP_IN_USE'); }
-      catch (probe) { if ((probe as NodeJS.ErrnoException).code !== 'ESRCH') throw probe; }
+      if (value.version !== undefined && value.version !== 2) unsafe();
+      if (value.version === undefined) {
+        try { process.kill(pid, 0); throw new BackupError('BACKUP_IN_USE'); }
+        catch (probe) { if ((probe as NodeJS.ErrnoException).code !== 'ESRCH') throw probe; }
+      }
       root.remove('owner.lock', before);
     }
   }
   throw new BackupError('BACKUP_IN_USE');
 }
 function snapshotNames(root: PrivateTree): string[] {
-  const all = root.names(); if (all.length > 65 || all.some(name => name !== 'owner.lock' && !names.test(name))) unsafe();
+  const all = root.names().filter(name => name !== MUTEX_FILE); if (all.length > 65 || all.some(name => name !== 'owner.lock' && !names.test(name))) unsafe();
   const ids = all.filter(name => name !== 'owner.lock').map(name => name.replace(/^\.partial-/, ''));
   if (new Set(ids).size !== ids.length) unsafe();
   for (const name of all.filter(name => name !== 'owner.lock')) { const tree = new PrivateTree(join(root.path, name)); tree.close(); }
@@ -160,7 +175,7 @@ function disjoint(parent: string, child: string): boolean {
 async function create(root: PrivateTree, request: Extract<SnapshotRequest, { command: 'create' }>): Promise<BackupResult> {
   if (!disjoint(request.dataDir, root.path) || !disjoint(root.path, request.dataDir)
     || request.config.securityStateDir && (!disjoint(request.config.securityStateDir, root.path) || !disjoint(root.path, request.config.securityStateDir))) unsafe();
-  if (root.names().length >= 65) throw new BackupError('BACKUP_LIMIT'); snapshotNames(root);
+  if (root.names().filter(name => name !== MUTEX_FILE).length >= 65) throw new BackupError('BACKUP_LIMIT'); snapshotNames(root);
   const source = new PrivateTree(request.dataDir), snapshotId = randomUUID(), partial = `.partial-${snapshotId}`;
   let tree: PrivateTree | undefined;
   try {
@@ -202,20 +217,20 @@ async function create(root: PrivateTree, request: Extract<SnapshotRequest, { com
 /** Hold the existing repository lock and source identities throughout an
  * offline reader. A partial directory can never be selected by UUID here. */
 export async function withVerifiedSnapshot<T>(path: string, snapshotId: string, read: (tree: PrivateTree, verified: Verified) => Promise<T>): Promise<T> {
-  identifier(snapshotId); const root = new PrivateTree(path); let lock: Stats | undefined, tree: PrivateTree | undefined;
+  identifier(snapshotId); const root = new PrivateTree(path); let lock: Stats | undefined, tree: PrivateTree | undefined, mutex: PrivateFileMutex | undefined;
   try {
-    lock = acquire(root); snapshotNames(root); tree = new PrivateTree(join(path, snapshotId));
+    mutex = mutexFor(root); lock = acquire(root); snapshotNames(root); tree = new PrivateTree(join(path, snapshotId));
     const verified = verifySnapshot(tree, snapshotId), result = await read(tree, verified);
     for (const [path, before] of verified.identities) { const after = tree.identity(path);
       if (!same(before, after) || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) unsafe(); }
     tree.check(); return result;
-  } finally { try { tree?.close(); } finally { try { if (lock) root.remove('owner.lock', lock); } finally { root.close(); } } }
+  } finally { try { tree?.close(); } finally { try { if (lock) root.remove('owner.lock', lock); } finally { try { root.close(); } finally { closeMutex(mutex); } } } }
 }
 
 export async function executeBackup(request: SnapshotRequest): Promise<BackupResult> {
-  const root = openRepository(request.root); let lock: Stats | undefined;
+  const root = openRepository(request.root); let lock: Stats | undefined, mutex: PrivateFileMutex | undefined;
   try {
-    lock = acquire(root);
+    mutex = mutexFor(root); lock = acquire(root);
     switch (request.command) {
       case 'create': return await create(root, request);
       case 'verify': {
@@ -225,5 +240,5 @@ export async function executeBackup(request: SnapshotRequest): Promise<BackupRes
       case 'prune': return prune(root);
       default: throw new BackupError('BACKUP_BAD_INPUT');
     }
-  } finally { try { if (lock) root.remove('owner.lock', lock); } finally { root.close(); } }
+  } finally { try { if (lock) root.remove('owner.lock', lock); } finally { try { root.close(); } finally { closeMutex(mutex); } } }
 }

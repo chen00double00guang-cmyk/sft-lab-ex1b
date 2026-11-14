@@ -78,7 +78,7 @@ async function safety(f: Fixture, changes: { change: SecurityChange; apply?: () 
   finally { await ledger.close(); }
 }
 async function directoryHashes(path: string) {
-  const result: Record<string, string> = {}; for (const name of (await fs.readdir(path)).sort()) { if (name !== 'owner.lock') result[name] = hash(await fs.readFile(join(path, name))); } return result;
+  const result: Record<string, string> = {}; for (const name of (await fs.readdir(path)).sort()) { if (name !== 'owner.lock' && name !== 'owner.mutex') result[name] = hash(await fs.readFile(join(path, name))); } return result;
 }
 
 test('offline restore replays current safety facts, burns old reset credentials, pins denials and copies independent objects and exact upload prefixes', async t => {
