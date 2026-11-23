@@ -81,6 +81,29 @@ async function download(f: Fixture, fileId: string, state: 'active' | 'paused' |
 }
 const evidence = (file: TransferFile) => ({ fileId: file.fileId, objectId: file.objectId, version: file.version, size: file.size, sha256: file.sha256 });
 
+test('user deletion explicitly authorizes the owner, rejects stale versions and replays the same receipt only',async t=>{
+  const f=await fixture(t), first=await publish(f), second=await publish(f,'second.txt');
+  const req={userId:f.user.userId,expectedAuthVersion:1,fileId:first.file.fileId,version:first.file.version,operationId:randomUUID(),dirs:[f.dirId],mode:'delete' as const};
+  await assert.rejects(f.db.call('files.userControl',{...req,dirs:[]}),{code:'ACCESS_DENIED'});
+  await assert.rejects(f.db.call('files.userControl',{...req,version:'100'}),{code:'ACCESS_DENIED'});
+  const other=await f.db.call('users.create',{username:'other',credential:{algorithm:'scrypt-v1',salt:randomBytes(16),hash:randomBytes(32)}});
+  await f.db.call('acl.replace',{userId:other.userId,rules:[{userId:other.userId,resourceKind:'directory',resourceId:f.dirId,actions:['LIST','READ','WRITE'],effect:'ALLOW',inherit:true}]});
+  await assert.rejects(f.db.call('files.userControl',{...req,userId:other.userId}),{code:'ACCESS_DENIED'});
+  await f.db.call('acl.replace',{userId:req.userId,rules:[{userId:req.userId,resourceKind:'directory',resourceId:f.dirId,actions:['LIST','READ'],effect:'ALLOW',inherit:true}]});
+  await assert.rejects(f.db.call('files.userControl',req),{code:'RESOURCE_NOT_FOUND'});
+  await f.db.call('acl.replace',{userId:req.userId,rules:[{userId:req.userId,resourceKind:'directory',resourceId:f.dirId,actions:['LIST','READ','WRITE'],effect:'ALLOW',inherit:true}]});
+  assert(await f.db.call('files.userControl',req));assert(await f.db.call('files.userControl',req));assert(await f.db.call('files.userControl',{...req,mode:'delete_status'}));
+  assert(!await f.db.call('files.userControl',{...req,userId:other.userId,mode:'delete_status'}));
+  await assert.rejects(f.db.call('files.userControl',{...req,fileId:second.file.fileId}),{code:'OPERATION_CONFLICT'});
+  assert.equal((await f.db.call('files.get',{fileId:first.file.fileId})).status,'UNAVAILABLE');assert.equal((await f.db.call('files.get',{fileId:second.file.fileId})).status,'AVAILABLE');
+});
+for(const state of ['active','paused','reset','receipt'] as const)test(`ordinary delete refuses ${state} download without invalidating it`,async t=>{
+ const f=await fixture(t),{file}=await publish(f),d=await download(f,file.fileId,state);
+ await assert.rejects(f.db.call('files.userControl',{userId:f.user.userId,expectedAuthVersion:1,fileId:file.fileId,version:file.version,operationId:randomUUID(),dirs:[f.dirId],mode:'delete'}),{code:'FILE_IN_USE'});
+ assert.equal((await f.db.call('tasks.get',{userId:f.user.userId,expectedAuthVersion:1,transferId:d.task.transferId})).state,d.task.state);
+ assert.equal((await f.db.call('files.get',{fileId:file.fileId})).status,'AVAILABLE');
+});
+
 test('retirement removes visibility and preserves quota until synchronized deletion is recorded exactly once', async t => {
   const f = await fixture(t), seed = await publish(f), proof = evidence(seed.file);
   const retired = await f.db.call('files.retire', { fileId: seed.file.fileId });

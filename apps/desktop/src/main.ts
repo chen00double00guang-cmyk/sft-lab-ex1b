@@ -21,6 +21,9 @@ import { DirectorySmokeTracker } from "./directory-smoke.js";
 import { UploadSmokeTracker } from "./upload-smoke.js";
 import { DownloadSmokeTracker } from "./download-smoke.js";
 import { resolveDownloadRetry } from "./download-retry.js";
+import {previewRoot,previewDestination,renderPreview,previewKind} from './preview.js';
+import {controlRequest,type FileControl} from '../../../packages/protocol/src/file-control.js';
+import {DeleteJournal} from './delete-journal.js';
 import type { TransferFile } from "../../../packages/protocol/src/index.js";
 import { SelectionGrants, sameSelectionScope } from "./selection-grants.js";
 import { KeySelectionGrants, captureKeyFile } from "./key-grants.js";
@@ -37,6 +40,8 @@ import {
   validDirectoryId,
   validTaskCommand,
   validUploadInput,
+  validUploadName,
+  safeCode,
   validUploadResumeInput,
   validDownloadInput,
   validDownloadCommand,
@@ -126,7 +131,7 @@ const downloadAdmissions = new Set<string>();
 let quitPromptOpen = false;
 let currentSession = emptySession();
 let profileGrant: { profile: ClientProfile; summary: ProfileSummary } | null = null;
-const pendingRequests = new Map<string, { timer: ReturnType<typeof setTimeout>; resolve: (result: ActionResult) => void }>();
+const pendingRequests = new Map<string, { timer: ReturnType<typeof setTimeout>|undefined; resolve: (result: ActionResult) => void }>();
 const terminations = new Map<UtilityProcess, Promise<TerminationResult>>();
 const shutdownResults = new Map<UtilityProcess, AgentShutdownResult>();
 let smokeCredentialsIssued = false;
@@ -137,6 +142,20 @@ let smokeFixtureDirectory: string | null = null;
 let smokeDownloadPath: string | null = null;
 let smokeDownloadVerification: Promise<void> | null = null;
 let taskIndexRoot: string | null = null;
+let previewDir:string|null=null;
+let journal:DeleteJournal;
+const deletingLocally=new Set<string>();
+type View={token:string;scope:SelectionScope;file:TransferFile;abort:AbortController;folder?:string;loading:boolean;ready:boolean;work?:Promise<unknown>};
+let viewer:View|null=null;
+let closingView:Promise<void>|null=null;
+function authorizedView(v:View){return viewer===v&&currentSession.revokedView!==v.token&&!v.abort.signal.aborted&&sameSelectionScope(v.scope,selectionScope())&&visibleDownload(v.file.fileId)?.version===v.file.version;}
+function dismissView(token?:string):Promise<void>{const v=viewer;if(!v||token&&v.token!==token)return closingView??Promise.resolve();viewer=null;v.abort.abort();
+  const child=agent;const work=(async()=>{const stop=await requestAgent({operation:'close-preview',token:v.token});await v.work?.catch(()=>undefined);
+    // An uncertain preview cleanup blocks only the viewer. Never kill a healthy shared Agent
+    // to release this slot. Normal shutdown / an independently detected exit proves ownership ended.
+    if(stop.status!=='ok'&&child&&child===agent){await new Promise<void>(resolve=>child.once('exit',()=>resolve()));}
+    if(v.folder)await rm(v.folder,{recursive:true,force:true});})();
+  closingView=work.catch(()=>{process.stderr.write('SFT_PREVIEW_CLEANUP_PENDING\n');}).finally(()=>{closingView=null;});return closingView;}
 let directoryRequestPending = false;
 let agentRuntime: AgentRuntime = {
   state: "starting",
@@ -391,6 +410,8 @@ async function importProfile(): Promise<ProfileResult> {
 }
 
 type Operation = { operation: "connect"; profile: ClientProfile } | { operation: "login"; username: string; password: string }
+  | {operation:'preview';download:AuthorizedDownload} | {operation:'close-preview';token:string}
+  | {operation:'file-control';command:FileControl}
   | { operation: "unlock-key"; key: AuthorizedKey; passphrase: Uint8Array }
   | { operation: "login-key" | "lock-key" }
   | { operation: "logout" | "disconnect" } | { operation: "directory"; command: DirectoryCommand }
@@ -401,18 +422,21 @@ type Operation = { operation: "connect"; profile: ClientProfile } | { operation:
 function requestAgent(operation: Operation): Promise<ActionResult> {
   const child = agent;
   if (!child || agentRuntime.state !== "ready" || shuttingDown) return Promise.resolve(actionError("AGENT_UNAVAILABLE"));
-  if (pendingRequests.size >= 4) return Promise.resolve(actionError("BUSY"));
+  if (pendingRequests.size >= (operation.operation==='close-preview'?5:4)) return Promise.resolve(actionError("BUSY"));
   const requestId = randomUUID();
   const command: AgentRequest = { version: 1, type: "request", requestId, ...operation };
   return new Promise<ActionResult>(resolve => {
-    const timer = setTimeout(() => {
+    // Close invalidated the token synchronously. Its sole reserved slot may await both
+    // cancellation and unwatch; neither latency is evidence of process failure.
+    const timer = operation.operation==='close-preview'?undefined:setTimeout(() => {
       pendingRequests.delete(requestId);
       resolve(actionError("OPERATION_TIMEOUT"));
-      if (agent === child) {
+      if (operation.operation==='preview'){void dismissView(operation.download.operationId);}
+      else if (agent === child) {
         currentSession = emptySession("OPERATION_TIMEOUT"); agentRuntime = { ...agentRuntime, state: "restarting" }; publishStatus();
         void terminateAgent(child, "REQUEST_TIMEOUT");
       }
-    }, ["login", "unlock-key", "login-key"].includes(operation.operation) ? 35_000 : operation.operation === "connect" ? 25_000 : 12_000);
+    }, operation.operation==='preview'?600_000:["login", "unlock-key", "login-key"].includes(operation.operation) ? 35_000 : operation.operation === "connect" ? 25_000 : 12_000);
     pendingRequests.set(requestId, { timer, resolve });
     try { child.postMessage(command); }
     catch {
@@ -629,16 +653,39 @@ function registerIpc(): void {
       || !currentSession.directory.actions.includes("WRITE")) return actionError("INVALID_UPLOAD");
     try {
       const grant = selections.consumeSource(input.selectionId, scope);
+      const name = grant.selection.name.normalize('NFC');
+      if (!validUploadName(name)) return actionError('INVALID_UPLOAD');
       const bytes = BigInt(grant.selection.sizeBytes ?? "-1");
       if (bytes < 0n || bytes > 2147483648n) return actionError("FILE_TOO_LARGE");
       const operationId = randomUUID(); uploadAdmissions.add(operationId);
       const admittedAt = performance.now();
-      const result = await requestAgent({ operation: "upload", upload: { operationId, dirId: input.dirId, name: input.name,
+      const result = await requestAgent({ operation: "upload", upload: { operationId, dirId: input.dirId, name,
         path: grant.selectedPath, identity: grant.identity, size: Number(bytes), scope } });
       if (result.status === "error") { uploadAdmissions.delete(operationId); return result; }
-      if (uploadSmoke) uploadSmokeTracker.admitted(input, operationId, performance.now() - admittedAt, currentSession);
+      if (uploadSmoke) uploadSmokeTracker.admitted({ ...input, name }, operationId, performance.now() - admittedAt, currentSession);
       return { status: "accepted", operationId };
     } catch (error) { return actionError(error); }
+  });
+  ipcMain.handle(IPC.closeView,async(event,...args:unknown[])=>{validateInvocation(event,args,1);if(validDirectoryId(args[0]))await dismissView(args[0]);});
+  ipcMain.handle(IPC.pendingDelete,async(event,...args:unknown[])=>{validateInvocation(event,args,1);const key=currentSession.filePrincipal,id=args[0];if(!selectionScope()||!key||key==='null'||(id!==null&&!validDirectoryId(id)))return [];const ops=id===null?await journal.list(key):[await journal.get(key,id)].filter(Boolean);return currentSession.filePrincipal===key?ops:[];});
+  ipcMain.handle(IPC.fileControl,async(event,...args:unknown[])=>{validateInvocation(event,args,1);const op=args[0],scope=selectionScope();
+    if(!controlRequest(op)||!['permissions','delete','delete_status'].includes(op.action)||!currentSession.fileControls||!scope)return actionError('ACCESS_DENIED');
+    if(op.action!=='delete_status'&&(visibleDownload(op.fileId)?.version!==op.version||!currentSession.directory.actions.includes('WRITE')))return actionError('ACCESS_DENIED');
+    const key=currentSession.filePrincipal;if(!key||key==='null')return actionError('AUTH_REQUIRED');
+    const slot=key+':'+op.fileId;if(op.action==='delete'&&deletingLocally.has(slot))return actionError('BUSY');if(op.action==='delete')deletingLocally.add(slot);let repeat=false;
+    try{if(op.action==='delete'){repeat=!!await journal.get(key,op.fileId);await journal.put(key,op);}if(!sameSelectionScope(scope,selectionScope()))return actionError('CONNECTION_CLOSED');
+      const r=await requestAgent({operation:'file-control',command:op});
+      if((op.action==='delete'&&(r.status==='ok'||(!repeat&&['FILE_IN_USE','ACCESS_DENIED','RESOURCE_NOT_FOUND','OPERATION_CONFLICT'].includes(r.code))))||(op.action==='delete_status'&&r.status==='ok'))await journal.clear(key,op.fileId,op.operationId);
+      return sameSelectionScope(scope,selectionScope())?r:actionError('CONNECTION_CLOSED');}catch{return actionError('DELETE_RECEIPT_UNAVAILABLE');}finally{if(op.action==='delete')deletingLocally.delete(slot);}});
+  ipcMain.handle(IPC.fileView,async(event,...args:unknown[])=>{validateInvocation(event,args,4);const [id,version,token,page]=args;
+    if(closingView)return actionError('BUSY');if(!validDirectoryId(id)||typeof version!=='string'||!validDirectoryId(token)||typeof page!=='number'||!Number.isInteger(page)||page<1||page>2000||!currentSession.fileControls||!previewDir)return actionError('PREVIEW_UNAVAILABLE');
+    const file=visibleDownload(id),scope=selectionScope();if(!scope||!file||file.version!==version||!previewKind(file.name,file.size))return actionError('PREVIEW_UNAVAILABLE');
+    if(viewer && (viewer.token!==token||viewer.file.fileId!==id||viewer.loading||!authorizedView(viewer)))return actionError('BUSY');
+    const v:View=viewer??{token,scope,file,abort:new AbortController(),loading:false,ready:false};viewer=v;v.loading=true;
+    const root=previewDir;const work=(async()=>{if(!v.ready){const dest=await previewDestination(root);v.folder=dest.folder;
+      if(!authorizedView(v))throw Object.assign(new Error(),{code:'SELECTION_SCOPE'});const r=await requestAgent({operation:'preview',download:{operationId:token,scope,file,selection:dest.selection}});if(r.status!=='ok')throw Object.assign(new Error(),{code:r.code});if(!authorizedView(v))throw Object.assign(new Error(),{code:'SELECTION_SCOPE'});v.ready=true;}
+      const out=await renderPreview(path.join(v.folder!,'content'),file,page,v.abort.signal);if(!authorizedView(v))throw new Error();return out;})();v.work=work;
+    try{return await work;}catch(e){await dismissView(token);return actionError(safeCode(e,'PREVIEW_UNAVAILABLE'));}finally{v.loading=false;}
   });
   ipcMain.handle(IPC.taskCommand, (event, ...args: unknown[]) => {
     validateInvocation(event, args, 1); const command = args[0];
@@ -880,6 +927,7 @@ function startAgent(): void {
       restartCount: restartTimes.length,
     };
     currentSession = message.session;
+    if(viewer&&!authorizedView(viewer))void dismissView();
     if (!sameKeyScope(beforeKeyScope, keySelectionScope())) keySelections.clear();
     if (!sameSelectionScope(beforeScope, selectionScope())) { selections.clear(); uploadAdmissions.clear(); downloadAdmissions.clear(); }
     for (const task of currentSession.uploads) uploadAdmissions.delete(task.operationId);
@@ -905,6 +953,7 @@ function startAgent(): void {
     if (!shuttingDown) shutdownResults.delete(child);
     if (agent !== child) return;
     agent = null;
+    void dismissView();
     rejectPending("AGENT_UNAVAILABLE");
     currentSession = emptySession("AGENT_RESTARTED");
     selections.clear(); keySelections.clear(); uploadAdmissions.clear(); downloadAdmissions.clear();
@@ -930,6 +979,7 @@ function startAgent(): void {
 
 async function shutdownAndQuit(): Promise<void> {
   if (shuttingDown) return;
+  const previewClosing=dismissView();
   shuttingDown = true;
   if (restartTimer) clearTimeout(restartTimer);
   if (startupTimer) clearTimeout(startupTimer);
@@ -947,7 +997,7 @@ async function shutdownAndQuit(): Promise<void> {
     }
   }
   if (smokeFixtureDirectory) await rm(smokeFixtureDirectory, { recursive: true, force: true }).catch(() => { exitCode = 1; });
-  shutdownComplete = true;
+  await previewClosing;shutdownComplete = true;
   app.exit(exitCode);
 }
 function hasActiveUploads(): boolean {
@@ -1024,7 +1074,9 @@ async function createWindow(): Promise<void> {
   window.webContents.on("will-navigate", (event) => event.preventDefault());
   window.webContents.on("will-attach-webview", (event) => event.preventDefault());
   window.webContents.on("did-start-loading", () => { rendererReady = false; });
+  window.webContents.on('did-start-loading',()=>{void dismissView();});
   window.webContents.on("render-process-gone", () => {
+    void dismissView();
     rendererReady = false;
     failSmoke("RENDERER_EXITED");
   });
@@ -1056,6 +1108,8 @@ void app.whenReady().then(async () => {
   if (!instanceLock) return;
   await mkdir(app.getPath("userData"), { recursive: true, mode: 0o700 });
   taskIndexRoot = path.join(await realpath(app.getPath("userData")), "sft-task-state");
+  journal=new DeleteJournal(path.join(app.getPath('userData'),'sft-delete-journal'));
+  previewDir=await previewRoot(app.getPath('userData')).catch(()=>null);
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: app.name, submenu: [{ role: "about" }, { type: "separator" }, { role: "quit", label: "退出 SFT" }] },
     { label: "编辑", submenu: [{ role: "undo", label: "撤销" }, { role: "redo", label: "重做" }, { type: "separator" },

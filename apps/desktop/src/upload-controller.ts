@@ -23,6 +23,7 @@ export interface UploadControllerOptions {
   resumeEnabled?(): boolean;
   index?: UploadIndexPort;
   onChange(): void;
+  onPublished?(dirId: string, name: string, fileId: string): void;
   openSource?: typeof SourceFile.open;
   hashPool?: Pick<HashPool, "hash" | "close"> & Partial<Pick<HashPool, "runBounded">>;
   now?: () => number;
@@ -216,7 +217,8 @@ export class DesktopUploadController {
             } } : {}) });
       source = undefined; record.handle = handle;
       this.progress(handle.snapshot());
-      await handle.done;
+      const completed = await handle.done;
+      if (this.current(record) && completed.state === 'COMPLETED' && completed.file) this.options.onPublished?.(completed.dirId, completed.file.name, completed.file.fileId);
       this.progress(handle.snapshot());
     } catch (error) {
       if (this.current(record)) {

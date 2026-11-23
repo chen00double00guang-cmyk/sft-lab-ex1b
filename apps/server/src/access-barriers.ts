@@ -99,12 +99,12 @@ export class AccessBarriers {
       this.pending--; this.revision++;
     } };
   }
-  fence(userId: string, rules: readonly AccessRule[]): { denied(task: TaskSnapshot): boolean; release(): void } {
+  fence(userId: string, rules: readonly AccessRule[]): { denied(task: TaskSnapshot): boolean; deniedRead(fileId:string,dirId:string):boolean;release(): void } {
     if (this.pending >= 16 || this.revision >= Number.MAX_SAFE_INTEGER - 32) throw new DatabaseError('SERVICE_MAINTENANCE');
     const policy = this.compile(userId, rules), policies = this.policies.get(userId) ?? new Set<Policy>();
     policies.add(policy); this.policies.set(userId, policies); this.pending++; this.revision++;
     let released = false;
-    return { denied: task => { const { path, action } = this.taskPath(task); return !this.permits(policy, path, action); },
+    return { deniedRead:(id,dirId)=>!this.permits(policy,{kind:'file',id,ancestorDirectoryIds:[dirId,...this.path(dirId).ancestorDirectoryIds]},'READ'), denied: task => { const { path, action } = this.taskPath(task); return !this.permits(policy, path, action); },
       release: () => {
         if (released) return; released = true; policies.delete(policy); this.pending--; this.revision++;
         if (!policies.size) this.policies.delete(userId);

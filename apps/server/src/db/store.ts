@@ -65,6 +65,8 @@ export class MetadataStore {
       await migrateUserKeys(store.db, databasePath, store.originalVersion === 5);
       await migrateTaskCredentials(store.db, databasePath, store.originalVersion === 6);
       await migrateFileRetirements(store.db, databasePath, store.originalVersion === 7);
+      // Additive receipt ledger: one durable operation per retired file. Existing v8 snapshots have no receipts.
+      store.db.exec(`CREATE TABLE IF NOT EXISTS user_file_deletions(user_id TEXT NOT NULL REFERENCES users(id),operation_id TEXT NOT NULL,file_id TEXT NOT NULL UNIQUE REFERENCES files(id),version TEXT NOT NULL,PRIMARY KEY(user_id,operation_id))`);
       store.wal = new WalBudget(store.db, databasePath);
       store.auditBudget = new AuditBudget(store.db, databasePath);
       store.catalog = new CatalogStore(store.db, (event, userId, code) => store.audit(event, userId, code),
@@ -339,6 +341,28 @@ export class MetadataStore {
       case 'files.inspect': return this.files.inspect(input);
       case 'files.get': return this.files.lookup(input);
       case 'files.retire': return this.files.retire(input);
+      case 'files.deleteDenied': {const q=object(input,['userId','fileId','operationId','code']);
+        this.audit('USER_FILE_DELETE_REJECTED',identifier(q.userId),typeof q.code==='string'&&/^[A-Z_]{1,64}$/.test(q.code)?q.code:'DENIED',identifier(q.operationId),null,null,identifier(q.fileId));return true;}
+      case 'files.userControl': {
+        const q=input as DbCommands['files.userControl']['input'];const uid=identifier(q.userId),fid=identifier(q.fileId),op=identifier(q.operationId);
+        if(!['permissions','delete','delete_status'].includes(q.mode)||!Array.isArray(q.dirs)||q.dirs.length>256||!q.dirs.every(v=>identifier(v)===v)||typeof q.version!=='string'||!/^\d{1,20}$/.test(q.version))throw new DatabaseError('DB_BAD_REQUEST');
+        return this.db.transaction(()=>{
+          const actor=this.getUser(uid);if(!actor||!actor.enabled||actor.auth_version!==q.expectedAuthVersion)throw new DatabaseError('AUTH_REQUIRED');
+          const receipt=this.db.prepare('SELECT file_id,version FROM user_file_deletions WHERE user_id=? AND operation_id=?').get(uid,op) as {file_id:string;version:string}|undefined;
+          if(receipt){if(receipt.file_id!==fid||receipt.version!==q.version)throw new DatabaseError('OPERATION_CONFLICT');return q.mode!=='permissions';}
+          if(q.mode==='delete_status')return false;
+          const row=this.db.prepare("SELECT owner_id,dir_id,version,committed_at_ms FROM files WHERE id=? AND status='AVAILABLE'").get(fid) as {owner_id:string;dir_id:string;version:string;committed_at_ms:number}|undefined;
+          if(!row||row.owner_id!==uid||row.version!==q.version||!q.dirs.includes(row.dir_id)){if(q.mode==='permissions')return false;throw new DatabaseError('ACCESS_DENIED');}
+          for(const [resourceKind,resourceId,action] of [['directory',row.dir_id,'WRITE'],['file',fid,'READ']])this.catalog.authorize({userId:uid,expectedAuthVersion:q.expectedAuthVersion,resourceKind,resourceId,action});
+          if(q.mode==='permissions')return true;
+          if(this.db.prepare("SELECT 1 FROM transfers WHERE file_id=? AND direction='download' AND state NOT IN ('COMPLETED','FAILED','CANCELLED','EXPIRED') LIMIT 1").get(fid))throw new DatabaseError('FILE_IN_USE');
+          this.auditBudget.admitOrdinary();this.wal.admitUpload();
+          this.db.prepare('INSERT INTO user_file_deletions VALUES(?,?,?,?)').run(uid,op,fid,q.version);
+          this.db.prepare('INSERT INTO file_retirements(file_id,requested_at_ms,completed_at_ms) VALUES(?,?,NULL)').run(fid,Math.max(Date.now(),row.committed_at_ms));
+          this.db.prepare("UPDATE files SET status='UNAVAILABLE' WHERE id=?").run(fid);
+          this.audit('USER_FILE_DELETED',uid,'OK',op,null,null,fid);return true;
+        }).immediate();
+      }
       case 'files.retirementComplete': return this.files.complete(input);
       case 'files.retirementDebts': return this.files.inspect(input, true);
       case 'files.retirementBatch': return this.files.inspect(input, true, true);

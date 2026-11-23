@@ -217,6 +217,7 @@ export class TransferCoordinator {
       version: file.version, size: file.size, sha256: file.sha256 }, { beforeDispatch: () => this.retirementSafe(fileId) });
     return { ...completed, invalidatedDownloads: requested.invalidatedDownloads, state: 'RETIRED' as const, cleanupErrorCode: null };
   }
+  fileInUse(fileId:string){return this.downloads.usesFile(fileId)||this.resumes.usesFile(fileId)||[...this.uploads.values()].some(u=>u.intent?.fileId===fileId||u.task.file?.fileId===fileId);}
   cleanupStatus() { return { running: this.collecting !== null, last: this.lastCollection ? { ...this.lastCollection } : null }; }
   collectGarbage(): Promise<GarbageCollection> {
     if (this.collecting) return Promise.reject(new DatabaseError('CLEANUP_BUSY'));

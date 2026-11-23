@@ -6,6 +6,7 @@ import type { DownloadSelection } from "../../../packages/storage/src/client-fil
 import type { KeyEnrollment, KeyFileSelection } from "../../../packages/security/src/key-material.js";
 
 export const IPC = {
+  fileView:'sft:file-view', closeView:'sft:close-view', fileControl:'sft:file-control', pendingDelete:'sft:pending-delete',
   snapshot: "sft:snapshot", statusChanged: "sft:status-changed", rendererReady: "sft:renderer-ready",
   selectSource: "sft:select-source", selectDestination: "sft:select-destination", releaseSelection: "sft:release-selection",
   importProfile: "sft:import-profile", connect: "sft:connect", loginPassword: "sft:login-password",
@@ -38,12 +39,16 @@ export interface DesktopDirectory {
   hasNext: boolean;
   code: string | null;
   needsRefresh: boolean;
+  publication?: { name: string; fileId: string; sequence: number; failed: boolean; items:{name:string;fileId:string}[] };
 }
 export function emptyDirectory(): DesktopDirectory {
   return { state: "idle", dirId: null, breadcrumbs: [], entries: [], actions: [], page: 1,
     canPrevious: false, hasNext: false, code: null, needsRefresh: false };
 }
 export interface DesktopSession extends SessionSnapshot {
+  fileControls?:boolean;
+  filePrincipal?:string;
+  revokedView?:string;
   requiresLoginAgain: boolean;
   directory: DesktopDirectory;
   uploads: UploadTaskView[];
@@ -85,7 +90,7 @@ export interface KeySelectionSummary {
 }
 export type KeySelectionResult = { status: "selected"; selection: KeySelectionSummary } | { status: "cancelled" }
   | Extract<ActionResult, { status: "error" }>;
-export interface UploadInput { selectionId: string; dirId: string; name: string }
+export interface UploadInput { selectionId: string; dirId: string }
 export interface UploadResumeInput { operationId: string; selectionId: string }
 export interface TaskCommand { operationId: string; action: "cancel" | "refresh" | "pause" }
 export interface DownloadInput { selectionId: string; fileId: string }
@@ -128,6 +133,10 @@ export type SmokeBootstrap = { flow: "g1" | "g2-directory" | "g2-upload" | "g2-d
   { phase: "authenticate"; profile: ProfileSummary; username: string; password: string }
   | { phase: "verify"; agentPid: number; connectionId: string; userId: string; uploadOperationId?: string; downloadOperationId?: string });
 export interface DesktopApi {
+  pendingDelete(fileId?:string):Promise<import('../../../packages/protocol/src/file-control.js').FileControl[]>;
+  fileControl(op:import('../../../packages/protocol/src/file-control.js').FileControl):Promise<ActionResult>;
+  fileView(fileId:string,version:string,token:string,page:number):Promise<import('./preview.js').PreviewPage|Extract<ActionResult,{status:'error'}>>;
+  closeView(token:string):Promise<void>;
   getSnapshot(): Promise<RuntimeSnapshot>; rendererReady(): Promise<void>;
   importProfile(): Promise<ProfileResult>; connect(selectionId: string): Promise<ActionResult>;
   loginPassword(username: string, password: string): Promise<ActionResult>;
@@ -151,6 +160,8 @@ export interface AgentStatusMessage {
   startedAt: string; uptimeSeconds: number; session: DesktopSession;
 }
 export type AgentRequest = { version: 1; type: "request"; requestId: string } & (
+  | {operation:'preview';download:AuthorizedDownload} | {operation:'close-preview';token:string}
+  | {operation:'file-control';command:import('../../../packages/protocol/src/file-control.js').FileControl}
   | { operation: "connect"; profile: ClientProfile }
   | { operation: "login"; username: string; password: string }
   | { operation: "unlock-key"; key: AuthorizedKey; passphrase: Uint8Array }
@@ -218,8 +229,8 @@ export function validUploadName(value: unknown): value is string {
 export function validUploadInput(value: unknown): value is UploadInput {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const input = value as Record<string, unknown>;
-  return Object.keys(input).length === 3 && Object.keys(input).every(key => ["selectionId", "dirId", "name"].includes(key))
-    && validDirectoryId(input.selectionId) && validDirectoryId(input.dirId) && validUploadName(input.name);
+  return Object.keys(input).length === 2 && Object.keys(input).every(key => ["selectionId", "dirId"].includes(key))
+    && validDirectoryId(input.selectionId) && validDirectoryId(input.dirId);
 }
 export function validTaskCommand(value: unknown): value is TaskCommand {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;

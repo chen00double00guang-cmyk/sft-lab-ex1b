@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {setTimeout as delay} from 'node:timers/promises';
 import { AgentSessionController, type SessionPort } from '../apps/desktop/src/session-controller.js';
 import { DirectorySmokeTracker } from '../apps/desktop/src/directory-smoke.js';
 import { emptySession, validDirectoryCommand, validDirectoryRequest, type DirectoryCommand } from '../apps/desktop/src/shared.js';
@@ -70,6 +71,28 @@ test('directory IPC commands strictly reject arbitrary paths, cursors, limits an
     { dirId: root, cursor: '' }, { dirId: root, cursor: '../' }, { dirId: root, cursor: 'a'.repeat(2049) }]) {
     assert.equal(validDirectoryRequest(value), false);
   }
+});
+
+test('publication preserves the page cursor, coalesces a burst and issues one trailing LIST', async t=>{
+  const f=fixture(t);await f.login();f.fake.handler=async input=>response(input.dirId,[directory(child)],input.cursor?null:'cursor_page_2');
+  await f.controller.browseDirectory({action:'open',dirId:root});await f.controller.browseDirectory({action:'next'});
+  const started=deferred<void>(),release=deferred<void>(),trailing=deferred<void>();let n=0;
+  f.fake.handler=async q=>{assert.equal(q.cursor,'cursor_page_2');if(++n===1){started.resolve();await release.promise;}else trailing.resolve();return response(root,[directory(child)]);};
+  for(let i=0;i<4;i++)f.controller['publishedFile'](root,`file-${i}`,id(20+i));await started.promise;
+  assert.equal(f.controller.snapshot().directory.state,'ready');assert.equal(f.controller.snapshot().directory.page,2);
+  for(let i=0;i<4;i++)f.controller['publishedFile'](root,`later-${i}`,id(30+i));release.resolve();await trailing.promise;await delay(0);
+  assert.equal(n,2);assert.deepEqual(f.controller.snapshot().directory.publication?.items.map(i=>i.name),['later-0','later-1','later-2','later-3']);assert(f.controller.snapshot().directory.canPrevious);
+});
+test('a slow background LIST never delays foreground navigation or reinstates old entries',async t=>{
+ const f=fixture(t);await f.login();await f.controller.browseDirectory({action:'open',dirId:root});const started=deferred<void>(),release=deferred<void>();
+ f.fake.handler=async q=>{if(q.dirId===root){started.resolve();await release.promise;return response(root,[directory(child)]);}return response(otherRoot);};
+ f.controller['publishedFile'](root,'new.pdf',id(13));await started.promise;await f.controller.browseDirectory({action:'open',dirId:otherRoot});release.resolve();await delay(0);
+ assert.equal(f.controller.snapshot().directory.dirId,otherRoot);assert.deepEqual(f.controller.snapshot().directory.entries,[]);
+});
+test('directory revalidation clears entries and effective rights on revocation',async t=>{
+ const f=fixture(t);await f.login();f.fake.handler=async()=>response(root,[directory(child)]);await f.controller.browseDirectory({action:'open',dirId:root});
+ const seen=deferred<void>();f.fake.handler=async()=>{seen.resolve();throw failure('RESOURCE_NOT_FOUND')};f.controller['publishedFile'](root,'x',id(12));await seen.promise;await delay(0);
+ const d=f.controller.snapshot().directory;assert.deepEqual(d.entries,[]);assert.deepEqual(d.actions,[]);assert(d.publication?.failed);
 });
 
 test('directory requires login and accepts only roots, visible children and visited breadcrumbs', async t => {

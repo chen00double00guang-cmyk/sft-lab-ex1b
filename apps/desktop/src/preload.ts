@@ -1,7 +1,12 @@
 import { contextBridge, ipcRenderer } from "electron";
+import {controlRequest} from '../../../packages/protocol/src/file-control.js';
 import { IPC, actionError, validCredentials, validKeyPassphrase, validDirectoryCommand, validDirectoryId, validDownloadInput, validDownloadCommand, validUploadInput, validUploadResumeInput, validTaskCommand, type ActionResult, type DesktopApi, type FileSelection, type KeySelectionResult, type ProfileResult, type RuntimeSnapshot, type SelectionResult, type SmokeBootstrap, type UploadResult } from "./shared.js";
 
 const api: DesktopApi = {
+  pendingDelete:(id)=>id===undefined||validDirectoryId(id)?ipcRenderer.invoke(IPC.pendingDelete,id??null):Promise.resolve([]),
+  fileControl:r=>controlRequest(r)&&['permissions','delete','delete_status'].includes(r.action)?ipcRenderer.invoke(IPC.fileControl,r):Promise.resolve(actionError('INVALID_INPUT')),
+  fileView:(id,version,token,page)=>validDirectoryId(id)&&validDirectoryId(token)&&typeof version==='string'&&Number.isSafeInteger(page)?ipcRenderer.invoke(IPC.fileView,id,version,token,page):Promise.resolve(actionError('INVALID_INPUT')),
+  closeView:token=>validDirectoryId(token)?ipcRenderer.invoke(IPC.closeView,token):Promise.resolve(),
   getSnapshot: () => ipcRenderer.invoke(IPC.snapshot) as Promise<RuntimeSnapshot>,
   rendererReady: () => ipcRenderer.invoke(IPC.rendererReady) as Promise<void>,
   importProfile: () => ipcRenderer.invoke(IPC.importProfile) as Promise<ProfileResult>,

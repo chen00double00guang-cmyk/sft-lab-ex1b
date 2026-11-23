@@ -51,7 +51,7 @@ async function restrictTree(directory: string): Promise<void> {
 }
 
 /** Creates an isolated local fixture. No listeners or desktop processes are started. */
-export async function initLocal(options: { directory?: string; workerUrl?: URL; port?: number } = {}): Promise<LocalEnvironment> {
+export async function initLocal(options: { directory?: string; workerUrl?: URL; port?: number; demoDeleteOwn?: 'alice' } = {}): Promise<LocalEnvironment> {
   const requested = options.directory ?? '.runtime/local';
   const port = options.port ?? 7443;
   if (typeof requested !== 'string' || requested.trim().length === 0 || /[\p{C}]/u.test(requested)
@@ -128,6 +128,7 @@ export async function initLocal(options: { directory?: string; workerUrl?: URL; 
 
     database = new DatabaseClient(join(data, 'metadata', 'metadata.db'), { workerUrl });
     const accounts: { username: string; password: string }[] = [];
+    const deleteOwnGrants:{userId:string;dirId:string}[]=[];
     for (const username of ['alice', 'bob', 'carol', 'dave', 'eve']) {
       const password = randomBytes(24).toString('base64url');
       const bytes = Buffer.from(password, 'utf8');
@@ -136,7 +137,8 @@ export async function initLocal(options: { directory?: string; workerUrl?: URL; 
         try {
           const user = await database.call('users.create', { username, credential });
           const root = await database.call('directories.create', { parentId: null, name: `${username} 的文件` });
-          await database.call('directories.create', { parentId: root.dirId, name: '实验资料' });
+          const child=await database.call('directories.create', { parentId: root.dirId, name: '实验资料' });
+          if(options.demoDeleteOwn==='alice'&&username==='alice')deleteOwnGrants.push({userId:user.userId,dirId:child.dirId});
           await database.call('acl.replace', { userId: user.userId, rules: [{ userId: user.userId,
             resourceKind: 'directory', resourceId: root.dirId, actions: username === 'eve' ? ['LIST', 'READ'] : ['LIST', 'READ', 'WRITE'],
             effect: 'ALLOW', inherit: true }] });
@@ -149,6 +151,7 @@ export async function initLocal(options: { directory?: string; workerUrl?: URL; 
     database = undefined;
     await writeExclusive(result.accountsFile, `${JSON.stringify({ schemaVersion: 1, accounts }, null, 2)}\n`);
     await writeExclusive(result.serverConfigFile, `${JSON.stringify({ schemaVersion: 1, host: '127.0.0.1', port,
+      ...(deleteOwnGrants.length?{deleteOwnGrants}:{}),
       dataDir: '../data', securityStateDir: '../security', certFile: '../server-secrets/server.pem', keyFile: '../server-secrets/server.key' }, null, 2)}\n`);
     await writeExclusive(result.clientProfileFile, `${JSON.stringify({ schemaVersion: 1, id: randomUUID(),
       displayName: '本机实验服务器', host: '127.0.0.1', port, servername: 'localhost',
@@ -174,10 +177,11 @@ export async function initLocal(options: { directory?: string; workerUrl?: URL; 
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
-  const options: { directory?: string; port?: number } = {};
+  const options: { directory?: string; port?: number; demoDeleteOwn?: 'alice' } = {};
   for (let index = 0; index < args.length; index += 2) {
     const key = args[index], value = args[index + 1];
     if (key === '--directory' && value && options.directory === undefined) options.directory = value;
+    else if(key==='--demo-delete-own' && value==='alice' && !options.demoDeleteOwn)options.demoDeleteOwn='alice';
     else if (key === '--port' && value && /^\d+$/.test(value) && options.port === undefined) options.port = Number(value);
     else throw new InitLocalError('INIT_BAD_OPTIONS');
   }

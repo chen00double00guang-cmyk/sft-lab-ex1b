@@ -207,6 +207,7 @@ export class ResumeCoordinator {
   fenceAccess(userId: string, denied: (task: TaskSnapshot) => boolean): () => Promise<void> {
     return this.fence(job => job.actor.userId === userId && denied(job.task));
   }
+  usesFile(fileId:string){return [...this.jobs.values()].some(job=>job.task.direction==='download'&&job.task.file.fileId===fileId);}
   fenceFile(fileId: string): () => Promise<void> {
     const drain = this.fence(job => job.task.direction === 'download' && job.task.file.fileId === fileId);
     return async () => { await drain(); this.files.assertCloseSafe(); this.hashes.assertCloseSafe(); };

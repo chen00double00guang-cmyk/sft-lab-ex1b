@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { prepareTestRuntime } from './test-runtime.mjs';
 
 // Run from a frozen source tree. Logs and the complete source manifest remain
 // private; the reviewable evidence contains their hashes and actual exit status.
@@ -51,7 +52,7 @@ async function run(name, command, args) {
   return { ok: result.code === 0, output: content.toString('utf8') };
 }
 
-await fs.mkdir(join(root, '.runtime'), { recursive: true, mode: 0o700 });
+await prepareTestRuntime(root);
 await fs.mkdir(join(root, 'docs/验收证据'), { recursive: true });
 const before = await snapshot();
 await fs.writeFile(join(root, `${prefix}-source.json`), `${JSON.stringify(before, null, 2)}\n`, { flag: 'wx', mode: 0o600 });

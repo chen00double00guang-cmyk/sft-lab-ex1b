@@ -39,7 +39,7 @@ export class UploadSmokeTracker {
       && selection.kind === "source" && selection.sizeBytes && /^[a-f0-9]{64}$/.test(sha256));
     this.fixture = { selection: { ...selection }, sha256 }; this.connectionId = session.connectionId; this.userId = session.user.userId;
   }
-  admitted(input: UploadInput, operationId: string, elapsedMs: number, session: DesktopSession): void {
+  admitted(input: UploadInput & {name: string}, operationId: string, elapsedMs: number, session: DesktopSession): void {
     this.sameSession(session);
     this.require(this.fixture && !this.operation && input.selectionId === this.fixture.selection.selectionId
       && input.name === this.fixture.selection.name && session.directory.dirId === input.dirId

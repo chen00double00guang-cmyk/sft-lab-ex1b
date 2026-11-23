@@ -127,13 +127,21 @@ test('disconnect during a real upload fails P0, cleans staging and releases rese
 });
 
 test('cancel competes through the authoritative DB state and keeps the connection usable', { timeout: 15000 }, async t => {
-  let cancelled: Promise<UploadProgress> | undefined;
+  const cancellations: Promise<UploadProgress>[] = [];
+  let started = false, cancellingNotifications = 0;
   const f = await setup(t, progress => {
-    if (progress.sentBytes >= 65536 && !cancelled) cancelled = handle.cancel();
+    if (progress.phase === 'CANCELLING') {
+      if (++cancellingNotifications === 1) cancellations.push(handle.cancel());
+    } else if (!started && progress.sentBytes >= 65536) {
+      started = true; cancellations.push(handle.cancel());
+    }
   });
   const handle = f.transfers.upload(await f.source(randomBytes(8 * 1024 ** 2)), f.root.dirId, 'cancel.bin', { hashPool: f.hashes });
   await assert.rejects(handle.done, error => error instanceof Error && 'code' in error && ['CANCELLED', 'TRANSFER_CANCELLED'].includes(String(error.code)));
-  assert(cancelled); assert.equal((await cancelled).phase, 'CANCELLED');
+  assert.equal(cancellations.length, 2);
+  const final = await handle.cancel();
+  assert.equal(final.phase, 'CANCELLED'); assert.deepEqual(await Promise.all(cancellations), [final, final]);
+  assert.equal(cancellingNotifications, 1);
   await until(() => f.server.stats().transfers?.activeTasks === 0);
   assert.deepEqual(await fs.readdir(join(f.dataDir, 'staging')), []);
   assert.equal(f.session.snapshot().state, 'authenticated');

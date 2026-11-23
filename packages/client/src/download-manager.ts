@@ -190,7 +190,11 @@ export class DownloadManager {
       sendLimit: job.limit, code: job.code, task: job.task ? structuredClone(job.task) : null,
       localCommitted: job.receipt !== null, receiptAcknowledged: job.acknowledged });
   }
-  private publish(job: Job): void { try { this.options.onProgress?.(this.progress(job)); } catch { /* Observer isolation. */ } }
+  private publish(job: Job, cause: 'progress' | 'cancel' = 'progress'): void {
+    // In-flight writes and remote ACKs can still arrive while cancellation drains.
+    if (job.phase === 'CANCELLING' && cause !== 'cancel') return;
+    try { this.options.onProgress?.(this.progress(job)); } catch { /* Observer isolation. */ }
+  }
   private wake(job: Job): void { job.wake?.(); }
   private sendRequest(job: Job, type: TransferRequestType, metadata: JsonObject,
     options: RequestOptions = {}): Promise<Frame> {
@@ -641,10 +645,9 @@ export class DownloadManager {
     if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
   }
   private async cancelJob(job: Job): Promise<DownloadProgress> {
-    if (!job.settled && !job.settling && !job.receipt) {
-      job.cancelRequested = true; job.phase = 'CANCELLING'; this.clearCheckpointTimer(job); this.wake(job); this.publish(job);
-      job.preserveRemote = false;
-      job.controller.abort();
+    if (!job.cancelRequested && !job.settled && !job.settling && !job.receipt) {
+      job.cancelRequested = true; job.phase = 'CANCELLING'; job.preserveRemote = false;
+      this.clearCheckpointTimer(job); job.controller.abort(); this.wake(job); this.publish(job, 'cancel');
       if (!job.active) void this.settle(job, new DownloadError('TRANSFER_CANCELLED'));
     }
     await job.done.catch(() => undefined); return this.progress(job);

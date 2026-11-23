@@ -74,13 +74,22 @@ export class SessionClient {
   private maxPayloadBytes: number = MAX_PAYLOAD_BYTES;
   private resume = false;
   private keyAuth = false;
+  private controls = false;
+  fileControls(){return this.controls;}
+  async fileControl(input:FileControl):Promise<boolean>{
+    const wire=this.wire;if(!wire||!this.controls||this.value.state!=='authenticated')throw Object.assign(new Error(),{code:'UNSUPPORTED_OPERATION'});
+    const frame=await wire.request(MessageType.FILE_CONTROL,{...input});
+    if(frame.header.type===MessageType.ERROR){const e=validateG1Response(frame,'server');if(e.type===MessageType.ERROR)throw new RemoteError(e.metadata);}
+    if(this.wire!==wire||this.value.state!=='authenticated'||frame.header.type!==MessageType.FILE_CONTROL||frame.metadata.ok!==true||typeof frame.metadata.allowed!=='boolean')throw new ProtocolError('BAD_FRAME','Invalid file operation response');
+    return frame.metadata.allowed;
+  }
   private exporter: Buffer | null = null;
   private transferHandler: ((frame: Frame) => void | Promise<void>) | null = null;
   private transferRequestHandler: ((frame: Frame) => void | Promise<void>) | null = null;
   private value: Omit<SessionSnapshot, 'heartbeat'> = { state: 'disconnected', connectionId: null, user: null, roots: [], code: null };
 
   constructor(private readonly onState?: (snapshot: SessionSnapshot) => void,
-    private readonly options: { readonly enableResume?: boolean; readonly enableKeyAuth?: boolean } = {}) {}
+    private readonly options: { readonly enableResume?: boolean; readonly enableKeyAuth?: boolean; readonly onPreviewRevoked?:(token:string)=>void } = {}) {}
 
   snapshot(): SessionSnapshot {
     return { ...this.value, user: this.value.user ? { ...this.value.user } : null,
@@ -135,13 +144,14 @@ export class SessionClient {
       this.wire = wire;
       this.exporter = this.options.enableKeyAuth === true ? socket.exportKeyingMaterial(32, KEY_AUTH_EXPORTER_LABEL, Buffer.alloc(0)) : null;
       const frame = await wire.request(MessageType.HELLO, { version: 1, clientName: 'SFT macOS',
-        capabilities: ['password', ...(this.options.enableResume === true ? ['resume'] : []), ...(this.options.enableKeyAuth === true ? ['ed25519'] : [])] });
+        capabilities: ['password', FILE_CONTROL_CAP, ...(this.options.enableResume === true ? ['resume'] : []), ...(this.options.enableKeyAuth === true ? ['ed25519'] : [])] });
       const response = validateG1Response(frame, 'server');
       if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
       if (response.type !== MessageType.HELLO || !response.metadata.capabilities.includes('password')) throw Object.assign(new Error('Unsupported server capabilities'), { code: 'BAD_FRAME' });
       if (generation !== this.generation || this.wire !== wire || wire.stats().closed) throw Object.assign(new Error('Connection ended'), { code: 'CONNECTION_CLOSED' });
       this.maxPayloadBytes = response.metadata.limits.payloadBytes;
       this.resume = this.options.enableResume === true && response.metadata.capabilities.includes('resume');
+      this.controls=response.metadata.capabilities.includes(FILE_CONTROL_CAP);
       this.keyAuth = this.options.enableKeyAuth === true && response.metadata.capabilities.includes('ed25519');
       this.value = { state: 'awaiting-auth', connectionId: response.metadata.connectionId, user: null, roots: [], code: null };
       this.heartbeat = new Heartbeat(wire, 'server');
@@ -228,6 +238,10 @@ export class SessionClient {
   }
 
   private async incoming(frame: Frame, wire: WireConnection): Promise<void> {
+    if(frame.header.type===MessageType.FILE_CONTROL && this.controls && wire===this.wire && this.value.state==='authenticated'){
+      const {revoked}=frame.metadata;if(Object.keys(frame.metadata).length!==1||typeof revoked!=='string'||!/^[\da-f-]{36}$/.test(revoked))throw new ProtocolError('BAD_FRAME','Invalid preview lease');
+      this.options.onPreviewRevoked?.(revoked);await wire.respond(frame,{ok:true,revoked});return;
+    }
     if (frame.header.type === MessageType.FINISH) {
       if (wire === this.wire && this.value.state === 'authenticated' && this.transferRequestHandler) {
         await this.transferRequestHandler(frame); return;
@@ -337,8 +351,10 @@ export class SessionClient {
     this.serverIdentity = null;
     this.maxPayloadBytes = MAX_PAYLOAD_BYTES;
     this.resume = false;
+    this.controls=false;
     this.keyAuth = false; this.exporter?.fill(0); this.exporter = null;
     this.value = { state: 'disconnected', connectionId: null, user: null, roots: [], code };
     this.publish();
   }
 }
+import {FILE_CONTROL_CAP,type FileControl} from '../../protocol/src/file-control.js';

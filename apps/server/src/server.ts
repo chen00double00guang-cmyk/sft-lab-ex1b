@@ -1,4 +1,5 @@
 import tls from 'node:tls';
+import {FILE_CONTROL_CAP,controlRequest} from '../../../packages/protocol/src/file-control.js';
 import type { Socket } from 'node:net';
 import { AuthService, AuthError } from './auth/service.js';
 import { DatabaseClient } from './db/client.js';
@@ -18,6 +19,7 @@ import type { AccessRule } from '../../../packages/domain/src/access.js';
 import type { CatalogDirectory } from './db/types.js';
 
 interface Peer {
+  fileControls?:boolean; preview?: {id:string;token:string;dirId?:string};
   id: string; raw: Socket; wire: WireConnection | null; hello: boolean;
   controller: AbortController; heartbeat: Heartbeat | null; requests: TokenBucket; flowEvents: TokenBucket;
   closed: Promise<void>;
@@ -26,6 +28,7 @@ interface Peer {
   handshakeTimer: ReturnType<typeof setTimeout>;
 }
 export interface ServerOptions {
+  deleteOwnGrants?:ServerConfig['deleteOwnGrants'];
   identity: ServerIdentity;
   database: DatabaseClient;
   host?: ServerConfig['host'];
@@ -74,6 +77,8 @@ export class SftServer {
   private backupWindow = false;
   private backupTransition: Promise<void> | null = null;
   private readonly networkWork = new Set<Promise<unknown>>();
+  private readonly deleting = new Set<string>();
+  private readonly beginning = new Map<Frame,string>();
 
   constructor(private readonly options: ServerOptions) {
     validateServerListener(options.host ?? '127.0.0.1', options.listenScope);
@@ -182,8 +187,13 @@ export class SftServer {
     if (this.stopping || this.backupWindow) { await wire.respond(frame, this.error('SERVICE_MAINTENANCE'), { type: MessageType.ERROR }); return; }
     if (!peer.requests.take()) { await wire.respond(frame, this.error('RATE_LIMITED'), { type: MessageType.ERROR }); wire.close('RATE_LIMITED'); return; }
     if (frame.header.type === MessageType.LIST) { await this.listDirectory(peer, frame); return; }
+    if (frame.header.type === MessageType.FILE_CONTROL) { await this.controlFile(peer,frame);return; }
     if (peer.hello && this.transfers?.handles(frame.header.type)) {
-      await this.transfers.request({ connectionId: peer.id, wire, principal: () => this.auth.principal(peer.id), resume: peer.resume }, frame); return;
+      if(frame.header.type===MessageType.DOWNLOAD_BEGIN && typeof frame.metadata.fileId==='string'){
+        const fid=frame.metadata.fileId.toLowerCase();if(this.deleting.has(fid)){await wire.respond(frame,this.error('FILE_IN_USE'),{type:MessageType.ERROR});return;}
+        this.beginning.set(frame,fid);
+      }
+      try{await this.transfers.request({ connectionId: peer.id, wire, principal: () => this.auth.principal(peer.id), resume: peer.resume }, frame);}finally{this.beginning.delete(frame);} return;
     }
     // Known future operations receive an explicit error, not a fabricated success.
     if (![MessageType.HELLO, MessageType.AUTH_PASSWORD, MessageType.PING, MessageType.LOGOUT,
@@ -195,10 +205,11 @@ export class SftServer {
       if (message.type === MessageType.HELLO) {
         if (peer.hello) throw new AuthError('INVALID_INPUT');
         peer.hello = true;
+        peer.fileControls=!!this.transfers && message.metadata.capabilities.includes(FILE_CONTROL_CAP);
         peer.resume = this.options.enableResume === true && !!this.transfers && message.metadata.capabilities.includes('resume');
         peer.keyAuth = this.options.enableKeyAuth === true && message.metadata.capabilities.includes('ed25519');
         await wire.respond(frame, { ...successMetadata('连接已建立。'), version: 1, connectionId: peer.id,
-          capabilities: ['password', 'directory_listing', ...(this.transfers ? ['file_transfer'] : []), ...(peer.resume ? ['resume'] : []), ...(peer.keyAuth ? ['ed25519'] : [])],
+          capabilities: ['password', 'directory_listing', ...(peer.fileControls?[FILE_CONTROL_CAP]:[]), ...(this.transfers ? ['file_transfer'] : []), ...(peer.resume ? ['resume'] : []), ...(peer.keyAuth ? ['ed25519'] : [])],
           limits: { ...G1_DEFAULT_LIMITS, metadataBytes: this.options.database.resources.maxInboundMetadataBytes,
             payloadBytes: this.options.database.resources.maxPayloadBytes }, heartbeat: { ...G1_HEARTBEAT } });
         if (!wire.stats().closed) peer.heartbeat = new Heartbeat(wire, 'client');
@@ -258,6 +269,38 @@ export class SftServer {
     }
   }
 
+  private async controlFile(peer:Peer,frame:Frame){
+    const wire=peer.wire!, p=this.auth.principal(peer.id), op=frame.metadata;
+    let committed=false;
+    try{if(!p||!peer.fileControls||!this.access)throw new DatabaseError('AUTH_REQUIRED');
+      if(!controlRequest(op)) throw new DatabaseError('INVALID_INPUT');
+      if(op.action==='unwatch'){if(peer.preview?.token===op.operationId)delete peer.preview;}
+      else if(op.action==='watch'){
+        if(peer.preview||this.deleting.has(op.fileId))throw new DatabaseError('SERVER_BUSY');
+        const watch:NonNullable<Peer['preview']>={id:op.fileId,token:op.operationId};peer.preview=watch;
+        try{const rev=this.access.capture(); const a=await this.options.database.call('catalog.authorize',{userId:p.userId,expectedAuthVersion:p.authVersion,resourceId:op.fileId,resourceKind:'file',action:'READ'});
+        if(peer.preview!==watch||!a.file||a.file.version!==op.version||!this.auth.principal(peer.id)||!this.access.unchanged(p.userId,rev)||!this.access.fileVisible(op.fileId))throw new DatabaseError('RESOURCE_NOT_FOUND');watch.dirId=a.file.dirId;}
+        catch(e){if(peer.preview===watch)delete peer.preview;throw e;}
+      }else{
+        const mode=op.action,dirs=(this.options.deleteOwnGrants??[]).filter(g=>g.userId===p.userId).map(g=>g.dirId);
+        const input={userId:p.userId,expectedAuthVersion:p.authVersion,dirs,mode,fileId:op.fileId,version:op.version,operationId:op.operationId};
+        const revision=this.access.capture();const check=()=>{if(this.stopping||this.backupWindow||this.auth.stats().maintenance||!this.auth.principal(peer.id)||!this.access!.unchanged(p.userId,revision))throw new DatabaseError('ACCESS_DENIED');};
+        check();if(mode!=='delete'){const allowed=await this.options.database.call('files.userControl',input,{beforeDispatch:check});check();await wire.respond(frame,{ok:true,allowed});return;}
+        // No admin fence: reject existing owners instead of cancelling their downloads.
+        if(await this.options.database.call('files.userControl',{...input,mode:'delete_status'},{beforeDispatch:check})){committed=true;check();await wire.respond(frame,{ok:true,allowed:true});return;}
+        if(!await this.options.database.call('files.userControl',{...input,mode:'permissions'},{beforeDispatch:check}))throw new DatabaseError('ACCESS_DENIED');
+        check();if(!this.access.fileVisible(op.fileId)||this.transfers!.fileInUse(op.fileId)||[...this.peers.values()].some(s=>s.preview?.id===op.fileId))throw new DatabaseError('FILE_IN_USE');
+        if(this.deleting.has(op.fileId)||[...this.beginning.values()].includes(op.fileId))throw new DatabaseError('FILE_IN_USE');this.deleting.add(op.fileId);
+        try{await this.options.database.call('files.userControl',input,{beforeDispatch:check});committed=true;
+          // Only a committed tombstone is eligible for physical cleanup; a busy refusal never fences an existing reader.
+          try{const fence=this.access.fenceFile(op.fileId);await this.transfers!.retireFile(op.fileId);fence.release();}catch{this.enterMaintenance();throw new DatabaseError('SERVICE_MAINTENANCE');}
+        }finally{this.deleting.delete(op.fileId);}
+      }
+      await wire.respond(frame,{ok:true,allowed:true});
+    }catch(e){const code=e instanceof DatabaseError?e.code:'SERVICE_MAINTENANCE';this.log(committed?'FILE_DELETE_COMMITTED_FOLLOWUP_FAILED':'FILE_CONTROL_REJECTED',code,peer.id);
+      if(!committed&&p&&controlRequest(op)&&op.action==='delete'&&['ACCESS_DENIED','FILE_IN_USE','RESOURCE_NOT_FOUND','OPERATION_CONFLICT'].includes(code)){try{await this.options.database.call('files.deleteDenied',{userId:p.userId,fileId:op.fileId,operationId:op.operationId,code});}catch(err){const reason=err instanceof DatabaseError?err.code:'AUDIT_UNCERTAIN';this.log('DELETE_DENIAL_AUDIT_UNAVAILABLE',reason,peer.id);if(!['DB_QUEUE_FULL','AUDIT_PRESSURE','AUDIT_LIMIT','DB_BAD_REQUEST'].includes(reason))this.enterMaintenance();}}
+      await wire.respond(frame,this.error(code),{type:MessageType.ERROR});}
+  }
   private async listDirectory(peer: Peer, frame: Frame): Promise<void> {
     const wire = peer.wire!;
     const principal = this.auth.principal(peer.id);
@@ -364,12 +407,15 @@ export class SftServer {
   fenceAcl(userId: string, rules: readonly AccessRule[]): WriteFence {
     if (!this.access || this.stopping) throw new DatabaseError('SERVICE_MAINTENANCE');
     const policy = this.access.fence(userId, rules), drain = this.transfers?.fenceAccess(userId, policy.denied);
-    return { release: () => policy.release(), drain: async () => { await drain?.(); } };
+    const revocations=[...this.peers.values()].filter(p=>p.preview&&this.auth.principal(p.id)?.userId===userId&&(!p.preview.dirId||policy.deniedRead(p.preview.id,p.preview.dirId))).map(p=>this.revokeView(p));
+    return { release: () => policy.release(), drain: async () => { await Promise.all([drain?.(),...revocations]); } };
   }
+  private async revokeView(peer:Peer){const grant=peer.preview;delete peer.preview;if(!grant||!peer.wire)return;try{const reply=await peer.wire.request(MessageType.FILE_CONTROL,{revoked:grant.token});if(reply.metadata.revoked!==grant.token||reply.metadata.ok!==true)throw new Error();}catch{peer.wire.close('ACCESS_DENIED');}}
   fenceFile(fileId: string): WriteFence {
     if (!this.access || !this.transfers || this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');
     const barrier = this.access.fenceFile(fileId), drain = this.transfers.fenceFile(fileId);
-    return { release: () => barrier.release(), drain };
+    const previews=[...this.peers.values()].filter(p=>p.preview?.id===fileId).map(p=>this.revokeView(p));
+    return { release: () => barrier.release(), drain:async()=>{await Promise.all([drain(),...previews]);} };
   }
   async retireFile(fileId: string) {
     if (!this.transfers || this.stopping || this.auth.stats().maintenance) throw new DatabaseError('SERVICE_MAINTENANCE');

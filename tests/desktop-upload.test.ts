@@ -144,7 +144,8 @@ test('selection grants expire after ten minutes and enforce a bounded twenty-sel
 });
 
 test('upload renderer commands reject raw paths, extra fields, malformed names and privileged task actions', () => {
-  assert.equal(validUploadInput({ selectionId: id(1), dirId: id(2), name: '实验.txt' }), true);
+  assert.equal(validUploadInput({ selectionId: id(1), dirId: id(2) }), true);
+  assert.equal(validUploadInput({ selectionId: id(1), dirId: id(2), name: '实验.txt' }), false);
   for (const value of ['../file', 'a/b', 'a\\b', '.', '..', 'a\u0000b', '\ud800', 'e\u0301', '文'.repeat(86)]) assert.equal(validUploadName(value), false);
   assert.equal(validUploadName('文'.repeat(85)), true);
   for (const value of [{ selectionId: id(1), dirId: id(2), name: 'a', path: '/private' },

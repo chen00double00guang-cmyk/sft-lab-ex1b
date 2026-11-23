@@ -67,6 +67,9 @@ async function request(command: AgentRequest): Promise<void> {
         await controller.browseDirectory(command.command); break;
       }
       case "upload": controller.acceptUpload(command.upload); break;
+      case 'preview': await controller.preview(command.download);break;
+      case 'file-control': await controller.controlFile(command.command);break;
+      case 'close-preview': await controller.closePreview(command.token);break;
       case "resume-upload": controller.resumeUpload(command.upload); break;
       case "download": controller.acceptDownload(command.download); break;
       case "download-task": controller.downloadCommand(command.command); break;

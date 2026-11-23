@@ -18,6 +18,10 @@ export function metadataStateDigest(db: Sqlite.Database): string {
   ]) {
     hash.update(sql + '\n'); for (const row of db.prepare(sql).iterate()) hash.update(JSON.stringify(row) + '\n');
   }
+  // Empty/missing ledger hashes exactly as legacy v8 backups; bind any new receipts to their tombstones.
+  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_file_deletions'").get()){
+    for(const row of db.prepare('SELECT u.*,f.owner_id,f.version AS actual_version,r.file_id AS retired FROM user_file_deletions u LEFT JOIN files f ON f.id=u.file_id LEFT JOIN file_retirements r ON r.file_id=u.file_id ORDER BY u.user_id,u.operation_id').iterate() as Iterable<Record<string,unknown>>){if(row.user_id!==row.owner_id||row.version!==row.actual_version||row.file_id!==row.retired)invalid();hash.update('user-delete-v1:'+JSON.stringify(row)+'\n');}
+  }
   return hash.digest('hex');
 }
 function previousAcl(db: Sqlite.Database, userId: string): AccessRule[] | null {

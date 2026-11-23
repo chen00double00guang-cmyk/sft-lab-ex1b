@@ -6,6 +6,8 @@ import type { JsonObject } from '../../protocol/src/types.js';
 import { resolveResources, type ResourceLimits } from '../../domain/src/resources.js';
 
 export interface ServerConfig {
+  /** Explicit administrator grants; a grant applies to this directory only, never to other owners. */
+  readonly deleteOwnGrants?: readonly {userId:string;dirId:string}[];
   readonly schemaVersion: 1;
   readonly host: '127.0.0.1' | '::1' | '0.0.0.0';
   readonly listenScope?: 'container';
@@ -40,7 +42,7 @@ export class ConfigError extends Error {
 const maximumBytes = 16 * 1024;
 const identifier = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-async function readConfig(filename: string): Promise<JsonObject> {
+async function readConfig(filename: string, server=false): Promise<JsonObject> {
   let file;
   try { file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch { throw new ConfigError('CONFIG_UNREADABLE'); }
@@ -59,7 +61,7 @@ async function readConfig(filename: string): Promise<JsonObject> {
     const after = await file.stat();
     if (offset !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs
       || after.ctimeMs !== before.ctimeMs || (after.mode & 0o022) !== 0) throw new ConfigError('CONFIG_FILE_UNSAFE');
-    try { return parseStrictJson(bytes.subarray(0, offset), { maxBytes: maximumBytes, maxDepth: 3, maxNodes: 128 }); }
+    try { return parseStrictJson(bytes.subarray(0, offset), { maxBytes: maximumBytes, maxDepth: server?4:3, maxNodes: server?1024:128 }); }
     catch { throw new ConfigError('CONFIG_INVALID'); }
   } finally { await file.close(); }
 }
@@ -92,8 +94,12 @@ function absolutePath(configFile: string, value: unknown): string {
 
 /** Trusted process input only: do not expose filesystem paths to a renderer. */
 export async function loadServerConfig(filename: string): Promise<ServerConfig> {
-  const input = await readConfig(filename);
-  fields(input, ['schemaVersion', 'host', 'port', 'dataDir', 'certFile', 'keyFile'], ['listenScope', 'resources', 'adminSocketFile', 'securityStateDir', 'backupDir']);
+  const input = await readConfig(filename,true);
+  fields(input, ['schemaVersion', 'host', 'port', 'dataDir', 'certFile', 'keyFile'], ['listenScope', 'resources', 'adminSocketFile', 'securityStateDir', 'backupDir','deleteOwnGrants']);
+  let deleteOwnGrants:ServerConfig['deleteOwnGrants'];
+  if(input.deleteOwnGrants!==undefined){const grants=input.deleteOwnGrants;if(!Array.isArray(grants)||grants.length>256)throw new ConfigError('CONFIG_INVALID');
+    const uuid=(v:unknown):v is string=>typeof v==='string'&&/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/.test(v);
+    deleteOwnGrants=Object.freeze(grants.map(g=>{if(!g||typeof g!=='object'||Array.isArray(g)||Object.keys(g).length!==2||!uuid(g.userId)||!uuid(g.dirId))throw new ConfigError('CONFIG_INVALID');return Object.freeze({userId:g.userId,dirId:g.dirId});}));}
   validateServerListener(input.host, input.listenScope);
   const adminSocketFile = input.adminSocketFile === undefined ? undefined : absolutePath(filename, input.adminSocketFile);
   if (adminSocketFile !== undefined && (Buffer.byteLength(adminSocketFile) > 100
@@ -103,6 +109,7 @@ export async function loadServerConfig(filename: string): Promise<ServerConfig> 
     try { resources = resolveResources(input.resources); } catch { throw new ConfigError('CONFIG_INVALID'); }
   }
   return Object.freeze({ schemaVersion: 1, host: input.host as ServerConfig['host'], port: port(input.port),
+    ...(deleteOwnGrants?.length?{deleteOwnGrants}:{}),
     ...(input.listenScope === 'container' ? { listenScope: 'container' as const } : {}),
     ...(resources ? { resources } : {}),
     ...(adminSocketFile ? { adminSocketFile } : {}),

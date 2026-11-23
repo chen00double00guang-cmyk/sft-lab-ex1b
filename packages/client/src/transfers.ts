@@ -270,7 +270,8 @@ export class TransferClient {
       phase: job.phase, name: job.name, size: job.size, sentBytes: job.sent, durableOffset: job.durable,
       sendLimit: job.sendLimit, code: job.code, task: job.task ? structuredClone(job.task) : null });
   }
-  private publish(job: Job): void {
+  private publish(job: Job, cause: 'progress' | 'cancel' = 'progress'): void {
+    if (job.phase === 'CANCELLING' && cause !== 'cancel') return;
     try { this.options.onProgress?.(this.progress(job)); } catch { /* Observers never own transport state. */ }
   }
   private wake(job: Job): void { job.wake?.(); }
@@ -613,8 +614,8 @@ export class TransferClient {
     if (response.type === MessageType.ERROR) throw new RemoteError(response.metadata);
   }
   private async cancelJob(job: Job): Promise<UploadProgress> {
-    if (!job.settled && !job.settling && job.task?.state !== 'COMPLETED') {
-      job.cancelRequested = true; job.phase = 'CANCELLING'; job.controller.abort(); this.wake(job); this.publish(job);
+    if (!job.cancelRequested && !job.settled && !job.settling && job.task?.state !== 'COMPLETED') {
+      job.cancelRequested = true; job.phase = 'CANCELLING'; job.controller.abort(); this.wake(job); this.publish(job, 'cancel');
       if (!job.active) void this.finish(job, new ClientTransferError('TRANSFER_CANCELLED'));
     }
     await job.done.catch(() => undefined); return this.progress(job);

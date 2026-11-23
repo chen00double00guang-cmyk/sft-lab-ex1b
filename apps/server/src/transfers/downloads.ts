@@ -80,6 +80,7 @@ export class DownloadCoordinator {
     return this.downloads.has(transferId) || [...this.retired.values()].some(value => value.actor.transferId === transferId);
   }
   stats() { return { downloads: this.downloads.size, pending: this.pending.size }; }
+  usesFile(fileId:string){return [...this.beginnings.values()].includes(fileId)||[...this.downloads.values()].some(v=>v.task.file.fileId===fileId);}
   private track(job: Promise<void>): Promise<void> {
     this.pending.add(job); void job.finally(() => this.pending.delete(job)).catch(() => {}); return job;
   }

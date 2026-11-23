@@ -101,14 +101,23 @@ test('real TLS downloads empty, Chinese text and binary data from listed uploade
 });
 
 test('real download cancellation drains a partial file and leaves its session usable', { timeout: 20000 }, async t => {
-  let cancelled: Promise<DownloadProgress> | undefined;
+  const cancellations: Promise<DownloadProgress>[] = [];
+  let started = false, cancellingNotifications = 0;
   const f = await setup(t, { onDownloadProgress: progress => {
-    if (progress.receivedBytes >= 65536 && !cancelled) cancelled = handle.cancel();
+    if (progress.phase === 'CANCELLING') {
+      // Re-enter once, before the original cancel() returns to the observer.
+      if (++cancellingNotifications === 1) cancellations.push(handle.cancel());
+    } else if (!started && progress.receivedBytes >= 65536) {
+      started = true; cancellations.push(handle.cancel());
+    }
   } });
   const file = await f.upload(randomBytes(4 * 1024 ** 2)), target = await f.selection();
   const handle = f.transfers.download(file, target, f.downloadOptions());
   await assert.rejects(handle.done, error => error instanceof Error && 'code' in error && ['CANCELLED', 'TRANSFER_CANCELLED'].includes(String(error.code)));
-  assert(cancelled); assert.equal((await cancelled).phase, 'CANCELLED'); await assert.rejects(fs.access(target.destinationPath));
+  assert.equal(cancellations.length, 2);
+  const final = await handle.cancel();
+  assert.equal(final.phase, 'CANCELLED'); assert.deepEqual(await Promise.all(cancellations), [final, final]);
+  assert.equal(cancellingNotifications, 1); await assert.rejects(fs.access(target.destinationPath));
   assert.equal((await f.task(handle.snapshot().transferId!)).state, 'CANCELLED');
   await until(() => f.server.stats().transfers?.activeTasks === 0 && f.server.stats().transfers?.downloads === 0);
   assert.equal(f.server.stats().transfers?.reservedBytes, 0); assert.equal(f.session.snapshot().state, 'authenticated');

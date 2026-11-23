@@ -155,6 +155,8 @@ export interface DbCommands {
   'files.get': { input: { fileId: string }; output: FileInspection };
   /** Internal only, after the online coordinator has fenced and drained this file's readers. */
   'files.retire': { input: { fileId: string }; output: { file: FileInspection; invalidatedDownloads: number } };
+  'files.userControl': {input:{userId:string;expectedAuthVersion:number;fileId:string;version:string;operationId:string;dirs:string[];mode:'permissions'|'delete'|'delete_status'};output:boolean};
+  'files.deleteDenied':{input:{userId:string;fileId:string;operationId:string;code:string};output:boolean};
   /** Internal only: successful object unlink and directory sync must precede this evidence. */
   'files.retirementComplete': { input: FileRetirementEvidence; output: { file: FileInspection; releasedBytes: string } };
   /** Explicit retirement debts only; UNAVAILABLE alone never authorizes deletion. */

@@ -14,7 +14,7 @@
     "build": "node tools/build.mjs",
     "typecheck": "vue-tsc --noEmit",
     "lint": "eslint apps packages tests tools --no-warn-ignored",
-    "test": "node --import tsx --test tests/*.test.*",
+    "test": "node tools/test-runtime.mjs && node --import tsx --test tests/*.test.*",
     "check": "npm run typecheck && npm run lint && npm test && npm run build",
     "desktop": "electron dist/desktop/main.js",
     "test:desktop": "SFT_SMOKE=1 electron dist/desktop/main.js",
@@ -27,6 +27,7 @@
     "test:platform": "node tools/g0-storage-crypto.mjs"
   },
   "dependencies": {
+    "@hyzyla/pdfium": "3.0.0",
     "better-sqlite3": "13.1.1",
     "vue": "3.5.45"
   },

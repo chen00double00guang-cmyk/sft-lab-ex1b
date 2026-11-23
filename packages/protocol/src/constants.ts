@@ -14,6 +14,7 @@ export const MessageType = {
   AUTH_KEY_BEGIN: 0x03,
   AUTH_KEY_PROOF: 0x04,
   LIST: 0x10,
+  FILE_CONTROL: 0x11,
   UPLOAD_BEGIN: 0x20,
   DOWNLOAD_BEGIN: 0x21,
   DATA: 0x22,

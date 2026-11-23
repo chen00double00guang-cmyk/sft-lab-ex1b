@@ -11,7 +11,7 @@ import {
 const magicBytes = new TextEncoder().encode(MAGIC);
 const nonTaskTypes = new Set<number>([
   MessageType.HELLO, MessageType.AUTH_PASSWORD, MessageType.AUTH_KEY_BEGIN,
-  MessageType.AUTH_KEY_PROOF, MessageType.LIST, MessageType.TASK_LIST,
+  MessageType.AUTH_KEY_PROOF, MessageType.LIST, MessageType.FILE_CONTROL, MessageType.TASK_LIST,
   MessageType.PING, MessageType.GOAWAY, MessageType.LOGOUT,
 ]);
 
