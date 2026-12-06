@@ -16,4 +16,7 @@ test-results/
 *.db
 *.db-wal
 *.db-shm
+/output/
+/docs/验收证据/*
+!/docs/验收证据/README.md
 
